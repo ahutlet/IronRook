@@ -19,6 +19,8 @@ pub struct TtEntry {
     pub eval: i32,
     pub depth: i32,
     pub bound: u8,
+    /// The position was on a principal variation when stored ("ttPv").
+    pub pv: bool,
 }
 
 #[derive(Default)]
@@ -38,12 +40,16 @@ pub struct TT {
     age: AtomicU8,
 }
 
-fn pack(mv: Move, score: i32, eval: i32, depth: i32, bound: u8, age: u8) -> u64 {
+/// Flags byte: bound (2 bits), pv (1 bit), age (5 bits).
+const AGES: u8 = 32;
+
+#[allow(clippy::too_many_arguments)]
+fn pack(mv: Move, score: i32, eval: i32, depth: i32, bound: u8, pv: bool, age: u8) -> u64 {
     mv.0 as u64
         | ((score as i16 as u16 as u64) << 16)
         | ((eval as i16 as u16 as u64) << 32)
         | ((depth.clamp(0, 255) as u64) << 48)
-        | (((bound & 3) | (age << 2)) as u64) << 56
+        | (((bound & 3) | ((pv as u8) << 2) | (age << 3)) as u64) << 56
 }
 
 fn unpack(d: u64) -> (TtEntry, u8) {
@@ -55,8 +61,9 @@ fn unpack(d: u64) -> (TtEntry, u8) {
             eval: (d >> 32) as u16 as i16 as i32,
             depth: ((d >> 48) & 0xFF) as i32,
             bound: flags & 3,
+            pv: flags & 4 != 0,
         },
-        flags >> 2,
+        flags >> 3,
     )
 }
 
@@ -81,7 +88,7 @@ impl TT {
     /// Marks the start of a new search so older entries are preferred for replacement.
     pub fn new_search(&self) {
         let a = self.age.load(Relaxed);
-        self.age.store((a + 1) & 63, Relaxed);
+        self.age.store((a + 1) % AGES, Relaxed);
     }
 
     #[inline(always)]
@@ -113,7 +120,8 @@ impl TT {
     }
 
     #[inline]
-    pub fn store(&self, hash: u64, mv: Move, score: i32, eval: i32, depth: i32, bound: u8) {
+    #[allow(clippy::too_many_arguments)]
+    pub fn store(&self, hash: u64, mv: Move, score: i32, eval: i32, depth: i32, bound: u8, pv: bool) {
         let b = self.bucket(hash);
         let age = self.age.load(Relaxed);
         let mut target = 0;
@@ -141,14 +149,14 @@ impl TT {
                 target = i;
                 break;
             }
-            let staleness = ((64 + age as i32 - old_age as i32) & 63) * 8;
+            let staleness = ((AGES as i32 + age as i32 - old_age as i32) % AGES as i32) * 8;
             let value = old.depth - staleness;
             if value < worst {
                 worst = value;
                 target = i;
             }
         }
-        let d = pack(mv, score, eval, depth, bound, age);
+        let d = pack(mv, score, eval, depth, bound, pv, age);
         let s = &b.slots[target];
         s.data.store(d, Relaxed);
         s.key.store(hash ^ d, Relaxed);
@@ -180,22 +188,25 @@ mod tests {
         // Hashes that land in the same bucket: equal top bits.
         let base = 0x1234_0000_0000_0000u64;
         for i in 0..4u64 {
-            tt.store(base | (i + 1), Move(i as u16 + 1), 10 * i as i32, 0, 5, BOUND_EXACT);
+            tt.store(base | (i + 1), Move(i as u16 + 1), 10 * i as i32, 0, 5, BOUND_EXACT, i == 2);
         }
         for i in 0..4u64 {
             let e = tt.probe(base | (i + 1)).expect("entry kept");
             assert_eq!(e.mv, Move(i as u16 + 1));
             assert_eq!(e.score, 10 * i as i32);
+            assert_eq!(e.pv, i == 2);
         }
         // A fifth replaces the shallowest.
-        tt.store(base | 9, Move(9), 0, 0, 1, BOUND_LOWER);
+        tt.store(base | 9, Move(9), 0, 0, 1, BOUND_LOWER, false);
         assert!(tt.probe(base | 9).is_some());
     }
 
     #[test]
     fn packs_negative_values() {
-        let d = pack(Move(1234), -31_000, -45, 17, BOUND_UPPER, 5);
-        let (e, age) = unpack(d);
-        assert_eq!((e.mv, e.score, e.eval, e.depth, e.bound, age), (Move(1234), -31_000, -45, 17, BOUND_UPPER, 5));
+        for pv in [false, true] {
+            let d = pack(Move(1234), -31_000, -45, 17, BOUND_UPPER, pv, AGES - 1);
+            let (e, age) = unpack(d);
+            assert_eq!((e.mv, e.score, e.eval, e.depth, e.bound, e.pv, age), (Move(1234), -31_000, -45, 17, BOUND_UPPER, pv, AGES - 1));
+        }
     }
 }

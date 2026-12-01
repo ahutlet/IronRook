@@ -66,6 +66,10 @@ pub struct Limits {
     pub move_overhead: u64,
     /// How much (cp) the side to move at the root dislikes a draw.
     pub contempt: i32,
+    /// Number of best lines to report (UCI MultiPV; 0 or 1 = just the best).
+    pub multipv: usize,
+    /// Add win/draw/loss chances to info lines (UCI_ShowWDL).
+    pub show_wdl: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -145,6 +149,8 @@ pub struct Searcher {
     synced_nodes: u64,
     /// Nodes spent under each root move this search, by from * 64 + to.
     root_nodes: Box<[u64; 4096]>,
+    /// Root moves skipped this search (MultiPV: the lines already found).
+    root_excluded: Vec<Move>,
     seldepth: usize,
     start: Instant,
     soft_ms: u64,
@@ -197,6 +203,39 @@ pub fn format_score(s: i32) -> String {
     } else {
         format!("cp {s}")
     }
+}
+
+/// Win/draw/loss chances (per mille, side to move) for a score with `pieces`
+/// on the board. Fitted on our own self-play (2M gen3 positions: search
+/// score against the game's result): the score that wins half the time is
+/// ~1.5 pawns with a full board but ~5 pawns with 8 pieces or fewer.
+pub fn wdl(score: i32, pieces: u32) -> (u32, u32, u32) {
+    const P: [f64; 5] = [5.0, 11.5, 17.5, 23.5, 29.5];
+    const A: [f64; 5] = [508.0, 319.0, 229.0, 180.0, 154.0];
+    const B: [f64; 5] = [121.0, 119.0, 149.0, 170.0, 176.0];
+    if score >= MATE_BOUND {
+        return (1000, 0, 0);
+    }
+    if score <= -MATE_BOUND {
+        return (0, 0, 1000);
+    }
+    let p = (pieces as f64).clamp(P[0], P[4]);
+    let i = (0..4).find(|&i| p <= P[i + 1]).unwrap_or(3);
+    let t = (p - P[i]) / (P[i + 1] - P[i]);
+    let (a, b) = (A[i] + t * (A[i + 1] - A[i]), B[i] + t * (B[i + 1] - B[i]));
+    let s = score as f64;
+    let w = (1000.0 / (1.0 + ((a - s) / b).exp())).round() as u32;
+    let l = (1000.0 / (1.0 + ((a + s) / b).exp())).round() as u32;
+    (w, 1000 - w - l, l)
+}
+
+/// " wdl W D L" for an info line when asked for (UCI_ShowWDL), else "".
+fn wdl_text(show: bool, score: i32, pos: &Position) -> String {
+    if !show {
+        return String::new();
+    }
+    let (w, d, l) = wdl(score, pos.occ().count_ones());
+    format!(" wdl {w} {d} {l}")
 }
 
 fn captured_type(pos: &Position, m: Move) -> usize {
@@ -395,6 +434,7 @@ impl Searcher {
             nodes: 0,
             synced_nodes: 0,
             root_nodes: Box::new([0; 4096]),
+            root_excluded: Vec::new(),
             seldepth: 0,
             start: Instant::now(),
             soft_ms: u64::MAX,
@@ -535,6 +575,12 @@ impl Searcher {
         let mut stability = 0usize;
         let mut prev_score = 0;
 
+        // MultiPV: after the best line, search again without the moves already
+        // shown (main thread only; helpers keep searching the best line).
+        let n_lines = if self.is_main { limits.multipv.clamp(1, root_moves.len()) } else { 1 };
+        let mut lines: Vec<(i32, Vec<Move>)> = vec![(0, Vec::new()); n_lines];
+        self.root_excluded.clear();
+
         for depth in 1..=max_depth {
             self.root_depth = depth;
             self.seldepth = 0;
@@ -552,14 +598,48 @@ impl Searcher {
             if !self.is_main {
                 continue;
             }
-            if self.print_info {
+            if n_lines > 1 {
+                lines[0] = (score, result.pv.clone());
+                let mut done = 1;
+                for k in 1..n_lines {
+                    self.root_excluded = lines[..k].iter().filter_map(|(_, pv)| pv.first().copied()).collect();
+                    let s = self.aspiration(pos, depth, lines[k].0, shared);
+                    if self.stopped {
+                        break;
+                    }
+                    lines[k] = (s, self.pv[0][..self.pv_len[0]].to_vec());
+                    done = k + 1;
+                }
+                self.root_excluded.clear();
+                if self.print_info {
+                    let ms = self.elapsed_ms();
+                    let total = shared.nodes.load(Relaxed) + self.nodes - self.synced_nodes;
+                    for (k, (s, pv)) in lines[..done].iter().enumerate() {
+                        let pv: Vec<String> = pv.iter().map(|m| m.to_uci()).collect();
+                        println!(
+                            "info depth {depth} seldepth {} multipv {} score {}{} nodes {total} nps {} hashfull {} time {ms} pv {}",
+                            self.seldepth,
+                            k + 1,
+                            format_score(*s),
+                            wdl_text(limits.show_wdl, *s, pos),
+                            total * 1000 / ms.max(1),
+                            shared.tt.hashfull(),
+                            pv.join(" ")
+                        );
+                    }
+                }
+                if self.stopped {
+                    break;
+                }
+            } else if self.print_info {
                 let ms = self.elapsed_ms();
                 let total = shared.nodes.load(Relaxed) + self.nodes - self.synced_nodes;
                 let pv: Vec<String> = result.pv.iter().map(|m| m.to_uci()).collect();
                 println!(
-                    "info depth {depth} seldepth {} score {} nodes {total} nps {} hashfull {} time {ms} pv {}",
+                    "info depth {depth} seldepth {} score {}{} nodes {total} nps {} hashfull {} time {ms} pv {}",
                     self.seldepth,
                     format_score(score),
+                    wdl_text(limits.show_wdl, score, pos),
                     total * 1000 / ms.max(1),
                     shared.tt.hashfull(),
                     pv.join(" ")
@@ -823,6 +903,8 @@ impl Searcher {
 
         // The singular search of this same node skips the table entirely.
         let tt = if excluded.is_null() { shared.tt.probe(pos.hash) } else { None };
+        // On (or once on) a principal variation: such nodes are reduced less.
+        let tt_pv = pv_node || tt.is_some_and(|e| e.pv);
         let mut tt_move = Move::NULL;
         let mut tt_score = 0;
         if let Some(e) = tt {
@@ -921,7 +1003,7 @@ impl Searcher {
                         return 0;
                     }
                     if v >= pc_beta {
-                        shared.tt.store(pos.hash, m, score_to_tt(v, ply), raw_eval, depth - 3, BOUND_LOWER);
+                        shared.tt.store(pos.hash, m, score_to_tt(v, ply), raw_eval, depth - 3, BOUND_LOWER, tt_pv);
                         return v;
                     }
                 }
@@ -971,7 +1053,7 @@ impl Searcher {
                 self.score_moves(pos, &list, &mut scores, tt_move, ply, 1);
             }
             let m = if tt_first && i == 0 { list.get(0) } else { pick(&mut list, &mut scores, i) };
-            if m == excluded {
+            if m == excluded || (root && self.root_excluded.contains(&m)) {
                 continue;
             }
             let is_quiet = !m.is_noisy();
@@ -1046,6 +1128,7 @@ impl Searcher {
                     r -= improving as i32;
                     r -= gives_check as i32;
                     r -= in_check as i32;
+                    r -= (tt_pv && !pv_node) as i32 * get(P::TtPv);
                     if is_quiet {
                         r += (!tt_move.is_null() && tt_move.is_noisy()) as i32 * get(P::LmrTtCapture);
                         r -= hist / get(P::LmrHistDiv);
@@ -1056,11 +1139,19 @@ impl Searcher {
                     r = r.clamp(0, (new_depth - 1).max(0));
                 }
                 score = -self.negamax(&child, new_depth - r, ply + 1, -alpha - 1, -alpha, true, true, shared);
+                let mut full_depth = new_depth;
                 if score > alpha && r > 0 {
-                    score = -self.negamax(&child, new_depth, ply + 1, -alpha - 1, -alpha, true, !cut_node, shared);
+                    // A reduced search that beat alpha: go one deeper when it
+                    // did so by a lot, one shallower when only just.
+                    if get(P::LmrDeeper) != 0 {
+                        full_depth += (score > best_score + 51 + 10 * r) as i32 - (score < best_score + new_depth) as i32;
+                    }
+                    if full_depth > new_depth - r {
+                        score = -self.negamax(&child, full_depth, ply + 1, -alpha - 1, -alpha, true, !cut_node, shared);
+                    }
                 }
                 if score > alpha && score < beta {
-                    score = -self.negamax(&child, new_depth, ply + 1, -beta, -alpha, true, false, shared);
+                    score = -self.negamax(&child, full_depth, ply + 1, -beta, -alpha, true, false, shared);
                 }
             }
             self.hashes.pop();
@@ -1133,7 +1224,7 @@ impl Searcher {
             }
             let store_move = if best_move.is_null() { tt_move } else { best_move };
             let raw_to_store = if in_check { 0 } else { raw_eval };
-            shared.tt.store(pos.hash, store_move, score_to_tt(best_score, ply), raw_to_store, depth, bound);
+            shared.tt.store(pos.hash, store_move, score_to_tt(best_score, ply), raw_to_store, depth, bound, tt_pv);
         }
         best_score
     }
@@ -1253,7 +1344,7 @@ impl Searcher {
         } else {
             BOUND_UPPER
         };
-        shared.tt.store(pos.hash, best_move, score_to_tt(best_score, ply), raw_eval, 0, bound);
+        shared.tt.store(pos.hash, best_move, score_to_tt(best_score, ply), raw_eval, 0, bound, pv_node || tt.is_some_and(|e| e.pv));
         best_score
     }
 }
@@ -1269,6 +1360,19 @@ mod tests {
         let mut s = Searcher::new();
         s.print_info = false;
         s.go(&pos, &[], &Limits { depth: Some(depth), ..Default::default() }, &shared)
+    }
+
+    #[test]
+    fn wdl_is_sane() {
+        assert_eq!(wdl(MATE - 5, 20), (1000, 0, 0));
+        let (w, d, l) = wdl(0, 32);
+        assert!(w == l && d > 300, "{w} {d} {l}");
+        // The same edge wins more often with more pieces on the board.
+        assert!(wdl(200, 30).0 > wdl(200, 6).0);
+        for s in [-900, -150, 0, 40, 350, 2500] {
+            let (w, d, l) = wdl(s, 14);
+            assert_eq!(w + d + l, 1000);
+        }
     }
 
     #[test]

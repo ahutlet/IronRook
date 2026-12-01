@@ -26,6 +26,8 @@ pub struct Engine {
     contempt: i32,
     /// Our rating minus the opponent's (UCI_RatingAdv), when known.
     rating_adv: Option<i32>,
+    multipv: usize,
+    show_wdl: bool,
 }
 
 impl Default for Engine {
@@ -46,6 +48,8 @@ impl Engine {
             move_overhead: 30,
             contempt: 0,
             rating_adv: None,
+            multipv: 1,
+            show_wdl: false,
         }
     }
 
@@ -96,7 +100,7 @@ impl Engine {
             Some(adv) => (adv / 10).clamp(-20, 30),
             None => self.contempt,
         };
-        let mut limits = Limits { move_overhead: self.move_overhead, contempt, ..Default::default() };
+        let mut limits = Limits { move_overhead: self.move_overhead, contempt, multipv: self.multipv, show_wdl: self.show_wdl, ..Default::default() };
         let num = |i: usize| args.get(i + 1).and_then(|s| s.parse::<i64>().ok()).map(|v| v.max(0) as u64);
         let white = self.pos.stm == crate::types::WHITE;
         for (i, &a) in args.iter().enumerate() {
@@ -169,6 +173,12 @@ impl Engine {
                 }
             }
             "ponder" => {} // pondering is driven by `go ponder`; the option only announces it
+            "uci_showwdl" => self.show_wdl = value.trim().eq_ignore_ascii_case("true"),
+            "multipv" => {
+                if let Ok(v) = value.parse::<usize>() {
+                    self.multipv = v.clamp(1, 256);
+                }
+            }
             "contempt" => {
                 if let Ok(v) = value.parse::<i32>() {
                     self.contempt = v.clamp(-100, 100);
@@ -215,6 +225,8 @@ impl Engine {
                 println!("option name Threads type spin default 1 min 1 max 256");
                 println!("option name Move Overhead type spin default 30 min 0 max 5000");
                 println!("option name Ponder type check default false");
+                println!("option name MultiPV type spin default 1 min 1 max 256");
+                println!("option name UCI_ShowWDL type check default false");
                 println!("option name Contempt type spin default 0 min -100 max 100");
                 println!("option name UCI_Opponent type string default <empty>");
                 println!("option name UCI_RatingAdv type spin default 0 min -10000 max 10000");
