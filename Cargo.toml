@@ -1,0 +1,20 @@
+[package]
+name = "ironrook"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+description = "IronRook: an alpha-beta chess engine aimed at full strength"
+license = "MIT"
+publish = false
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+debug = false
+
+[profile.test]
+opt-level = 3
