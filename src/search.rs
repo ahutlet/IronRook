@@ -77,15 +77,20 @@ pub struct SearchResult {
     pub pv: Vec<Move>,
 }
 
-static LMR: LazyLock<[[i32; 64]; 64]> = LazyLock::new(|| {
-    let mut t = [[0; 64]; 64];
-    for (d, row) in t.iter_mut().enumerate().skip(1) {
-        for (m, r) in row.iter_mut().enumerate().skip(1) {
-            *r = (0.8 + (d as f64).ln() * (m as f64).ln() / 2.4) as i32;
-        }
+static LN: LazyLock<[f64; 64]> = LazyLock::new(|| {
+    let mut t = [0.0; 64];
+    for (i, v) in t.iter_mut().enumerate().skip(1) {
+        *v = (i as f64).ln();
     }
     t
 });
+
+/// Late-move reduction for a move searched at `depth` after `searched` others.
+#[inline]
+fn lmr(depth: i32, searched: usize) -> i32 {
+    let (d, m) = (depth.clamp(1, 63) as usize, searched.clamp(1, 63));
+    (get(P::LmrBase) as f64 / 100.0 + LN[d] * LN[m] / (get(P::LmrDiv) as f64 / 100.0)) as i32
+}
 
 /// Accumulators along the current search path, updated lazily: a ply's is
 /// only computed (from its parent's) when something there needs an eval.
@@ -138,6 +143,8 @@ pub struct Searcher {
     hashes: Vec<u64>,
     pub nodes: u64,
     synced_nodes: u64,
+    /// Nodes spent under each root move this search, by from * 64 + to.
+    root_nodes: Box<[u64; 4096]>,
     seldepth: usize,
     start: Instant,
     soft_ms: u64,
@@ -337,7 +344,7 @@ fn gravity16(v: &mut i16, bonus: i32) {
 
 #[inline(always)]
 fn stat_bonus(depth: i32) -> i32 {
-    (150 * depth - 100).clamp(0, 1600)
+    (get(P::BonusMult) * depth - get(P::BonusBase)).clamp(0, get(P::BonusMax))
 }
 
 /// Searches with every searcher: `searchers[0]` is the main thread (it owns
@@ -387,6 +394,7 @@ impl Searcher {
             hashes: Vec::with_capacity(1024),
             nodes: 0,
             synced_nodes: 0,
+            root_nodes: Box::new([0; 4096]),
             seldepth: 0,
             start: Instant::now(),
             soft_ms: u64::MAX,
@@ -426,9 +434,10 @@ impl Searcher {
             self.hard_ms = t;
         } else if let Some(time) = limits.time {
             let avail = time.saturating_sub(overhead).max(1);
-            // Without an increment the clock must last the whole game: plan
-            // over more moves (a 1+0 bullet game once spent 25 s of 60 on ten moves).
-            let mtg = limits.movestogo.unwrap_or(if limits.inc == 0 { 30 } else { 20 }).clamp(1, 40);
+            // Without an increment the clock must last the whole game, and on
+            // Lichess network lag eats ~0.2 s a move on top: plan over more moves
+            // (1+0 games ended with 1 s left after 57 moves at a 30-move horizon).
+            let mtg = limits.movestogo.unwrap_or(if limits.inc == 0 { 40 } else { 20 }).clamp(1, 50);
             let base = avail / mtg + limits.inc * 3 / 4;
             self.hard_ms = (base * 3).min(avail * 4 / 10).max(1);
             self.soft_ms = (base * 6 / 10).min(self.hard_ms);
@@ -489,6 +498,7 @@ impl Searcher {
         self.set_time(limits);
         self.nodes = 0;
         self.synced_nodes = 0;
+        self.root_nodes.fill(0);
         self.stopped = false;
         self.pondering = limits.ponder && self.is_main;
         self.contempt = limits.contempt;
@@ -553,6 +563,12 @@ impl Searcher {
             if depth >= 4 && score < prev_score - 25 {
                 scale *= 1.35;
             }
+            // Effort: when the best move took most of the nodes the choice is
+            // clear; when the search was spread out, think longer.
+            if get(P::NodeTm) != 0 && depth >= 6 && self.nodes > 0 {
+                let frac = self.root_nodes[result.best.from() * 64 + result.best.to()] as f64 / self.nodes as f64;
+                scale *= (1.6 - frac).clamp(0.7, 1.5);
+            }
             prev_score = score;
             let soft = (self.soft_ms as f64 * scale) as u64;
             self.check_ponderhit(shared);
@@ -578,7 +594,7 @@ impl Searcher {
     }
 
     fn aspiration(&mut self, pos: &Position, depth: i32, prev: i32, shared: &Shared) -> i32 {
-        let mut delta = 25;
+        let mut delta = get(P::AspDelta);
         let (mut alpha, mut beta) =
             if depth >= 5 { ((prev - delta).max(-INF), (prev + delta).min(INF)) } else { (-INF, INF) };
         let mut d = depth;
@@ -833,7 +849,7 @@ impl Searcher {
 
         if !pv_node && !in_check && excluded.is_null() {
             // Reverse futility: far enough above beta that nothing needs searching.
-            if depth <= 8 && eval.abs() < MATE_BOUND && eval - 80 * (depth - improving as i32) >= beta {
+            if depth <= 8 && eval.abs() < MATE_BOUND && eval - get(P::RfpMargin) * (depth - improving as i32) >= beta {
                 return (eval + beta) / 2;
             }
             // Razoring: hopelessly below alpha at low depth, so let quiescence decide.
@@ -845,7 +861,7 @@ impl Searcher {
             }
             // Null move: if passing still beats beta, a real move will too.
             if do_null && depth >= 3 && eval >= beta && static_eval >= beta && pos.has_non_pawn_material(pos.stm) {
-                let r = 3 + depth / 3 + ((eval - beta) / 200).min(3);
+                let r = get(P::NmpBase) + depth * 100 / get(P::NmpDepthDiv) + ((eval - beta) / get(P::NmpEvalDiv)).min(3);
                 let mut child = pos.clone();
                 self.push_move(pos, Move::NULL, ply + 1);
                 child.make_null();
@@ -946,20 +962,20 @@ impl Searcher {
 
             if !root && best_score > -MATE_BOUND {
                 if is_quiet && !pos.gives_check(m) {
-                    let lmp_limit = (3 + depth * depth) as usize / (2 - improving as usize);
+                    let lmp_limit = (get(P::LmpBase) + depth * depth) as usize / (2 - improving as usize);
                     if depth <= 8 && searched >= lmp_limit {
                         continue;
                     }
-                    if !in_check && depth <= 8 && static_eval + 90 + 90 * depth <= alpha {
+                    if !in_check && depth <= 8 && static_eval + get(P::FutBase) + get(P::FutMult) * depth <= alpha {
                         continue;
                     }
-                    if depth <= 4 && hist < -2000 * depth {
+                    if depth <= 4 && hist < -get(P::HistPrune) * depth {
                         continue;
                     }
-                    if depth <= 8 && !see(pos, m, -60 * depth) {
+                    if depth <= 8 && !see(pos, m, -get(P::SeeQuiet) * depth) {
                         continue;
                     }
-                } else if depth <= 6 && !see(pos, m, -100 * depth) {
+                } else if depth <= 6 && !see(pos, m, -get(P::SeeNoisy) * depth) {
                     continue;
                 }
             }
@@ -970,7 +986,7 @@ impl Searcher {
             if !root && m == tt_move && excluded.is_null() && depth >= 8 && ply < 2 * self.root_depth as usize {
                 if let Some(e) = tt {
                     if e.depth >= depth - 3 && e.bound != BOUND_UPPER && tt_score.abs() < MATE_BOUND {
-                        let s_beta = tt_score - 2 * depth;
+                        let s_beta = tt_score - get(P::SeMargin) * depth / 10;
                         self.excluded[ply] = m;
                         let v = self.negamax(pos, (depth - 1) / 2, ply, s_beta - 1, s_beta, false, cut_node, shared);
                         self.excluded[ply] = Move::NULL;
@@ -978,7 +994,7 @@ impl Searcher {
                             return 0;
                         }
                         if v < s_beta {
-                            ext = if !pv_node && v < s_beta - 24 { 2 } else { 1 };
+                            ext = if !pv_node && v < s_beta - get(P::SeDouble) { 2 } else { 1 };
                         } else if s_beta >= beta {
                             return s_beta; // multi-cut: several moves beat beta
                         } else if tt_score >= beta {
@@ -999,6 +1015,7 @@ impl Searcher {
             }
             let new_depth = depth - 1 + ext;
             self.hashes.push(pos.hash);
+            let nodes_before = self.nodes;
 
             let mut score;
             if searched == 0 {
@@ -1006,7 +1023,7 @@ impl Searcher {
             } else {
                 let mut r = 0;
                 if depth >= 3 && searched >= 1 + pv_node as usize && (is_quiet || scores[i] < 0) {
-                    r = LMR[depth.min(63) as usize][searched.min(63)];
+                    r = lmr(depth, searched);
                     r += !pv_node as i32;
                     r += cut_node as i32 * get(P::LmrCut);
                     r -= improving as i32;
@@ -1014,7 +1031,7 @@ impl Searcher {
                     r -= in_check as i32;
                     if is_quiet {
                         r += (!tt_move.is_null() && tt_move.is_noisy()) as i32 * get(P::LmrTtCapture);
-                        r -= hist / 8192;
+                        r -= hist / get(P::LmrHistDiv);
                         if m == self.killers[ply][0] || m == self.killers[ply][1] {
                             r -= 1;
                         }
@@ -1030,6 +1047,9 @@ impl Searcher {
                 }
             }
             self.hashes.pop();
+            if root {
+                self.root_nodes[m.from() * 64 + m.to()] += self.nodes - nodes_before;
+            }
             if self.stopped {
                 return 0;
             }
@@ -1179,7 +1199,7 @@ impl Searcher {
                     continue;
                 }
                 // Delta pruning: even winning the piece cannot reach alpha.
-                if !m.is_promo() && static_eval + SEE_VALUE[captured_type(pos, m)] + 150 <= alpha {
+                if !m.is_promo() && static_eval + SEE_VALUE[captured_type(pos, m)] + get(P::QsDelta) <= alpha {
                     continue;
                 }
                 if !see(pos, m, 0) {

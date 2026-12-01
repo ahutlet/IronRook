@@ -26,6 +26,29 @@ params! {
     CorrNonPawn = "CorrNonPawn", 1, 0, 1;
     FiftyFade = "FiftyFade", 1, 0, 1;
     Threats = "ThreatOrdering", 1, 0, 1;
+    // Node-effort time scaling: -6 Elo [-22, +9] after 630 games at 8+0.08, off.
+    NodeTm = "NodeTimeManagement", 0, 0, 1;
+    // Margins and constants (defaults = the hand-picked values), for tuning.
+    RfpMargin = "RfpMargin", 80, 20, 200;
+    NmpBase = "NmpBase", 3, 1, 6;
+    NmpDepthDiv = "NmpDepthDiv", 300, 150, 600;
+    NmpEvalDiv = "NmpEvalDiv", 200, 80, 500;
+    LmpBase = "LmpBase", 3, 0, 10;
+    FutBase = "FutBase", 90, 0, 300;
+    FutMult = "FutMult", 90, 30, 250;
+    HistPrune = "HistPrune", 2000, 500, 8000;
+    SeeQuiet = "SeeQuiet", 60, 10, 200;
+    SeeNoisy = "SeeNoisy", 100, 20, 300;
+    SeMargin = "SeMargin", 20, 5, 60;
+    SeDouble = "SeDouble", 24, 0, 100;
+    LmrBase = "LmrBase", 80, 0, 200;
+    LmrDiv = "LmrDiv", 240, 150, 400;
+    LmrHistDiv = "LmrHistDiv", 8192, 2000, 30000;
+    AspDelta = "AspDelta", 25, 5, 80;
+    BonusMult = "BonusMult", 150, 50, 400;
+    BonusBase = "BonusBase", 100, 0, 400;
+    BonusMax = "BonusMax", 1600, 500, 4000;
+    QsDelta = "QsDelta", 150, 50, 500;
 }
 
 #[inline(always)]

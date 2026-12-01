@@ -31,6 +31,11 @@ pub struct Config {
     pub positions: u64,
     pub seed: u64,
     pub random_plies: usize,
+    /// Share (0-100) of games whose opening moves are random but plausible
+    /// (no material lost, within `plausible_margin` cp of the best by static
+    /// eval) instead of uniformly random.
+    pub plausible_pct: u64,
+    pub plausible_margin: i32,
     pub hash_mb: usize,
     /// Network to search with (None: the hand-written evaluation).
     pub net: Option<String>,
@@ -49,6 +54,8 @@ impl Config {
             positions: 100_000_000,
             seed: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as u64,
             random_plies: 8,
+            plausible_pct: 0,
+            plausible_margin: 60,
             hash_mb: 16,
             net: None,
             games_format: false,
@@ -64,6 +71,8 @@ impl Config {
                 "positions" => c.positions = num()?,
                 "seed" => c.seed = num()?,
                 "random_plies" => c.random_plies = num()? as usize,
+                "plausible" => c.plausible_pct = num()?.min(100),
+                "plausible_margin" => c.plausible_margin = num()? as i32,
                 "hash" => c.hash_mb = num()? as usize,
                 "net" => c.net = Some(v.to_string()),
                 "format" => {
@@ -200,12 +209,41 @@ impl GameData {
     }
 }
 
+/// A random move among the reasonable ones: no material given away (SEE),
+/// and the static evaluation afterwards within `margin` of the best.
+fn plausible_move(pos: &Position, list: &MoveList, margin: i32, rng: &mut Rng) -> Move {
+    let net = crate::nnue::current();
+    let mut acc = crate::nnue::Accumulator::default();
+    let mut scored: Vec<(Move, i32)> = Vec::with_capacity(list.len());
+    for m in list.iter() {
+        if !crate::search::see(pos, m, 0) {
+            continue;
+        }
+        let mut child = pos.clone();
+        child.make(m);
+        let eval = match &net {
+            Some(n) => {
+                n.refresh(&child, &mut acc);
+                -n.evaluate(&acc, &child)
+            }
+            None => -crate::eval::evaluate(&child),
+        };
+        scored.push((m, eval));
+    }
+    let Some(best) = scored.iter().map(|&(_, e)| e).max() else {
+        return list.get(rng.below(list.len()));
+    };
+    let good: Vec<Move> = scored.iter().filter(|&&(_, e)| e >= best - margin).map(|&(m, _)| m).collect();
+    good[rng.below(good.len())]
+}
+
 /// Plays one game, or None if the random opening was unusable.
 fn play_game(cfg: &Config, rng: &mut Rng, searcher: &mut Searcher, shared: &Shared) -> Option<GameData> {
     let mut pos = Position::from_fen(START_FEN).unwrap();
     let mut game: Vec<u64> = Vec::with_capacity(512);
     let mut list;
 
+    let plausible = (rng.next() % 100) < cfg.plausible_pct;
     let plies = cfg.random_plies + rng.below(2);
     for _ in 0..plies {
         list = MoveList::new();
@@ -213,7 +251,7 @@ fn play_game(cfg: &Config, rng: &mut Rng, searcher: &mut Searcher, shared: &Shar
         if list.is_empty() {
             return None;
         }
-        let m = list.get(rng.below(list.len()));
+        let m = if plausible { plausible_move(&pos, &list, cfg.plausible_margin, rng) } else { list.get(rng.below(list.len())) };
         game.push(pos.hash);
         pos.make(m);
     }
@@ -435,6 +473,7 @@ pub fn genbook(args: &[String]) {
     crate::attacks::init();
     let (mut out, mut count, mut plies, mut nodes, mut max, mut seed) =
         ("book.epd".to_string(), 10_000usize, 8usize, 20_000u64, 80i32, 1u64);
+    let mut margin: Option<i32> = None;
     for a in args {
         let (k, v) = a.split_once('=').expect("key=value");
         match k {
@@ -444,6 +483,8 @@ pub fn genbook(args: &[String]) {
             "nodes" => nodes = v.parse().expect("nodes"),
             "max" => max = v.parse().expect("max"),
             "seed" => seed = v.parse().expect("seed"),
+            "plausible_margin" => margin = Some(v.parse().expect("plausible_margin")),
+            "net" => crate::nnue::load_current(v).expect("net"),
             _ => panic!("unknown option {k}"),
         }
     }
@@ -466,7 +507,11 @@ pub fn genbook(args: &[String]) {
                 ok = false;
                 break;
             }
-            pos.make(list.get(rng.below(list.len())));
+            let m = match margin {
+                Some(mg) => plausible_move(&pos, &list, mg, &mut rng),
+                None => list.get(rng.below(list.len())),
+            };
+            pos.make(m);
         }
         let mut list = MoveList::new();
         generate_all(&pos, &mut list);
