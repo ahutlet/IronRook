@@ -87,6 +87,10 @@ pub struct Position {
     pub halfmove: u16,
     pub fullmove: u16,
     pub hash: u64,
+    /// Zobrist key of the pawns alone (for pawn-structure correction history).
+    pub pawn_hash: u64,
+    /// Zobrist keys of each side's pieces other than pawns (for correction history).
+    pub np_hash: [u64; 2],
     /// Enemy pieces giving check to the side to move.
     pub checkers: u64,
     /// The side to move's pieces pinned to its own king.
@@ -111,6 +115,8 @@ impl Position {
             halfmove: 0,
             fullmove: 1,
             hash: 0,
+            pawn_hash: 0,
+            np_hash: [0; 2],
             checkers: 0,
             pinned: 0,
         }
@@ -274,6 +280,11 @@ impl Position {
         self.colors[piece_color(p)] |= b;
         self.board[sq] = p;
         self.hash ^= ZOBRIST.piece[p as usize][sq];
+        if piece_type(p) == PAWN {
+            self.pawn_hash ^= ZOBRIST.piece[p as usize][sq];
+        } else {
+            self.np_hash[piece_color(p)] ^= ZOBRIST.piece[p as usize][sq];
+        }
     }
 
     #[inline(always)]
@@ -284,6 +295,11 @@ impl Position {
         self.colors[piece_color(p)] ^= b;
         self.board[sq] = NO_PIECE;
         self.hash ^= ZOBRIST.piece[p as usize][sq];
+        if piece_type(p) == PAWN {
+            self.pawn_hash ^= ZOBRIST.piece[p as usize][sq];
+        } else {
+            self.np_hash[piece_color(p)] ^= ZOBRIST.piece[p as usize][sq];
+        }
         p
     }
 
@@ -392,6 +408,37 @@ impl Position {
         self.halfmove += 1;
         self.stm ^= 1;
         self.update_check_info();
+    }
+
+    /// Whether the legal move `m` puts the opponent in check. Exact: direct
+    /// and discovered checks from the attack tables; promotions, castling and
+    /// en passant are played out.
+    pub fn gives_check(&self, m: Move) -> bool {
+        if m.is_promo() || m.is_castle() || m.is_ep() {
+            let mut c = self.clone();
+            c.make(m);
+            return c.in_check();
+        }
+        let us = self.stm;
+        let ksq = self.king_sq(us ^ 1);
+        let (from, to) = (m.from(), m.to());
+        let occ = (self.occ() ^ bb(from)) | bb(to);
+        let king = bb(ksq);
+        let direct = match piece_type(self.board[from]) {
+            PAWN => PAWN_ATTACKS[us][to] & king,
+            KNIGHT => KNIGHT_ATTACKS[to] & king,
+            BISHOP => bishop_attacks(to, occ) & king,
+            ROOK => rook_attacks(to, occ) & king,
+            QUEEN => queen_attacks(to, occ) & king,
+            _ => 0,
+        };
+        if direct != 0 {
+            return true;
+        }
+        let ours = self.colors[us] & !bb(from);
+        let bq = (self.pieces[BISHOP] | self.pieces[QUEEN]) & ours;
+        let rq = (self.pieces[ROOK] | self.pieces[QUEEN]) & ours;
+        (bishop_attacks(ksq, occ) & bq) | (rook_attacks(ksq, occ) & rq) != 0
     }
 
     /// Whether `us` has anything but pawns and the king (null-move safety).

@@ -1,5 +1,7 @@
-//! Transposition table: lock-free 16-byte slots (key XOR data), safe to share
-//! between search threads.
+//! Transposition table: 64-byte buckets of four lock-free 16-byte slots
+//! (key XOR data), safe to share between search threads. A new entry goes
+//! into the slot already holding its position, else an empty slot, else the
+//! one with the least depth left, counting older searches as shallower.
 
 use crate::types::Move;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
@@ -7,6 +9,8 @@ use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
 pub const BOUND_LOWER: u8 = 1;
 pub const BOUND_UPPER: u8 = 2;
 pub const BOUND_EXACT: u8 = 3;
+
+const SLOTS: usize = 4;
 
 #[derive(Clone, Copy, Debug)]
 pub struct TtEntry {
@@ -23,8 +27,14 @@ struct Slot {
     data: AtomicU64,
 }
 
+#[derive(Default)]
+#[repr(C, align(64))]
+struct Bucket {
+    slots: [Slot; SLOTS],
+}
+
 pub struct TT {
-    slots: Vec<Slot>,
+    buckets: Vec<Bucket>,
     age: AtomicU8,
 }
 
@@ -52,16 +62,18 @@ fn unpack(d: u64) -> (TtEntry, u8) {
 
 impl TT {
     pub fn new(mb: usize) -> TT {
-        let n = (mb.max(1) << 20) / std::mem::size_of::<Slot>();
-        let mut slots = Vec::with_capacity(n);
-        slots.resize_with(n, Slot::default);
-        TT { slots, age: AtomicU8::new(0) }
+        let n = ((mb.max(1) << 20) / std::mem::size_of::<Bucket>()).max(1);
+        let mut buckets = Vec::with_capacity(n);
+        buckets.resize_with(n, Bucket::default);
+        TT { buckets, age: AtomicU8::new(0) }
     }
 
     pub fn clear(&self) {
-        for s in &self.slots {
-            s.key.store(0, Relaxed);
-            s.data.store(0, Relaxed);
+        for b in &self.buckets {
+            for s in &b.slots {
+                s.key.store(0, Relaxed);
+                s.data.store(0, Relaxed);
+            }
         }
         self.age.store(0, Relaxed);
     }
@@ -73,8 +85,8 @@ impl TT {
     }
 
     #[inline(always)]
-    fn index(&self, hash: u64) -> usize {
-        ((hash as u128 * self.slots.len() as u128) >> 64) as usize
+    fn bucket(&self, hash: u64) -> &Bucket {
+        &self.buckets[((hash as u128 * self.buckets.len() as u128) >> 64) as usize]
     }
 
     #[inline]
@@ -82,8 +94,7 @@ impl TT {
         #[cfg(target_arch = "x86_64")]
         unsafe {
             use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
-            let p = &self.slots[self.index(hash)] as *const Slot as *const i8;
-            _mm_prefetch(p, _MM_HINT_T0);
+            _mm_prefetch(self.bucket(hash) as *const Bucket as *const i8, _MM_HINT_T0);
         }
         #[cfg(not(target_arch = "x86_64"))]
         let _ = hash;
@@ -91,30 +102,54 @@ impl TT {
 
     #[inline]
     pub fn probe(&self, hash: u64) -> Option<TtEntry> {
-        let s = &self.slots[self.index(hash)];
-        let d = s.data.load(Relaxed);
-        let k = s.key.load(Relaxed);
-        if d != 0 && k ^ d == hash { Some(unpack(d).0) } else { None }
+        for s in &self.bucket(hash).slots {
+            let d = s.data.load(Relaxed);
+            let k = s.key.load(Relaxed);
+            if d != 0 && k ^ d == hash {
+                return Some(unpack(d).0);
+            }
+        }
+        None
     }
 
     #[inline]
     pub fn store(&self, hash: u64, mv: Move, score: i32, eval: i32, depth: i32, bound: u8) {
-        let s = &self.slots[self.index(hash)];
+        let b = self.bucket(hash);
         let age = self.age.load(Relaxed);
-        let old_d = s.data.load(Relaxed);
-        let old_k = s.key.load(Relaxed);
-        let same = old_d != 0 && old_k ^ old_d == hash;
+        let mut target = 0;
+        let mut worst = i32::MAX;
         let mut mv = mv;
-        if same {
-            let (old, old_age) = unpack(old_d);
-            if mv.is_null() {
-                mv = old.mv;
+        for (i, s) in b.slots.iter().enumerate() {
+            let d = s.data.load(Relaxed);
+            let k = s.key.load(Relaxed);
+            if d == 0 {
+                if worst > i32::MIN {
+                    target = i;
+                    worst = i32::MIN; // an empty slot beats any replacement
+                }
+                continue;
             }
-            if bound != BOUND_EXACT && depth + 4 <= old.depth && old_age == age {
-                return;
+            let (old, old_age) = unpack(d);
+            if k ^ d == hash {
+                // Same position: keep a deeper entry from this search unless ours is exact.
+                if mv.is_null() {
+                    mv = old.mv;
+                }
+                if bound != BOUND_EXACT && depth + 4 <= old.depth && old_age == age {
+                    return;
+                }
+                target = i;
+                break;
+            }
+            let staleness = ((64 + age as i32 - old_age as i32) & 63) * 8;
+            let value = old.depth - staleness;
+            if value < worst {
+                worst = value;
+                target = i;
             }
         }
         let d = pack(mv, score, eval, depth, bound, age);
+        let s = &b.slots[target];
         s.data.store(d, Relaxed);
         s.key.store(hash ^ d, Relaxed);
     }
@@ -122,15 +157,45 @@ impl TT {
     /// Per-mille of a sample of slots written during the current search.
     pub fn hashfull(&self) -> usize {
         let age = self.age.load(Relaxed);
-        let n = self.slots.len().min(1000);
-        self.slots[..n]
+        let n = self.buckets.len().min(250);
+        let used = self.buckets[..n]
             .iter()
+            .flat_map(|b| b.slots.iter())
             .filter(|s| {
                 let d = s.data.load(Relaxed);
                 d != 0 && unpack(d).1 == age
             })
-            .count()
-            * 1000
-            / n.max(1)
+            .count();
+        used * 1000 / (n * SLOTS).max(1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stores_and_finds_four_in_a_bucket() {
+        let tt = TT::new(1);
+        // Hashes that land in the same bucket: equal top bits.
+        let base = 0x1234_0000_0000_0000u64;
+        for i in 0..4u64 {
+            tt.store(base | (i + 1), Move(i as u16 + 1), 10 * i as i32, 0, 5, BOUND_EXACT);
+        }
+        for i in 0..4u64 {
+            let e = tt.probe(base | (i + 1)).expect("entry kept");
+            assert_eq!(e.mv, Move(i as u16 + 1));
+            assert_eq!(e.score, 10 * i as i32);
+        }
+        // A fifth replaces the shallowest.
+        tt.store(base | 9, Move(9), 0, 0, 1, BOUND_LOWER);
+        assert!(tt.probe(base | 9).is_some());
+    }
+
+    #[test]
+    fn packs_negative_values() {
+        let d = pack(Move(1234), -31_000, -45, 17, BOUND_UPPER, 5);
+        let (e, age) = unpack(d);
+        assert_eq!((e.mv, e.score, e.eval, e.depth, e.bound, age), (Move(1234), -31_000, -45, 17, BOUND_UPPER, 5));
     }
 }

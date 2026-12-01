@@ -17,10 +17,15 @@ pub struct Engine {
     /// Hashes of the positions before `pos` (for repetition draws).
     game: Vec<u64>,
     shared: Arc<Shared>,
-    searcher: Option<Box<Searcher>>,
-    worker: Option<JoinHandle<Box<Searcher>>>,
+    /// One per thread; searchers[0] is the main thread.
+    searchers: Option<Vec<Box<Searcher>>>,
+    worker: Option<JoinHandle<Vec<Box<Searcher>>>>,
     hash_mb: usize,
     move_overhead: u64,
+    /// Contempt option (cp), used unless lichess-bot tells us the rating gap.
+    contempt: i32,
+    /// Our rating minus the opponent's (UCI_RatingAdv), when known.
+    rating_adv: Option<i32>,
 }
 
 impl Default for Engine {
@@ -35,17 +40,19 @@ impl Engine {
             pos: Position::default(),
             game: Vec::new(),
             shared: Arc::new(Shared::new(64)),
-            searcher: Some(Box::new(Searcher::new())),
+            searchers: Some(vec![Box::new(Searcher::new())]),
             worker: None,
             hash_mb: 64,
             move_overhead: 30,
+            contempt: 0,
+            rating_adv: None,
         }
     }
 
     fn finish_search(&mut self) {
         if let Some(h) = self.worker.take() {
             self.shared.stop.store(true, Relaxed);
-            self.searcher = Some(h.join().expect("search thread panicked"));
+            self.searchers = Some(h.join().expect("search thread panicked"));
         }
     }
 
@@ -83,7 +90,13 @@ impl Engine {
 
     fn go(&mut self, args: &[&str]) {
         self.finish_search();
-        let mut limits = Limits { move_overhead: self.move_overhead, ..Default::default() };
+        // Against a much weaker opponent a draw is a small loss; against a much
+        // stronger one, a small gain.
+        let contempt = match self.rating_adv {
+            Some(adv) => (adv / 10).clamp(-20, 30),
+            None => self.contempt,
+        };
+        let mut limits = Limits { move_overhead: self.move_overhead, contempt, ..Default::default() };
         let num = |i: usize| args.get(i + 1).and_then(|s| s.parse::<i64>().ok()).map(|v| v.max(0) as u64);
         let white = self.pos.stm == crate::types::WHITE;
         for (i, &a) in args.iter().enumerate() {
@@ -96,7 +109,8 @@ impl Engine {
                 "depth" => limits.depth = num(i).map(|v| v as i32),
                 "nodes" => limits.nodes = num(i),
                 "movetime" => limits.movetime = num(i),
-                "infinite" | "ponder" => limits.infinite = true,
+                "infinite" => limits.infinite = true,
+                "ponder" => limits.ponder = true,
                 "perft" => {
                     self.perft(num(i).unwrap_or(1) as u32);
                     return;
@@ -105,17 +119,21 @@ impl Engine {
             }
         }
         self.shared.stop.store(false, Relaxed);
+        self.shared.ponderhit.store(false, Relaxed);
         self.shared.tt.new_search();
-        let mut searcher = self.searcher.take().expect("searcher present when idle");
+        let mut searchers = self.searchers.take().expect("searchers present when idle");
         let (pos, game, shared) = (self.pos.clone(), self.game.clone(), self.shared.clone());
         let handle = std::thread::Builder::new()
             .name("search".into())
             .stack_size(64 << 20)
             .spawn(move || {
-                searcher.print_info = true;
-                let r = searcher.go(&pos, &game, &limits, &shared);
-                println!("bestmove {}", r.best.to_uci());
-                searcher
+                searchers[0].print_info = true;
+                let r = go_smp(&mut searchers, &pos, &game, &limits, &shared);
+                match r.pv.get(1) {
+                    Some(p) if r.pv[0] == r.best => println!("bestmove {} ponder {}", r.best.to_uci(), p.to_uci()),
+                    _ => println!("bestmove {}", r.best.to_uci()),
+                }
+                searchers
             })
             .expect("spawn search thread");
         self.worker = Some(handle);
@@ -150,8 +168,37 @@ impl Engine {
                     self.move_overhead = v;
                 }
             }
-            "threads" => {} // single-threaded for now; accepted so GUIs don't complain
-            _ => println!("info string unknown option {name}"),
+            "ponder" => {} // pondering is driven by `go ponder`; the option only announces it
+            "contempt" => {
+                if let Ok(v) = value.parse::<i32>() {
+                    self.contempt = v.clamp(-100, 100);
+                }
+            }
+            "uci_ratingadv" => self.rating_adv = value.trim().parse().ok(),
+            "uci_opponent" => println!("info string opponent: {}", value.trim()),
+            "threads" => {
+                if let Ok(n) = value.parse::<usize>() {
+                    let n = n.clamp(1, 256);
+                    let s = self.searchers.as_mut().expect("idle");
+                    s.truncate(n);
+                    while s.len() < n {
+                        s.push(Box::new(Searcher::new()));
+                    }
+                }
+            }
+            "evalfile" => match crate::nnue::load_current(value.trim()) {
+                Ok(()) => println!(
+                    "info string eval: {}",
+                    if crate::nnue::current().is_some() { format!("NNUE {}", value.trim()) } else { "hand-written".into() }
+                ),
+                Err(e) => println!("info string EvalFile error: {e}"),
+            },
+            _ => {
+                let known = value.trim().parse::<i32>().is_ok_and(|v| crate::params::set(&name, v));
+                if !known {
+                    println!("info string unknown option {name}");
+                }
+            }
         }
     }
 
@@ -165,16 +212,27 @@ impl Engine {
                 println!("id name {NAME}");
                 println!("id author the IronRook authors");
                 println!("option name Hash type spin default 64 min 1 max 65536");
-                println!("option name Threads type spin default 1 min 1 max 1");
+                println!("option name Threads type spin default 1 min 1 max 256");
                 println!("option name Move Overhead type spin default 30 min 0 max 5000");
+                println!("option name Ponder type check default false");
+                println!("option name Contempt type spin default 0 min -100 max 100");
+                println!("option name UCI_Opponent type string default <empty>");
+                println!("option name UCI_RatingAdv type spin default 0 min -10000 max 10000");
+                for line in crate::params::uci_options() {
+                    println!("{line}");
+                }
+                let default_net = if crate::nnue::has_embedded() { "<embedded>" } else { "none" };
+                println!("option name EvalFile type string default {default_net}");
                 println!("uciok");
             }
             "isready" => println!("readyok"),
             "ucinewgame" => {
                 self.finish_search();
                 self.shared.tt.clear();
-                if let Some(s) = self.searcher.as_mut() {
-                    s.clear();
+                if let Some(all) = self.searchers.as_mut() {
+                    for s in all.iter_mut() {
+                        s.clear();
+                    }
                 }
             }
             "position" => {
@@ -183,13 +241,21 @@ impl Engine {
             }
             "go" => self.go(args),
             "stop" => self.finish_search(),
+            "ponderhit" => self.shared.ponderhit.store(true, Relaxed),
             "setoption" => self.set_option(args),
             "quit" => {
                 self.finish_search();
                 return false;
             }
             "d" => println!("{}", self.pos),
-            "eval" => println!("eval {} cp (side to move)", crate::eval::evaluate(&self.pos)),
+            "eval" => {
+                println!("hand-written eval {} cp (side to move)", crate::eval::evaluate(&self.pos));
+                if let Some(net) = crate::nnue::current() {
+                    let mut acc = crate::nnue::Accumulator::default();
+                    net.refresh(&self.pos, &mut acc);
+                    println!("NNUE eval {} cp (side to move)", net.evaluate(&acc, &self.pos));
+                }
+            }
             "perft" => {
                 self.finish_search();
                 self.perft(args.first().and_then(|s| s.parse().ok()).unwrap_or(1));

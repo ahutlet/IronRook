@@ -1,0 +1,98 @@
+"""Write lichess-bot's config.yml for IronRook, from its config.yml.default.
+
+    python make_config.py                     # one game at a time, 5 threads
+    python make_config.py --games 2           # plus one slot kept free for people
+    python make_config.py --no-egtb           # no Lichess tablebase lookups
+
+Run inside the lichess-bot checkout. The token is never written here: the bot
+reads it from the LICHESS_BOT_TOKEN environment variable.
+"""
+
+import argparse
+
+import yaml
+
+ap = argparse.ArgumentParser()
+ap.add_argument("--games", type=int, default=1, help="games at once (more than 1 keeps one for people)")
+ap.add_argument("--threads", type=int, default=5)
+ap.add_argument("--hash", type=int, default=256, help="transposition table, MB")
+ap.add_argument("--no-egtb", action="store_true", help="don't ask Lichess's tablebase in endgames")
+ap.add_argument("--no-ponder", action="store_true", help="don't think on the opponent's time")
+args = ap.parse_args()
+
+c = yaml.safe_load(open("config.yml.default"))
+c["token"] = "set LICHESS_BOT_TOKEN instead"
+c["engine"].update({
+    "dir": "./engines/",
+    "name": "ironrook",
+    "protocol": "uci",
+    # thinking on the opponent's time: tested through python-chess (lichess-bot's
+    # engine layer) with no flags or illegal moves before it was switched on
+    "ponder": not args.no_ponder,
+    "uci_options": {"Threads": args.threads, "Hash": args.hash, "Move Overhead": 60},
+})
+# Endgames with up to 7 pieces are solved; Lichess serves the tables. This is
+# endgame knowledge, not another engine's opinion, and most strong bots use it.
+c["engine"]["online_moves"]["online_egtb"].update({
+    "enabled": not args.no_egtb,
+    "min_time": 5,
+    "max_pieces": 7,
+    "source": "lichess",
+    "move_quality": "best",
+})
+c["engine"]["draw_or_resign"].update({
+    "resign_enabled": True,
+    "resign_score": -1500,
+    "resign_moves": 5,
+    "offer_draw_enabled": True,
+})
+c["challenge"].update({
+    "concurrency": args.games,
+    "games_reserved_for_humans": 1 if args.games > 1 else 0,
+    "accept_bot": True,
+    "only_bot": False,
+    "preference": "human",
+    "max_simultaneous_games_per_user": 1,
+    # bullet is where 3000+ is reachable for bots; blitz and rapid count too
+    "min_base": 60,
+    "max_base": 1800,
+    "max_increment": 30,
+    "min_days": 1,
+    "max_days": float("inf"),
+    "variants": ["standard"],
+    "time_controls": ["bullet", "blitz", "rapid", "classical", "correspondence"],
+    "modes": ["casual", "rated"],
+})
+c["greeting"].update({
+    "hello": "Hi! I'm IronRook: a chess engine written from scratch in Rust, with a neural network trained only on its own games. Good luck!",
+    "goodbye": "Good game!",
+    "hello_spectators": "IronRook: alpha-beta search plus an NNUE trained purely on its own self-play.",
+    "goodbye_spectators": "Thanks for watching!",
+})
+c["matchmaking"].update({
+    "allow_matchmaking": True,
+    "allow_during_games": args.games > 2,
+    "challenge_timeout": 1,
+    # bullet first: 1+0, 1+1, 2+1; a little blitz so that rating moves too
+    "challenge_initial_time": [60, 60, 120, 180],
+    "challenge_increment": [0, 1, 1, 2],
+    "challenge_mode": "rated",
+    "challenge_variant": "standard",
+    # a new bot's rating is a guess: aim wide until it settles, then narrow
+    "opponent_rating_difference": 500,
+    "opponent_min_rating": 600,
+    "opponent_max_rating": 4000,
+    "challenge_filter": "coarse",
+    "challenge_decliner_file_name": "game_records/decliners.txt",
+    "block_list": [f"maia3-79m_{r}" for r in range(600, 2800, 200)],
+})
+# Bullet clocks are tight: lichess-bot hides this much of the clock from the
+# engine to cover network lag (its default of 2000 ms wastes a third of 1+0).
+c["move_overhead"] = 400
+# A restart must never abandon a game (SuperDalix's config did; see its history).
+c["quit_after_all_games_finish"] = True
+c["pgn_directory"] = "game_records"
+
+yaml.safe_dump(c, open("config.yml", "w"), sort_keys=False)
+print(f"config.yml written: IronRook, {args.games} game(s) at once, {args.threads} threads, "
+      f"{args.hash} MB hash, tablebase {'off' if args.no_egtb else 'on'}, ponder {'off' if args.no_ponder else 'on'}")

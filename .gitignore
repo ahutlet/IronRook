@@ -1,4 +1,12 @@
 target/
+target-dev/
 /data/
 /nets/
+/runs/
+/logs/
+/books/
+/bin/
 *.bin
+*.nnue
+*.nnue.check
+__pycache__/

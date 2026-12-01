@@ -86,3 +86,23 @@ fn incremental_hash_matches_fresh() {
         walk(&Position::from_fen(fen).unwrap(), 3);
     }
 }
+
+/// gives_check must agree with actually playing the move, everywhere in a small tree.
+#[test]
+fn gives_check_matches_make() {
+    fn walk(pos: &Position, depth: u32) {
+        let mut all = MoveList::new();
+        generate_all(pos, &mut all);
+        for m in all.iter() {
+            let mut c = pos.clone();
+            c.make(m);
+            assert_eq!(pos.gives_check(m), c.in_check(), "{} {}", pos.to_fen(), m);
+            if depth > 0 {
+                walk(&c, depth - 1);
+            }
+        }
+    }
+    for (fen, _) in CASES {
+        walk(&Position::from_fen(fen).unwrap(), 2);
+    }
+}

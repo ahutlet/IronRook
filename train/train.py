@@ -1,0 +1,212 @@
+"""Trains an IronRook NNUE on self-play data (PyTorch: MPS on the Mac, CUDA, or CPU).
+
+    python train/train.py data/gen0.bin data/gen1.bin --out runs/net1 --hidden 256 --epochs 20
+
+Positions are sampled from all the files together, each file in proportion
+to its size times its weight (`file.bin:0.5` halves a file's share; default 1). Each epoch is one pass worth of samples;
+after every epoch the net is exported to <out>/net-<epoch>.nnue (plus a
+checknet file), and the last one also as <out>/final.nnue. The last --val
+positions of the LAST file are held out for validation and never trained on.
+"""
+
+import argparse
+import json
+import os
+import queue
+import sys
+import threading
+import time
+
+import numpy as np
+import torch
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import ironrook  # noqa: E402
+
+
+class Net(torch.nn.Module):
+    def __init__(self, hidden, buckets):
+        super().__init__()
+        self.ft = torch.nn.Linear(ironrook.INPUTS, hidden)
+        self.out = torch.nn.Linear(2 * hidden, buckets)
+
+    def forward(self, x_us, x_them, bucket):
+        a = torch.clamp(self.ft(x_us), 0.0, 1.0) ** 2
+        b = torch.clamp(self.ft(x_them), 0.0, 1.0) ** 2
+        return self.out(torch.cat([a, b], dim=1)).gather(1, bucket.unsqueeze(1)).squeeze(1)
+
+    def clip(self):
+        with torch.no_grad():
+            for p in self.parameters():
+                p.clamp_(-ironrook.CLIP, ironrook.CLIP)
+
+    def float_weights(self):
+        ft_w = self.ft.weight.detach().cpu().numpy().T  # [INPUTS][H]
+        ft_b = self.ft.bias.detach().cpu().numpy()
+        out_w = self.out.weight.detach().cpu().numpy()  # [buckets][2H]
+        out_b = self.out.bias.detach().cpu().numpy()
+        return ft_w, ft_b, out_w, out_b
+
+
+def pick_device(name):
+    if name != "auto":
+        return torch.device(name)
+    if torch.backends.mps.is_available():
+        return torch.device("mps")
+    if torch.cuda.is_available():
+        return torch.device("cuda")
+    return torch.device("cpu")
+
+
+def prepare(batch, wdl, n_buckets):
+    rows, f_us, f_them = ironrook.features(batch)
+    return rows, f_us, f_them, ironrook.targets(batch, wdl), ironrook.buckets(batch, n_buckets), len(batch)
+
+
+def to_device(prepared, device):
+    rows, f_us, f_them, target, bucket, n = prepared
+    r = torch.from_numpy(rows).to(device)
+    x_us = torch.zeros(n, ironrook.INPUTS, device=device)
+    x_them = torch.zeros(n, ironrook.INPUTS, device=device)
+    x_us[r, torch.from_numpy(f_us).to(device)] = 1.0
+    x_them[r, torch.from_numpy(f_them).to(device)] = 1.0
+    return x_us, x_them, torch.from_numpy(target).to(device), torch.from_numpy(bucket).to(device)
+
+
+class Pool:
+    """Several data files sampled as one: the last `val` records of the last file are excluded."""
+
+    def __init__(self, specs, val, limit):
+        paths, weights = [], []
+        for spec in specs:
+            path, _, w = spec.partition(":")
+            paths.append(path)
+            weights.append(float(w) if w else 1.0)
+        self.files = [ironrook.load(p) for p in paths]
+        sizes = [len(f) for f in self.files]
+        if limit:
+            sizes = [min(s, limit) for s in sizes]
+        self.val = np.array(self.files[-1][sizes[-1] - val : sizes[-1]])
+        sizes[-1] -= val
+        self.sizes = sizes
+        self.n = int(sum(sizes))
+        share = np.array([s * w for s, w in zip(sizes, weights)], dtype=np.float64)
+        self.p = share / share.sum()
+
+    def sample(self, rng, k):
+        counts = rng.multinomial(k, self.p)
+        parts = [
+            np.asarray(self.files[f][np.sort(rng.integers(0, self.sizes[f], c))])
+            for f, c in enumerate(counts)
+            if c > 0
+        ]
+        return np.concatenate(parts) if len(parts) > 1 else parts[0]
+
+
+def loader(pool, batch_size, wdl, n_buckets, seed, out_q, stop):
+    rng = np.random.default_rng(seed)
+    while not stop.is_set():
+        item = prepare(pool.sample(rng, batch_size), wdl, n_buckets)
+        while not stop.is_set():
+            try:
+                out_q.put(item, timeout=0.5)
+                break
+            except queue.Full:
+                pass
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("data", nargs="+", help="datagen .bin files, each optionally file.bin:weight")
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--hidden", type=int, default=256, choices=[256, 512, 768, 1024])
+    ap.add_argument("--buckets", type=int, default=8, help="output buckets by piece count (1 = none)")
+    ap.add_argument("--batch", type=int, default=16384)
+    ap.add_argument("--epochs", type=int, default=20)
+    ap.add_argument("--epoch-positions", type=int, default=0, help="positions per epoch (default: the training set size)")
+    ap.add_argument("--lr", type=float, default=1e-3)
+    ap.add_argument("--final-lr", type=float, default=1e-5)
+    ap.add_argument("--wdl", type=float, default=0.25, help="share of the target taken from the game result")
+    ap.add_argument("--val", type=int, default=200_000)
+    ap.add_argument("--limit", type=int, default=0, help="use only the first N positions of each file")
+    ap.add_argument("--device", default="auto")
+    ap.add_argument("--loaders", type=int, default=2)
+    ap.add_argument("--seed", type=int, default=1)
+    args = ap.parse_args()
+
+    os.makedirs(args.out, exist_ok=True)
+    pool = Pool(args.data, args.val, args.limit)
+    n_train = pool.n
+    assert n_train > args.batch, f"only {n_train} training positions"
+    val = pool.val
+    steps_per_epoch = max(1, (args.epoch_positions or n_train) // args.batch)
+    total_steps = steps_per_epoch * args.epochs
+    device = pick_device(args.device)
+    torch.manual_seed(args.seed)
+    print(f"{n_train} training positions from {len(pool.files)} file(s) {pool.sizes} (shares {np.round(pool.p, 3).tolist()}), "
+          f"{len(val)} validation, hidden {args.hidden}, "
+          f"{args.epochs} epochs x {steps_per_epoch} steps of {args.batch}, device {device}", flush=True)
+    with open(os.path.join(args.out, "args.json"), "w") as f:
+        json.dump(vars(args), f, indent=1)
+
+    model = Net(args.hidden, args.buckets).to(device)
+    opt = torch.optim.Adam(model.parameters(), lr=args.lr)
+    decay = (args.final_lr / args.lr) ** (1.0 / max(1, total_steps))
+    sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda s: decay**s)
+
+    val_dev = [to_device(prepare(val[i : i + 65536], args.wdl, args.buckets), device) for i in range(0, len(val), 65536)]
+
+    def val_loss():
+        model.eval()
+        tot, cnt = 0.0, 0
+        with torch.no_grad():
+            for x_us, x_them, t, bk in val_dev:
+                p = torch.sigmoid(model(x_us, x_them, bk))
+                tot += float(((p - t) ** 2).sum())
+                cnt += len(t)
+        model.train()
+        return tot / cnt
+
+    q = queue.Queue(maxsize=16)
+    stop = threading.Event()
+    threads = [
+        threading.Thread(target=loader, args=(pool, args.batch, args.wdl, args.buckets, args.seed * 1000 + i, q, stop), daemon=True)
+        for i in range(args.loaders)
+    ]
+    for t in threads:
+        t.start()
+
+    print(f"epoch 0  val {val_loss():.6f}", flush=True)
+    step = 0
+    try:
+        for epoch in range(1, args.epochs + 1):
+            t0 = time.time()
+            running = 0.0
+            for _ in range(steps_per_epoch):
+                x_us, x_them, t, bk = to_device(q.get(), device)
+                p = torch.sigmoid(model(x_us, x_them, bk))
+                loss = ((p - t) ** 2).mean()
+                opt.zero_grad(set_to_none=True)
+                loss.backward()
+                opt.step()
+                sched.step()
+                model.clip()
+                running += float(loss.detach())
+                step += 1
+            dt = time.time() - t0
+            vl = val_loss()
+            path = os.path.join(args.out, f"net-{epoch:03d}.nnue")
+            qnet = ironrook.export(path, *model.float_weights())
+            ironrook.write_check(path + ".check", qnet, val[:2000])
+            torch.save({"model": model.state_dict(), "args": vars(args), "epoch": epoch}, os.path.join(args.out, "last.pt"))
+            print(f"epoch {epoch}  train {running / steps_per_epoch:.6f}  val {vl:.6f}  "
+                  f"lr {sched.get_last_lr()[0]:.2e}  {steps_per_epoch * args.batch / dt:,.0f} pos/s  -> {path}", flush=True)
+    finally:
+        stop.set()
+    final = os.path.join(args.out, "final.nnue")
+    ironrook.export(final, *model.float_weights())
+    print(f"done: {final}", flush=True)
+
+
+if __name__ == "__main__":
+    main()
