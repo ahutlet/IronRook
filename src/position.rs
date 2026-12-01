@@ -207,6 +207,14 @@ impl Position {
         {
             return Err("each side needs exactly one king".into());
         }
+        if pos.pieces[PAWN] & 0xFF00_0000_0000_00FF != 0 {
+            return Err("pawns on the first or last rank".into());
+        }
+        // A position where the side to move could take the king never arises
+        // in a game, and the search assumes it can't.
+        if pos.attacked_by(pos.king_sq(pos.stm ^ 1), pos.stm, pos.occ()) {
+            return Err("the side not to move is in check".into());
+        }
         pos.update_check_info();
         Ok(pos)
     }

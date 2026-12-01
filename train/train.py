@@ -25,23 +25,46 @@ import ironrook  # noqa: E402
 
 
 class Net(torch.nn.Module):
-    def __init__(self, hidden, buckets):
+    """With king buckets, a shared "factor" weight set (one 768-input layer
+    every bucket adds) lets the buckets learn from each other's positions;
+    it is folded into each bucket's weights on export."""
+
+    def __init__(self, hidden, buckets, inputs=ironrook.PLAIN):
         super().__init__()
-        self.ft = torch.nn.Linear(ironrook.INPUTS, hidden)
+        self.inputs = inputs
+        self.ft = torch.nn.Linear(inputs.size, hidden)
+        self.fact = None
+        if inputs.k > 1:
+            self.fact = torch.nn.Linear(ironrook.INPUTS, hidden, bias=False)
+            with torch.no_grad():
+                self.ft.weight.zero_()
         self.out = torch.nn.Linear(2 * hidden, buckets)
 
+    def transform(self, x):
+        y = self.ft(x)
+        if self.fact is not None:
+            y = y + self.fact(x.view(x.shape[0], self.inputs.k, ironrook.INPUTS).sum(dim=1))
+        return y
+
     def forward(self, x_us, x_them, bucket):
-        a = torch.clamp(self.ft(x_us), 0.0, 1.0) ** 2
-        b = torch.clamp(self.ft(x_them), 0.0, 1.0) ** 2
+        a = torch.clamp(self.transform(x_us), 0.0, 1.0) ** 2
+        b = torch.clamp(self.transform(x_them), 0.0, 1.0) ** 2
         return self.out(torch.cat([a, b], dim=1)).gather(1, bucket.unsqueeze(1)).squeeze(1)
 
     def clip(self):
         with torch.no_grad():
             for p in self.parameters():
                 p.clamp_(-ironrook.CLIP, ironrook.CLIP)
+            if self.fact is not None:
+                # The folded weights (bucket + factor) must stay within CLIP too.
+                f = self.fact.weight.unsqueeze(1)  # [H][1][768]
+                w = self.ft.weight.view(-1, self.inputs.k, ironrook.INPUTS)
+                w.copy_(torch.minimum(torch.maximum(w, -ironrook.CLIP - f), ironrook.CLIP - f))
 
     def float_weights(self):
         ft_w = self.ft.weight.detach().cpu().numpy().T  # [INPUTS][H]
+        if self.fact is not None:
+            ft_w = ft_w + np.tile(self.fact.weight.detach().cpu().numpy().T, (self.inputs.k, 1))
         ft_b = self.ft.bias.detach().cpu().numpy()
         out_w = self.out.weight.detach().cpu().numpy()  # [buckets][2H]
         out_b = self.out.bias.detach().cpu().numpy()
@@ -58,16 +81,16 @@ def pick_device(name):
     return torch.device("cpu")
 
 
-def prepare(batch, wdl, n_buckets):
-    rows, f_us, f_them = ironrook.features(batch)
-    return rows, f_us, f_them, ironrook.targets(batch, wdl), ironrook.buckets(batch, n_buckets), len(batch)
+def prepare(batch, wdl, n_buckets, inputs):
+    rows, f_us, f_them = ironrook.features(batch, inputs)
+    return rows, f_us, f_them, ironrook.targets(batch, wdl), ironrook.buckets(batch, n_buckets), len(batch), inputs.size
 
 
 def to_device(prepared, device):
-    rows, f_us, f_them, target, bucket, n = prepared
+    rows, f_us, f_them, target, bucket, n, size = prepared
     r = torch.from_numpy(rows).to(device)
-    x_us = torch.zeros(n, ironrook.INPUTS, device=device)
-    x_them = torch.zeros(n, ironrook.INPUTS, device=device)
+    x_us = torch.zeros(n, size, device=device)
+    x_them = torch.zeros(n, size, device=device)
     x_us[r, torch.from_numpy(f_us).to(device)] = 1.0
     x_them[r, torch.from_numpy(f_them).to(device)] = 1.0
     return x_us, x_them, torch.from_numpy(target).to(device), torch.from_numpy(bucket).to(device)
@@ -103,10 +126,10 @@ class Pool:
         return np.concatenate(parts) if len(parts) > 1 else parts[0]
 
 
-def loader(pool, batch_size, wdl, n_buckets, seed, out_q, stop):
+def loader(pool, batch_size, wdl, n_buckets, inputs, seed, out_q, stop):
     rng = np.random.default_rng(seed)
     while not stop.is_set():
-        item = prepare(pool.sample(rng, batch_size), wdl, n_buckets)
+        item = prepare(pool.sample(rng, batch_size), wdl, n_buckets, inputs)
         while not stop.is_set():
             try:
                 out_q.put(item, timeout=0.5)
@@ -121,6 +144,8 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--hidden", type=int, default=256, choices=[256, 512, 768, 1024])
     ap.add_argument("--buckets", type=int, default=8, help="output buckets by piece count (1 = none)")
+    ap.add_argument("--inputs", default="plain", choices=sorted(ironrook.INPUT_SETS),
+                    help="input layout: plain, mirror (left-right by own king), kb4 (mirror + 4 king buckets)")
     ap.add_argument("--batch", type=int, default=16384)
     ap.add_argument("--epochs", type=int, default=20)
     ap.add_argument("--epoch-positions", type=int, default=0, help="positions per epoch (default: the training set size)")
@@ -144,17 +169,18 @@ def main():
     device = pick_device(args.device)
     torch.manual_seed(args.seed)
     print(f"{n_train} training positions from {len(pool.files)} file(s) {pool.sizes} (shares {np.round(pool.p, 3).tolist()}), "
-          f"{len(val)} validation, hidden {args.hidden}, "
+          f"{len(val)} validation, hidden {args.hidden}, inputs {args.inputs}, "
           f"{args.epochs} epochs x {steps_per_epoch} steps of {args.batch}, device {device}", flush=True)
     with open(os.path.join(args.out, "args.json"), "w") as f:
         json.dump(vars(args), f, indent=1)
 
-    model = Net(args.hidden, args.buckets).to(device)
+    inputs = ironrook.INPUT_SETS[args.inputs]
+    model = Net(args.hidden, args.buckets, inputs).to(device)
     opt = torch.optim.Adam(model.parameters(), lr=args.lr)
     decay = (args.final_lr / args.lr) ** (1.0 / max(1, total_steps))
     sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda s: decay**s)
 
-    val_dev = [to_device(prepare(val[i : i + 65536], args.wdl, args.buckets), device) for i in range(0, len(val), 65536)]
+    val_dev = [to_device(prepare(val[i : i + 65536], args.wdl, args.buckets, inputs), device) for i in range(0, len(val), 65536)]
 
     def val_loss():
         model.eval()
@@ -170,7 +196,7 @@ def main():
     q = queue.Queue(maxsize=16)
     stop = threading.Event()
     threads = [
-        threading.Thread(target=loader, args=(pool, args.batch, args.wdl, args.buckets, args.seed * 1000 + i, q, stop), daemon=True)
+        threading.Thread(target=loader, args=(pool, args.batch, args.wdl, args.buckets, inputs, args.seed * 1000 + i, q, stop), daemon=True)
         for i in range(args.loaders)
     ]
     for t in threads:
@@ -196,15 +222,15 @@ def main():
             dt = time.time() - t0
             vl = val_loss()
             path = os.path.join(args.out, f"net-{epoch:03d}.nnue")
-            qnet = ironrook.export(path, *model.float_weights())
-            ironrook.write_check(path + ".check", qnet, val[:2000])
+            qnet = ironrook.export(path, *model.float_weights(), inputs)
+            ironrook.write_check(path + ".check", qnet, val[:2000], inputs)
             torch.save({"model": model.state_dict(), "args": vars(args), "epoch": epoch}, os.path.join(args.out, "last.pt"))
             print(f"epoch {epoch}  train {running / steps_per_epoch:.6f}  val {vl:.6f}  "
                   f"lr {sched.get_last_lr()[0]:.2e}  {steps_per_epoch * args.batch / dt:,.0f} pos/s  -> {path}", flush=True)
     finally:
         stop.set()
     final = os.path.join(args.out, "final.nnue")
-    ironrook.export(final, *model.float_weights())
+    ironrook.export(final, *model.float_weights(), inputs)
     print(f"done: {final}", flush=True)
 
 

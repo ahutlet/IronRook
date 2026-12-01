@@ -106,3 +106,14 @@ fn gives_check_matches_make() {
         walk(&Position::from_fen(fen).unwrap(), 2);
     }
 }
+
+#[test]
+fn impossible_positions_are_rejected() {
+    // Black's king is in check with White to move (queen on the long diagonal).
+    assert!(Position::from_fen("8/8/8/3k4/8/8/8/4K2Q w - - 0 1").is_err());
+    assert!(Position::from_fen("4k2P/8/8/8/8/8/8/4K3 w - - 0 1").is_err());
+    assert!(Position::from_fen("8/8/8/8/8/8/8/4K3 w - - 0 1").is_err());
+    // The same material, legal.
+    assert!(Position::from_fen("8/8/3k4/8/8/8/8/4K2Q w - - 0 1").is_ok());
+    assert!(Position::from_fen("8/8/8/3k4/8/8/8/4K2Q b - - 0 1").is_ok());
+}

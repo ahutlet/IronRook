@@ -1,7 +1,8 @@
 """IronRook training data and network files, in numpy only (no torch).
 
 - RECORD: the 32-byte position record written by `ironrook datagen` (src/data.rs).
-- features(): a batch of records -> NNUE feature indices for both perspectives.
+- features(): a batch of records -> NNUE feature indices for both perspectives
+  (optionally mirrored and king-bucketed: see Inputs / INPUT_SETS).
 - export(): float weights -> the engine's quantised .nnue file (src/nnue.rs).
 - int_eval(): the engine's integer evaluation, bit for bit, for parity checks.
 """
@@ -33,6 +34,37 @@ CLIP = 1.98  # |weight| limit so quantised values fit the engine's 16-bit maths
 PIECE_CHARS = "PNBRQK"
 
 
+class Inputs:
+    """Input layout: optional left-right mirroring (own king on files e-h)
+    and king buckets (a bucket per own-king square, relative to the
+    perspective). Matches nnue::Network::orient."""
+
+    def __init__(self, name, mirror, layout):
+        self.name, self.mirror = name, mirror
+        self.layout = np.asarray(layout, dtype=np.int64)
+        self.k = int(self.layout.max()) + 1
+        self.size = self.k * INPUTS
+        if mirror:
+            assert all(self.layout[sq] == self.layout[sq ^ 7] for sq in range(64))
+
+
+def _kb4():
+    """a1-b1, c1-d1, rank 2, ranks 3-8 (mirrored onto files a-d)."""
+    out = []
+    for sq in range(64):
+        f, r = min(sq % 8, 7 - sq % 8), sq // 8
+        out.append((1 if f >= 2 else 0) if r == 0 else (2 if r == 1 else 3))
+    return out
+
+
+INPUT_SETS = {
+    "plain": Inputs("plain", False, [0] * 64),
+    "mirror": Inputs("mirror", True, [0] * 64),
+    "kb4": Inputs("kb4", True, _kb4()),
+}
+PLAIN = INPUT_SETS["plain"]
+
+
 def load(path):
     """Memory-maps a data file (a trailing partial record is ignored)."""
     n = os.path.getsize(path) // RECORD.itemsize
@@ -50,11 +82,19 @@ def decode(batch):
     return rows, sqs.astype(np.int64), (nib >> 3).astype(np.int64), (nib & 7).astype(np.int64)
 
 
-def features(batch):
+def features(batch, inputs=PLAIN):
     """-> rows, side-to-move features, other-side features (matching nnue::feature)."""
     rows, sqs, colour, ptype = decode(batch)
-    fw = (colour != 0) * 384 + ptype * 64 + sqs
-    fb = (colour != 1) * 384 + ptype * 64 + (sqs ^ 56)
+    n = len(batch)
+    king = ptype == 5
+    wk, bk = np.zeros(n, np.int64), np.zeros(n, np.int64)
+    wk[rows[king & (colour == 0)]] = sqs[king & (colour == 0)]
+    bk[rows[king & (colour == 1)]] = sqs[king & (colour == 1)]
+    kw, kb = wk[rows], bk[rows] ^ 56  # each perspective's own king, relative
+    flip_w = np.where((kw % 8 >= 4) & inputs.mirror, 7, 0)
+    flip_b = 56 ^ np.where((kb % 8 >= 4) & inputs.mirror, 7, 0)
+    fw = inputs.layout[kw] * INPUTS + (colour != 0) * 384 + ptype * 64 + (sqs ^ flip_w)
+    fb = inputs.layout[kb] * INPUTS + (colour != 1) * 384 + ptype * 64 + (sqs ^ flip_b)
     black_to_move = batch["stm"][rows] == 1
     f_us = np.where(black_to_move, fb, fw)
     f_them = np.where(black_to_move, fw, fb)
@@ -112,11 +152,16 @@ def quantise(ft_w, ft_b, out_w, out_b):
     return q(ft_w, QA), q(ft_b, QA), q(out_w, QB), q(out_b, QA * QB)
 
 
-def export(path, ft_w, ft_b, out_w, out_b):
+def export(path, ft_w, ft_b, out_w, out_b, inputs=PLAIN):
     qw, qb, qo, qob = quantise(ft_w, ft_b, out_w, out_b)
     hidden = qw.shape[1]
+    assert qw.shape[0] == inputs.size
     with open(path + ".tmp", "wb") as f:
-        f.write(b"HDXN" + struct.pack("<III", 2, hidden, len(qob)))
+        if inputs.k == 1 and not inputs.mirror:
+            f.write(b"HDXN" + struct.pack("<III", 2, hidden, len(qob)))
+        else:
+            f.write(b"HDXN" + struct.pack("<IIIII", 3, hidden, len(qob), int(inputs.mirror), inputs.k))
+            f.write(inputs.layout.astype(np.uint8).tobytes())
         for a in (qw, qb, qo, qob):
             f.write(np.ascontiguousarray(a).tobytes())
     os.replace(path + ".tmp", path)
@@ -128,12 +173,12 @@ def _tdiv(a, b):
     return np.where(a < 0, -((-a) // b), a // b)
 
 
-def int_eval(q, batch):
+def int_eval(q, batch, inputs=PLAIN):
     """The engine's evaluation (centipawns, side to move) for each record."""
     qw, qb, qo, qob = (np.asarray(x, dtype=np.int64) for x in q)
     hidden = qw.shape[1]
     n = len(batch)
-    rows, f_us, f_them = features(batch)
+    rows, f_us, f_them = features(batch, inputs)
     acc_us = np.tile(qb, (n, 1))
     acc_them = np.tile(qb, (n, 1))
     np.add.at(acc_us, rows, qw[f_us])
@@ -149,9 +194,9 @@ def int_eval(q, batch):
     return _tdiv((_tdiv(total, QA) + qob[b]) * SCALE, QA * QB)
 
 
-def write_check(path, q, batch):
+def write_check(path, q, batch, inputs=PLAIN):
     """`fen;eval` lines for `ironrook checknet`."""
-    evals = int_eval(q, batch)
+    evals = int_eval(q, batch, inputs)
     with open(path, "w") as f:
         for rec, e in zip(batch, evals):
             f.write(f"{fen(rec)};{int(e)}\n")

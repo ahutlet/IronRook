@@ -39,6 +39,17 @@ ironrook-match a=./new b=./old a.EvalFile=netB.nnue b.EvalFile=netA.nnue book=bo
 generator, enforces clocks, adjudicates clear results and stops an SPRT as
 soon as the log-likelihood ratio crosses ±2.94 (α = β = 0.05).
 
+The data lives in a private Hugging Face dataset as well (a backup, and a fast
+source for rented machines): `tools/hf_data.py push data/gen3.bin` compresses,
+uploads and verifies a file; `tools/hf_data.py pull gen3.bin` brings it back
+and checks its SHA-256. The token is read from `~/.hf.env`.
+
+`tools/remote_datagen.sh` runs self-play on any Linux x86-64 machine reachable
+by ssh (a rented many-core box, say): it builds a static binary with the
+network built in, starts datagen there in the compact games format, and
+`fetch` brings the file home size-checked (`ironrook unpack` turns it into
+training records).
+
 ## Layout
 
 - `src/types.rs`: squares, pieces, the 16-bit move.
@@ -55,6 +66,7 @@ soon as the log-likelihood ratio crosses ±2.94 (α = β = 0.05).
 - `src/bin/ironrook-match.rs`: the match / SPRT runner.
 - `train/ironrook.py` (numpy only: records, features, export, bit-exact integer eval), `train/train.py` (PyTorch).
 - `lichess/`: the Lichess bot (lichess-bot in Docker on the home server; see below).
+- `tools/`: deploy, gauntlet, SPSA tuning, Lichess game lists and reviews, the Hugging Face data tool.
 
 ## Lichess
 

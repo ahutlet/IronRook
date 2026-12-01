@@ -434,11 +434,20 @@ impl Searcher {
             self.hard_ms = t;
         } else if let Some(time) = limits.time {
             let avail = time.saturating_sub(overhead).max(1);
-            // Without an increment the clock must last the whole game, and on
-            // Lichess network lag eats ~0.2 s a move on top: plan over more moves
-            // (1+0 games ended with 1 s left after 57 moves at a 30-move horizon).
+            // Without an increment the clock must last the whole game: plan
+            // over more moves (1+0 games ended with 1 s left after 57 moves at
+            // a 30-move horizon).
             let mtg = limits.movestogo.unwrap_or(if limits.inc == 0 { 40 } else { 20 }).clamp(1, 50);
-            let base = avail / mtg + limits.inc * 3 / 4;
+            let base = if get(P::TmLag) != 0 {
+                // The overhead (network lag on Lichess) is paid on every move,
+                // not once: plan with the clock left after paying it for each
+                // move to go, as Stockfish does.
+                // (Floored, so a low clock still gets a few milliseconds.)
+                ((time + limits.inc * (mtg - 1)).saturating_sub(overhead * (mtg + 2)) / mtg).max(avail / (4 * mtg))
+            } else {
+                avail / mtg + limits.inc * 3 / 4
+            }
+            .max(1);
             self.hard_ms = (base * 3).min(avail * 4 / 10).max(1);
             self.soft_ms = (base * 6 / 10).min(self.hard_ms);
         }
@@ -673,9 +682,17 @@ impl Searcher {
     /// Records the move leading to `ply` (NNUE delta and continuation key).
     #[inline]
     fn push_move(&mut self, pos: &Position, m: Move, ply: usize) {
-        if self.net.is_some() {
-            self.nn.dirty[ply] = if m.is_null() { Dirty::default() } else { Dirty::of_move(pos, m) };
-            self.nn.ok[ply] = false;
+        if let Some(net) = &self.net {
+            if !m.is_null() && net.needs_refresh(pos, m) {
+                // The king changed bucket or mirror half: rebuild (rare).
+                let mut child = pos.clone();
+                child.make(m);
+                net.refresh(&child, &mut self.nn.acc[ply]);
+                self.nn.ok[ply] = true;
+            } else {
+                self.nn.dirty[ply] = if m.is_null() { Dirty::default() } else { Dirty::of_move(pos, m) };
+                self.nn.ok[ply] = false;
+            }
         }
         self.cont_key[ply] = if m.is_null() { NO_KEY } else { pos.board[m.from()] as usize * 64 + m.to() };
     }

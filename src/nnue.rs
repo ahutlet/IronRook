@@ -1,11 +1,15 @@
-//! NNUE evaluation: (768 → H)×2 → buckets, SCReLU. H is read from the file
+//! NNUE evaluation: (K×768 → H)×2 → buckets, SCReLU. H is read from the file
 //! (256, 512, 768 or 1024; the hot loops are compiled for each); the output
 //! layer has one set of weights per material bucket (1 = no buckets).
 //!
 //! Inputs: one feature per (piece colour relative to the perspective, piece
 //! type, square), with the board flipped for black's perspective, so both
 //! halves of the accumulator are "own pieces first". The side to move's half
-//! goes into the first half of the output layer.
+//! goes into the first half of the output layer. Optionally (version 3) the
+//! board is also mirrored left-right when the perspective's own king is on
+//! files e-h, and there are K sets of input weights chosen by that king's
+//! square (a 64-entry layout, relative to the perspective). A king move that
+//! changes either makes that position's accumulator be rebuilt from scratch.
 //!
 //! Output bucket: `min((pieces - 2) * buckets / 31, buckets - 1)`, pieces
 //! counted with both kings.
@@ -13,9 +17,10 @@
 //! Quantisation: feature transformer ×QA, output weights ×QB, output bias
 //! ×QA·QB; eval = (Σ screlu(acc)·w / QA + bias) · SCALE / (QA·QB).
 //!
-//! File format (little-endian): `HDXN`, u32 version (1 or 2), u32 hidden
-//! size, u32 buckets (version 1: reserved, one bucket); then ft weights
-//! [768][H] i16, ft bias [H] i16, output weights [buckets][2H] i16 (side to
+//! File format (little-endian): `HDXN`, u32 version (1, 2 or 3), u32 hidden
+//! size, u32 buckets (version 1: reserved, one bucket); version 3 adds u32
+//! flags (bit 0: mirror), u32 K and the layout as 64 bytes; then ft weights
+//! [K×768][H] i16, ft bias [H] i16, output weights [buckets][2H] i16 (side to
 //! move first), output biases [buckets] i16.
 
 use crate::position::Position;
@@ -32,12 +37,25 @@ pub const SCALE: i32 = 400;
 pub struct Network {
     pub hidden: usize,
     pub buckets: usize,
-    /// [INPUTS][hidden]
+    /// Mirror the board left-right when the own king is on files e-h.
+    pub mirror: bool,
+    /// Number of king input buckets, and each relative king square's bucket.
+    pub kbuckets: usize,
+    pub layout: [u8; 64],
+    /// [kbuckets * INPUTS][hidden]
     pub ft_w: Vec<i16>,
     pub ft_b: Vec<i16>,
     /// [buckets][2 * hidden], side to move's half first.
     pub out_w: Vec<i16>,
     pub out_b: Vec<i16>,
+}
+
+/// How one perspective sees the board: its king bucket's first feature and
+/// the square flip (56 for black's view, ^7 when mirrored).
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct Orient {
+    pub base: u32,
+    pub flip: u8,
 }
 
 #[derive(Clone, Copy)]
@@ -46,23 +64,18 @@ pub struct Accumulator {
     /// `v[WHITE]` is white's perspective, `v[BLACK]` black's; the first
     /// `hidden` entries are used.
     pub v: [[i16; MAX_HIDDEN]; 2],
+    pub orient: [Orient; 2],
 }
 
 impl Default for Accumulator {
     fn default() -> Self {
-        Accumulator { v: [[0; MAX_HIDDEN]; 2] }
+        Accumulator { v: [[0; MAX_HIDDEN]; 2], orient: [Orient::default(); 2] }
     }
 }
 
 #[inline(always)]
-pub fn feature(persp: usize, piece: u8, sq: usize) -> usize {
-    let c = piece_color(piece);
-    let t = piece_type(piece);
-    if persp == WHITE {
-        ((c != WHITE) as usize) * 384 + t * 64 + sq
-    } else {
-        ((c != BLACK) as usize) * 384 + t * 64 + (sq ^ 56)
-    }
+pub fn feature(o: Orient, persp: usize, piece: u8, sq: usize) -> usize {
+    o.base as usize + ((piece_color(piece) != persp) as usize) * 384 + piece_type(piece) * 64 + (sq ^ o.flip as usize)
 }
 
 #[inline(always)]
@@ -93,6 +106,7 @@ fn screlu_dot<const H: usize>(x: &[i16; H], w: &[i16; H]) -> i32 {
 }
 
 const HEADER: usize = 16;
+const HEADER_V3: usize = HEADER + 8 + 64;
 
 impl Network {
     pub fn from_bytes(b: &[u8]) -> Result<Box<Network>, String> {
@@ -102,28 +116,42 @@ impl Network {
         let word = |i: usize| u32::from_le_bytes(b[i..i + 4].try_into().unwrap());
         let version = word(4);
         let hidden = word(8) as usize;
-        let buckets = match version {
-            1 => 1,
-            2 => word(12) as usize,
+        let (buckets, header) = match version {
+            1 => (1, HEADER),
+            2 => (word(12) as usize, HEADER),
+            3 if b.len() >= HEADER_V3 => (word(12) as usize, HEADER_V3),
             v => return Err(format!("unsupported network version {v}")),
         };
+        let (mut mirror, mut kbuckets, mut layout) = (false, 1, [0u8; 64]);
+        if version == 3 {
+            mirror = word(16) & 1 != 0;
+            kbuckets = word(20) as usize;
+            layout.copy_from_slice(&b[24..88]);
+            if !(1..=32).contains(&kbuckets) || layout.iter().any(|&k| k as usize >= kbuckets) {
+                return Err(format!("bad king buckets ({kbuckets}, layout {layout:?})"));
+            }
+            if mirror && (0..64).any(|sq| layout[sq] != layout[sq ^ 7]) {
+                return Err("a mirrored network needs a left-right symmetric king layout".into());
+            }
+        }
         if !SIZES.contains(&hidden) {
             return Err(format!("unsupported hidden size {hidden} (supported: {SIZES:?})"));
         }
         if !(1..=16).contains(&buckets) {
             return Err(format!("unsupported bucket count {buckets}"));
         }
-        let want = HEADER + 2 * (INPUTS * hidden + hidden + buckets * 2 * hidden + buckets);
+        let inputs = kbuckets * INPUTS;
+        let want = header + 2 * (inputs * hidden + hidden + buckets * 2 * hidden + buckets);
         if b.len() != want {
             return Err(format!("network file is {} bytes, expected {want}", b.len()));
         }
-        let mut vals = b[HEADER..].chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]]));
+        let mut vals = b[header..].chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]]));
         let mut take = |n: usize| (&mut vals).take(n).collect::<Vec<i16>>();
-        let ft_w = take(INPUTS * hidden);
+        let ft_w = take(inputs * hidden);
         let ft_b = take(hidden);
         let out_w = take(buckets * 2 * hidden);
         let out_b = take(buckets);
-        Ok(Box::new(Network { hidden, buckets, ft_w, ft_b, out_w, out_b }))
+        Ok(Box::new(Network { hidden, buckets, mirror, kbuckets, layout, ft_w, ft_b, out_w, out_b }))
     }
 
     pub fn load(path: &str) -> Result<Box<Network>, String> {
@@ -132,21 +160,45 @@ impl Network {
     }
 
     pub fn describe(&self) -> String {
-        format!("(768 -> {})x2 -> {}", self.hidden, self.buckets)
+        let inputs = match (self.kbuckets, self.mirror) {
+            (1, false) => "768".to_string(),
+            (1, true) => "768 mirrored".to_string(),
+            (k, m) => format!("{k}x768{}", if m { " mirrored" } else { "" }),
+        };
+        format!("({inputs} -> {})x2 -> {}", self.hidden, self.buckets)
+    }
+
+    /// How `persp` sees the board with its king on `king_sq`.
+    #[inline]
+    pub fn orient(&self, king_sq: usize, persp: usize) -> Orient {
+        let vflip = if persp == BLACK { 56 } else { 0 };
+        let k = king_sq ^ vflip;
+        let mirrored = self.mirror && file_of(k) >= 4;
+        Orient { base: self.layout[k] as u32 * INPUTS as u32, flip: (vflip ^ if mirrored { 7 } else { 0 }) as u8 }
+    }
+
+    /// Whether `m` moves the side to move's king into another king bucket
+    /// or mirror half (its accumulator must then be rebuilt).
+    #[inline]
+    pub fn needs_refresh(&self, pos: &Position, m: Move) -> bool {
+        if self.kbuckets == 1 && !self.mirror {
+            return false;
+        }
+        let from = m.from();
+        piece_type(pos.board[from]) == KING && self.orient(from, pos.stm) != self.orient(m.to(), pos.stm)
     }
 
     /// The accumulator for `pos`, built from scratch.
     pub fn refresh(&self, pos: &Position, acc: &mut Accumulator) {
         let h = self.hidden;
         for persp in [WHITE, BLACK] {
+            let o = self.orient(pos.king_sq(persp), persp);
+            acc.orient[persp] = o;
             acc.v[persp][..h].copy_from_slice(&self.ft_b);
-        }
-        let mut occ = pos.occ();
-        while occ != 0 {
-            let sq = pop_lsb(&mut occ);
-            let p = pos.board[sq];
-            for persp in [WHITE, BLACK] {
-                let f = feature(persp, p, sq);
+            let mut occ = pos.occ();
+            while occ != 0 {
+                let sq = pop_lsb(&mut occ);
+                let f = feature(o, persp, pos.board[sq], sq);
                 let row = &self.ft_w[f * h..(f + 1) * h];
                 for (a, w) in acc.v[persp][..h].iter_mut().zip(row) {
                     *a = a.wrapping_add(*w);
@@ -168,11 +220,13 @@ impl Network {
 
     #[inline(always)]
     fn apply_h<const H: usize>(&self, parent: &Accumulator, d: &Dirty, child: &mut Accumulator) {
+        child.orient = parent.orient;
         for persp in [WHITE, BLACK] {
+            let o = parent.orient[persp];
             let src = arr::<H>(&parent.v[persp]);
             let dst = arr_mut::<H>(&mut child.v[persp]);
             let row = |(p, sq): (u8, u8)| {
-                let f = feature(persp, p, sq as usize);
+                let f = feature(o, persp, p, sq as usize);
                 arr::<H>(&self.ft_w[f * H..])
             };
             match (d.n_add, d.n_sub) {
@@ -323,7 +377,25 @@ mod tests {
     use super::*;
     use crate::movegen::{MoveList, generate_all};
 
+    /// Four king buckets on the mirrored half: a1-b1, c1-d1, rank 2, ranks 3-8.
+    fn test_layout() -> [u8; 64] {
+        let mut l = [3u8; 64];
+        for sq in 0..64 {
+            let f = file_of(sq).min(7 - file_of(sq));
+            l[sq] = match sq / 8 {
+                0 => (f >= 2) as u8,
+                1 => 2,
+                _ => 3,
+            };
+        }
+        l
+    }
+
     fn random_net(seed: u64, hidden: usize, buckets: usize) -> Box<Network> {
+        random_net_with(seed, hidden, buckets, false, 1, [0; 64])
+    }
+
+    fn random_net_with(seed: u64, hidden: usize, buckets: usize, mirror: bool, kbuckets: usize, layout: [u8; 64]) -> Box<Network> {
         let mut s = seed;
         let mut next = || {
             s ^= s << 13;
@@ -335,7 +407,10 @@ mod tests {
         Box::new(Network {
             hidden,
             buckets,
-            ft_w: v(INPUTS * hidden),
+            mirror,
+            kbuckets,
+            layout,
+            ft_w: v(kbuckets * INPUTS * hidden),
             ft_b: v(hidden),
             out_w: v(buckets * 2 * hidden),
             out_b: v(buckets),
@@ -363,21 +438,30 @@ mod tests {
             let mut list = MoveList::new();
             generate_all(pos, &mut list);
             for m in list.iter() {
-                let d = Dirty::of_move(pos, m);
-                let mut child_acc = Accumulator::default();
-                net.apply(acc, &d, &mut child_acc);
                 let mut child = pos.clone();
                 child.make(m);
+                let mut child_acc = Accumulator::default();
+                if net.needs_refresh(pos, m) {
+                    net.refresh(&child, &mut child_acc);
+                } else {
+                    net.apply(acc, &Dirty::of_move(pos, m), &mut child_acc);
+                }
                 walk(net, &child, &child_acc, depth - 1);
             }
         }
-        for hidden in [256, 512] {
-            let net = random_net(0x1234_5678 ^ hidden as u64, hidden, 8);
+        let nets = [
+            random_net(0x1234_5678, 256, 8),
+            random_net(0x1234_5679, 512, 8),
+            random_net_with(7, 256, 8, true, 1, [0; 64]),
+            random_net_with(8, 256, 8, true, 4, test_layout()),
+            random_net_with(9, 512, 1, false, 4, test_layout()),
+        ];
+        for net in &nets {
             for fen in fens {
                 let pos = Position::from_fen(fen).unwrap();
                 let mut acc = Accumulator::default();
                 net.refresh(&pos, &mut acc);
-                walk(&net, &pos, &acc, 2);
+                walk(net, &pos, &acc, 2);
             }
         }
     }
@@ -386,8 +470,8 @@ mod tests {
     #[test]
     fn colour_symmetric() {
         crate::attacks::init();
-        for (hidden, buckets) in [(256, 1), (768, 8), (1024, 8)] {
-            let net = random_net(99, hidden, buckets);
+        for (hidden, buckets, mirror, kb) in [(256, 1, false, 1), (768, 8, false, 1), (1024, 8, false, 1), (256, 8, true, 4)] {
+            let net = random_net_with(99, hidden, buckets, mirror, kb, if kb > 1 { test_layout() } else { [0; 64] });
             let a = Position::from_fen("r1bqkbnr/pppp1ppp/2n5/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R w KQkq - 2 3").unwrap();
             let b = Position::from_fen("rnbqkb1r/pppp1ppp/5n2/4p3/4P3/2N5/PPPP1PPP/R1BQKBNR b KQkq - 2 3").unwrap();
             let (mut aa, mut ab) = (Accumulator::default(), Accumulator::default());

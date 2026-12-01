@@ -533,18 +533,25 @@ pub fn unpack_file(input: &str, output: &str) {
     crate::attacks::init();
     let bytes = std::fs::read(input).expect("read games file");
     let games = GameData::parse_all(&bytes);
-    let mut out = Vec::new();
+    // Written game by game: a big games file expands about 7x.
+    let tmp = format!("{output}.part");
+    let mut out = std::io::BufWriter::new(std::fs::File::create(&tmp).expect("create output"));
+    let mut written = 0usize;
     for g in &games {
-        out.extend_from_slice(&g.records());
+        let r = g.records();
+        out.write_all(&r).expect("write records");
+        written += r.len();
     }
-    std::fs::write(output, &out).expect("write records");
+    out.flush().expect("flush records");
+    drop(out);
+    std::fs::rename(&tmp, output).expect("rename output");
     println!(
         "{} games, {} positions: {} bytes -> {} bytes ({:.1} bytes per position)",
         games.len(),
-        out.len() / RECORD_SIZE,
+        written / RECORD_SIZE,
         bytes.len(),
-        out.len(),
-        bytes.len() as f64 / (out.len() / RECORD_SIZE).max(1) as f64
+        written,
+        bytes.len() as f64 / (written / RECORD_SIZE).max(1) as f64
     );
 }
 

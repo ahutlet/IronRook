@@ -12,7 +12,9 @@
 //!
 //! Options: `a=`, `b=` engine paths; `a.<Option>=v` / `b.<Option>=v` UCI options
 //! (Hash defaults to 16); `name_a=`, `name_b=`; `book=` (one FEN per line);
-//! `tc=base+inc` in seconds, or `nodes=N` per move; `games=`; `concurrency=`;
+//! `tc=base+inc` in seconds, or `nodes=N` per move; `lag=ms` charged to the
+//! mover's clock on every move on top of its thinking (network lag, as on
+//! Lichess); `games=`; `concurrency=`;
 //! `sprt=elo0,elo1`; `seed=`; `pgn=` file for finished games.
 
 use ironrook::movegen::{MoveList, generate_all};
@@ -34,7 +36,7 @@ struct Spec {
 
 #[derive(Clone, Copy)]
 enum Limit {
-    Clock { base_ms: i64, inc_ms: i64 },
+    Clock { base_ms: i64, inc_ms: i64, lag_ms: i64 },
     Nodes(u64),
 }
 
@@ -192,8 +194,8 @@ fn play(engines: &mut [Engine; 2], a_is_white: bool, opening: &str, limit: Limit
             }
         };
         let elapsed = t0.elapsed().as_millis() as i64;
-        if let Limit::Clock { inc_ms, .. } = limit {
-            clock[e] -= elapsed;
+        if let Limit::Clock { inc_ms, lag_ms, .. } = limit {
+            clock[e] -= elapsed + lag_ms;
             if clock[e] < -50 {
                 break (if pos.stm == WHITE { 0.0 } else { 1.0 }, "time forfeit");
             }
@@ -323,7 +325,8 @@ fn main() {
     let mut a = Spec { name: "A".into(), path: String::new(), options: vec![("Hash".into(), "16".into())] };
     let mut b = Spec { name: "B".into(), path: String::new(), options: vec![("Hash".into(), "16".into())] };
     let (mut book, mut games, mut concurrency, mut seed) = (String::new(), 1000usize, 1usize, 1u64);
-    let mut limit = Limit::Clock { base_ms: 10_000, inc_ms: 100 };
+    let mut limit = Limit::Clock { base_ms: 10_000, inc_ms: 100, lag_ms: 0 };
+    let mut lag = 0i64;
     let mut sprt: Option<(f64, f64)> = None;
     let mut pgn_path: Option<String> = None;
     for arg in std::env::args().skip(1) {
@@ -346,10 +349,11 @@ fn main() {
             "seed" => seed = v.parse().expect("seed"),
             "pgn" => pgn_path = Some(v.into()),
             "nodes" => limit = Limit::Nodes(v.parse().expect("nodes")),
+            "lag" => lag = v.parse().expect("lag in ms"),
             "tc" => {
                 let (base, inc) = v.split_once('+').unwrap_or((v, "0"));
                 let ms = |s: &str| (s.parse::<f64>().expect("tc") * 1000.0).round() as i64;
-                limit = Limit::Clock { base_ms: ms(base), inc_ms: ms(inc) };
+                limit = Limit::Clock { base_ms: ms(base), inc_ms: ms(inc), lag_ms: 0 };
             }
             "sprt" => {
                 let (e0, e1) = v.split_once(',').expect("sprt=elo0,elo1");
@@ -362,6 +366,9 @@ fn main() {
                 std::process::exit(2);
             }
         }
+    }
+    if let Limit::Clock { lag_ms, .. } = &mut limit {
+        *lag_ms = lag;
     }
     if a.path.is_empty() || b.path.is_empty() {
         eprintln!("need a=<engine> and b=<engine>");
@@ -393,7 +400,9 @@ fn main() {
         pairs_total,
         openings.len(),
         match limit {
-            Limit::Clock { base_ms, inc_ms } => format!("tc {}+{}", base_ms as f64 / 1000.0, inc_ms as f64 / 1000.0),
+            Limit::Clock { base_ms, inc_ms, lag_ms } => {
+                format!("tc {}+{} lag {lag_ms} ms", base_ms as f64 / 1000.0, inc_ms as f64 / 1000.0)
+            }
             Limit::Nodes(n) => format!("{n} nodes/move"),
         }
     );

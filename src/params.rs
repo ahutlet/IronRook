@@ -28,6 +28,7 @@ params! {
     Threats = "ThreatOrdering", 1, 0, 1;
     // Node-effort time scaling: -6 Elo [-22, +9] after 630 games at 8+0.08, off.
     NodeTm = "NodeTimeManagement", 0, 0, 1;
+    TmLag = "TimeLagPerMove", 0, 0, 1;
     // Margins and constants (defaults = the hand-picked values), for tuning.
     RfpMargin = "RfpMargin", 80, 20, 200;
     NmpBase = "NmpBase", 3, 1, 6;
