@@ -267,6 +267,9 @@ struct Tally {
     d: u64,
     l: u64,
     reasons: HashMap<&'static str, u64>,
+    /// The LLR when it first crossed a bound: the SPRT's decision. Pairs
+    /// still being played then are counted in the totals but don't change it.
+    decided: Option<f64>,
 }
 
 impl Tally {
@@ -470,6 +473,7 @@ fn main() {
                             let llr = t.llr(e0, e1);
                             if !(-2.94..2.94).contains(&llr) {
                                 stop.store(true, Relaxed);
+                                t.decided.get_or_insert(llr);
                             }
                         }
                     }
@@ -495,10 +499,11 @@ fn main() {
     reasons.sort_by(|x, y| y.1.cmp(x.1));
     println!("endings: {}", reasons.iter().map(|(r, n)| format!("{r} {n}")).collect::<Vec<_>>().join(", "));
     if let Some((e0, e1)) = sprt {
-        let llr = t.llr(e0, e1);
+        let llr = t.decided.unwrap_or_else(|| t.llr(e0, e1));
         println!(
-            "SPRT [{e0}, {e1}]: {}",
-            if llr >= 2.94 { "H1 accepted (a is better)" } else if llr <= -2.94 { "H0 accepted (not better)" } else { "inconclusive" }
+            "SPRT [{e0}, {e1}]: {}{}",
+            if llr >= 2.94 { "H1 accepted (a is better)" } else if llr <= -2.94 { "H0 accepted (not better)" } else { "inconclusive" },
+            if t.decided.is_some() { format!(" (LLR {llr:.2} when it crossed; games in progress then were finished and counted above)") } else { String::new() }
         );
     }
 }

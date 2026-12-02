@@ -10,6 +10,7 @@ positions of the LAST file are held out for validation and never trained on.
 """
 
 import argparse
+import multiprocessing as mp
 import json
 import os
 import queue
@@ -88,12 +89,12 @@ def prepare(batch, wdl, n_buckets, inputs):
 
 def to_device(prepared, device):
     rows, f_us, f_them, target, bucket, n, size = prepared
-    r = torch.from_numpy(rows).to(device)
+    r = torch.from_numpy(rows).to(device).long()
     x_us = torch.zeros(n, size, device=device)
     x_them = torch.zeros(n, size, device=device)
-    x_us[r, torch.from_numpy(f_us).to(device)] = 1.0
-    x_them[r, torch.from_numpy(f_them).to(device)] = 1.0
-    return x_us, x_them, torch.from_numpy(target).to(device), torch.from_numpy(bucket).to(device)
+    x_us[r, torch.from_numpy(f_us).to(device).long()] = 1.0
+    x_them[r, torch.from_numpy(f_them).to(device).long()] = 1.0
+    return x_us, x_them, torch.from_numpy(target).to(device), torch.from_numpy(bucket).to(device).long()
 
 
 class Pool:
@@ -126,6 +127,24 @@ class Pool:
         return np.concatenate(parts) if len(parts) > 1 else parts[0]
 
 
+def worker(specs, val, limit, batch_size, wdl, n_buckets, inputs_name, seed, out_q, stop):
+    """A loader in its own process (`--workers`): threads share one core
+    through Python's lock, processes use as many as there are. Batches are
+    sent in compact types to keep the transfer cheap."""
+    pool = Pool(specs, val, limit)
+    inputs = ironrook.INPUT_SETS[inputs_name]
+    rng = np.random.default_rng(seed)
+    while not stop.is_set():
+        rows, f_us, f_them, target, bucket, n, size = prepare(pool.sample(rng, batch_size), wdl, n_buckets, inputs)
+        item = (rows.astype(np.int32), f_us.astype(np.int16), f_them.astype(np.int16), target, bucket.astype(np.int8), n, size)
+        while not stop.is_set():
+            try:
+                out_q.put(item, timeout=0.5)
+                break
+            except queue.Full:
+                pass
+
+
 def loader(pool, batch_size, wdl, n_buckets, inputs, seed, out_q, stop):
     rng = np.random.default_rng(seed)
     while not stop.is_set():
@@ -155,8 +174,10 @@ def main():
     ap.add_argument("--val", type=int, default=200_000)
     ap.add_argument("--limit", type=int, default=0, help="use only the first N positions of each file")
     ap.add_argument("--device", default="auto")
-    ap.add_argument("--loaders", type=int, default=2)
+    ap.add_argument("--loaders", type=int, default=2, help="loader threads (ignored with --workers)")
+    ap.add_argument("--workers", type=int, default=0, help="loader processes instead of threads (0 = threads)")
     ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--resume", action="store_true", help="continue from <out>/last.pt if it is there (same data and options)")
     args = ap.parse_args()
 
     os.makedirs(args.out, exist_ok=True)
@@ -180,6 +201,18 @@ def main():
     decay = (args.final_lr / args.lr) ** (1.0 / max(1, total_steps))
     sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda s: decay**s)
 
+    start_epoch = 1
+    last = os.path.join(args.out, "last.pt")
+    if args.resume and os.path.exists(last):
+        ck = torch.load(last, map_location=device)
+        if "opt" not in ck:
+            sys.exit(f"{last} has no optimizer state; it cannot be resumed")
+        model.load_state_dict(ck["model"])
+        opt.load_state_dict(ck["opt"])
+        sched.load_state_dict(ck["sched"])
+        start_epoch = ck["epoch"] + 1
+        print(f"resumed from {last}: epoch {ck['epoch']} done", flush=True)
+
     val_dev = [to_device(prepare(val[i : i + 65536], args.wdl, args.buckets, inputs), device) for i in range(0, len(val), 65536)]
 
     def val_loss():
@@ -193,21 +226,31 @@ def main():
         model.train()
         return tot / cnt
 
-    q = queue.Queue(maxsize=16)
-    stop = threading.Event()
-    threads = [
-        threading.Thread(target=loader, args=(pool, args.batch, args.wdl, args.buckets, inputs, args.seed * 1000 + i, q, stop), daemon=True)
-        for i in range(args.loaders)
-    ]
+    if args.workers > 0:
+        ctx = mp.get_context("spawn")
+        q = ctx.Queue(maxsize=4 * args.workers)
+        stop = ctx.Event()
+        threads = [
+            ctx.Process(target=worker, args=(args.data, args.val, args.limit, args.batch, args.wdl, args.buckets, args.inputs,
+                                             args.seed * 1000 + i, q, stop), daemon=True)
+            for i in range(args.workers)
+        ]
+    else:
+        q = queue.Queue(maxsize=16)
+        stop = threading.Event()
+        threads = [
+            threading.Thread(target=loader, args=(pool, args.batch, args.wdl, args.buckets, inputs, args.seed * 1000 + i, q, stop), daemon=True)
+            for i in range(args.loaders)
+        ]
     for t in threads:
         t.start()
 
     print(f"epoch 0  val {val_loss():.6f}", flush=True)
     step = 0
     try:
-        for epoch in range(1, args.epochs + 1):
+        for epoch in range(start_epoch, args.epochs + 1):
             t0 = time.time()
-            running = 0.0
+            running = torch.zeros((), device=device)  # summed on the device: no wait for the GPU each step
             for _ in range(steps_per_epoch):
                 x_us, x_them, t, bk = to_device(q.get(), device)
                 p = torch.sigmoid(model(x_us, x_them, bk))
@@ -217,18 +260,28 @@ def main():
                 opt.step()
                 sched.step()
                 model.clip()
-                running += float(loss.detach())
+                running += loss.detach()
                 step += 1
+            running = float(running)
             dt = time.time() - t0
             vl = val_loss()
             path = os.path.join(args.out, f"net-{epoch:03d}.nnue")
             qnet = ironrook.export(path, *model.float_weights(), inputs)
             ironrook.write_check(path + ".check", qnet, val[:2000], inputs)
-            torch.save({"model": model.state_dict(), "args": vars(args), "epoch": epoch}, os.path.join(args.out, "last.pt"))
+            # Written to a temporary name first: a machine stopping mid-write
+            # must not leave a broken checkpoint.
+            torch.save({"model": model.state_dict(), "opt": opt.state_dict(), "sched": sched.state_dict(),
+                        "args": vars(args), "epoch": epoch}, last + ".tmp")
+            os.replace(last + ".tmp", last)
             print(f"epoch {epoch}  train {running / steps_per_epoch:.6f}  val {vl:.6f}  "
                   f"lr {sched.get_last_lr()[0]:.2e}  {steps_per_epoch * args.batch / dt:,.0f} pos/s  -> {path}", flush=True)
     finally:
         stop.set()
+        if args.workers > 0:
+            for t in threads:
+                t.join(timeout=5)
+                if t.is_alive():
+                    t.terminate()
     final = os.path.join(args.out, "final.nnue")
     ironrook.export(final, *model.float_weights(), inputs)
     print(f"done: {final}", flush=True)

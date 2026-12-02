@@ -32,11 +32,12 @@ params! {
     TtPv = "TtPvReduction", 0, 0, 3;
     // Deeper/shallower re-search: +25.9 [+9.5, +42.5] after 644 games at 8+0.08, on.
     LmrDeeper = "LmrDeeperShallower", 1, 0, 1;
-    // Batch 4 (testing together): last-two-moves correction history, the
-    // improving flag looking past a ply in check, fail-high blending.
-    CorrCont = "CorrCont", 0, 0, 1;
-    ImprovingFallback = "ImprovingFallback", 0, 0, 1;
-    FhBlend = "FailHighBlend", 0, 0, 1;
+    // Batch 4: last-two-moves correction history, the improving flag looking
+    // past a ply in check, fail-high blending. Together +43.2 [+21.1, +65.6]
+    // after 356 games at 8+0.08 (dev17): on.
+    CorrCont = "CorrCont", 1, 0, 1;
+    ImprovingFallback = "ImprovingFallback", 1, 0, 1;
+    FhBlend = "FailHighBlend", 1, 0, 1;
     // Repeats of positions from before the search count only as threefold (testing).
     RepThreefold = "RepThreefold", 0, 0, 1;
     // Bullet with increment: plan over 30 moves, count half the increment (testing).
