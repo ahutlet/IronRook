@@ -91,6 +91,9 @@ PARAMS = {
     "MalusMult": (150, 50, 400, 12, 0.002),
     "MalusBase": (100, 0, 400, 15, 0.002),
     "MalusMax": (1600, 500, 4000, 120, 0.002),
+    # quiescence pruning (on since 2026-12-02)
+    "QsFutility": (200, 50, 500, 20, 0.002),
+    "QsMoveCount": (3, 1, 8, 0.75, 0.002),
 }
 A_FRAC, ALPHA, GAMMA = 0.1, 0.602, 0.101
 

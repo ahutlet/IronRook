@@ -27,6 +27,8 @@ if [ ! -d "$BOT/.git" ]; then
 fi
 mkdir -p "$BOT/engines" "$BOT/game_records"
 cp "$ENGINE" "$BOT/engines/ironrook.new" && chmod +x "$BOT/engines/ironrook.new" && mv "$BOT/engines/ironrook.new" "$BOT/engines/ironrook"
+# Our opening book (tools/deploy.sh puts it at ~/ironrook/book.txt).
+if [ -s "$HERE/../book.txt" ]; then cp "$HERE/../book.txt" "$BOT/engines/book.txt"; fi
 cp "$HERE/make_config.py" "$BOT/"
 cp "$HERE/Dockerfile" "$BOT/Dockerfile"
 # lichess-bot's matchmaking waits 10 minutes between bot games while one is

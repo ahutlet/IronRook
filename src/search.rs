@@ -29,6 +29,88 @@ pub const SEE_VALUE: [i32; 6] = [100, 300, 300, 500, 900, 0];
 const HIST_MAX: i32 = 16_384;
 const PIECE_SQ: usize = 12 * 64;
 const NO_KEY: usize = usize::MAX;
+const PAWN_HIST: usize = 512;
+
+/// Cuckoo tables of every reversible piece move (Zobrist difference of the
+/// piece on its two squares plus the side to move), as in Stockfish: a
+/// position's hash XOR an earlier one found here means one move connects them.
+struct Cuckoo {
+    keys: Vec<u64>,
+    moves: Vec<(u8, u8)>,
+}
+
+const CUCKOO_SIZE: usize = 8192;
+
+fn cuckoo_h1(k: u64) -> usize {
+    (k & 0x1fff) as usize
+}
+
+fn cuckoo_h2(k: u64) -> usize {
+    ((k >> 16) & 0x1fff) as usize
+}
+
+static CUCKOO: std::sync::LazyLock<Cuckoo> = std::sync::LazyLock::new(|| {
+    let mut c = Cuckoo { keys: vec![0; CUCKOO_SIZE], moves: vec![(0, 0); CUCKOO_SIZE] };
+    let mut count = 0;
+    for p in 0..12u8 {
+        let pt = piece_type(p);
+        if pt == PAWN {
+            continue;
+        }
+        for s1 in 0..64 {
+            let att = match pt {
+                KNIGHT => KNIGHT_ATTACKS[s1],
+                BISHOP => bishop_attacks(s1, 0),
+                ROOK => rook_attacks(s1, 0),
+                QUEEN => bishop_attacks(s1, 0) | rook_attacks(s1, 0),
+                _ => KING_ATTACKS[s1],
+            };
+            for s2 in s1 + 1..64 {
+                if (att >> s2) & 1 == 0 {
+                    continue;
+                }
+                let z = &crate::position::ZOBRIST;
+                let mut key = z.piece[p as usize][s1] ^ z.piece[p as usize][s2] ^ z.side;
+                let mut mv = (s1 as u8, s2 as u8);
+                let mut i = cuckoo_h1(key);
+                loop {
+                    std::mem::swap(&mut c.keys[i], &mut key);
+                    std::mem::swap(&mut c.moves[i], &mut mv);
+                    if key == 0 {
+                        break;
+                    }
+                    i = if i == cuckoo_h1(key) { cuckoo_h2(key) } else { cuckoo_h1(key) };
+                }
+                count += 1;
+            }
+        }
+    }
+    assert_eq!(count, 3668, "cuckoo table");
+    c
+});
+
+/// Every square `color`'s pieces attack.
+fn attacked_by(pos: &Position, color: usize) -> u64 {
+    let occ = pos.occ();
+    let mut a = 0u64;
+    let mut b = pos.pieces_of(color, PAWN);
+    while b != 0 {
+        a |= PAWN_ATTACKS[color][pop_lsb(&mut b)];
+    }
+    let mut b = pos.pieces_of(color, KNIGHT);
+    while b != 0 {
+        a |= KNIGHT_ATTACKS[pop_lsb(&mut b)];
+    }
+    let mut b = pos.pieces_of(color, BISHOP) | pos.pieces_of(color, QUEEN);
+    while b != 0 {
+        a |= bishop_attacks(pop_lsb(&mut b), occ);
+    }
+    let mut b = pos.pieces_of(color, ROOK) | pos.pieces_of(color, QUEEN);
+    while b != 0 {
+        a |= rook_attacks(pop_lsb(&mut b), occ);
+    }
+    a | KING_ATTACKS[pos.king_sq(color)]
+}
 const CORR_SIZE: usize = 16_384;
 const CORR_GRAIN: i32 = 256;
 const CORR_MAX: i32 = CORR_GRAIN * 96;
@@ -128,7 +210,13 @@ pub struct Searcher {
     net: Option<Arc<Network>>,
     nn: Box<NnueStack>,
     /// Butterfly history [side][from][to].
-    history: Box<[[[i32; 64]; 64]; 2]>,
+    /// [side][from attacked][to attacked][from][to] (the attacked indices are
+    /// 0 unless `ThreatHistory` is on).
+    history: Box<[[[[[i32; 64]; 64]; 2]; 2]; 2]>,
+    /// Squares the opponent attacks at each ply's node (for `ThreatHistory`).
+    threat_bb: [u64; MAX_PLY + 2],
+    /// Pawn-structure history: [pawn key % PAWN_HIST][piece][to].
+    pawn_hist: Vec<i16>,
     /// Continuation history [previous piece-square][piece-square], flat.
     cont: Vec<i16>,
     /// Capture history [piece][to][captured type].
@@ -471,7 +559,9 @@ impl Searcher {
         Searcher {
             net: None,
             nn: Box::new(NnueStack::new()),
-            history: Box::new([[[0; 64]; 64]; 2]),
+            history: Box::new([[[[[0; 64]; 64]; 2]; 2]; 2]),
+            threat_bb: [0; MAX_PLY + 2],
+            pawn_hist: vec![0; PAWN_HIST * PIECE_SQ],
             cont: vec![0; PIECE_SQ * PIECE_SQ],
             capt: Box::new([[[0; 6]; 64]; 12]),
             corr: vec![0; 2 * CORR_SIZE],
@@ -507,7 +597,8 @@ impl Searcher {
 
     /// Forget everything learned (new game).
     pub fn clear(&mut self) {
-        *self.history = [[[0; 64]; 64]; 2];
+        *self.history = [[[[[0; 64]; 64]; 2]; 2]; 2];
+        self.pawn_hist.iter_mut().for_each(|v| *v = 0);
         self.cont.iter_mut().for_each(|v| *v = 0);
         *self.capt = [[[0; 6]; 64]; 12];
         self.corr.iter_mut().for_each(|v| *v = 0);
@@ -603,6 +694,38 @@ impl Searcher {
     /// root included) only counts when that makes three: otherwise the
     /// opponent is free to play on, and treating it as a draw made the engine
     /// see draws everywhere in positions where both sides shuffle.
+    /// Whether the side to move can play a reversible move back to a position
+    /// earlier in this search (so the node can score at least a draw). Only
+    /// positions inside the search, with no null move in between.
+    fn upcoming_repetition(&self, pos: &Position, ply: usize) -> bool {
+        let mut end = (pos.halfmove as usize).min(ply);
+        if end < 3 {
+            return false;
+        }
+        if let Some(k) = (0..end).find(|&k| self.cont_key[ply - k] == NO_KEY) {
+            end = k;
+        }
+        let n = self.hashes.len();
+        let occ = pos.occ();
+        let c = &*CUCKOO;
+        let mut i = 3;
+        while i <= end {
+            let key = pos.hash ^ self.hashes[n - i];
+            let mut j = cuckoo_h1(key);
+            if c.keys[j] != key {
+                j = cuckoo_h2(key);
+            }
+            if c.keys[j] == key {
+                let (s1, s2) = c.moves[j];
+                if between(s1 as usize, s2 as usize) & occ == 0 {
+                    return true;
+                }
+            }
+            i += 2;
+        }
+        false
+    }
+
     fn is_repetition(&self, pos: &Position) -> bool {
         repetition(&self.hashes, self.root_index, pos.hash, pos.halfmove as usize, get(P::RepThreefold) != 0)
     }
@@ -811,6 +934,15 @@ impl Searcher {
 
     /// Index into `corr_cont` for the two moves before `ply`, if both were real moves.
     #[inline]
+    /// Index into `corr_cont` for the move 4 plies back and the last move.
+    fn cont_corr_index4(&self, ply: usize) -> Option<usize> {
+        if get(P::CorrCont) == 0 || get(P::CorrCont4) == 0 || ply < 4 {
+            return None;
+        }
+        let (k1, k2) = (self.cont_key[ply - 3], self.cont_key[ply]);
+        (k1 != NO_KEY && k2 != NO_KEY).then(|| k1 * PIECE_SQ + k2)
+    }
+
     fn cont_corr_index(&self, ply: usize) -> Option<usize> {
         if get(P::CorrCont) == 0 || ply < 2 {
             return None;
@@ -825,7 +957,8 @@ impl Searcher {
         let v = if get(P::CorrNonPawn) != 0 {
             let np = (self.corr_np[Self::np_index(pos, WHITE)] + self.corr_np[Self::np_index(pos, BLACK)]) / 2;
             // The last-two-moves table counts half as much as the others.
-            let cont = self.cont_corr_index(ply).map_or(0, |i| self.corr_cont[i]);
+            let cont = self.cont_corr_index(ply).map_or(0, |i| self.corr_cont[i])
+                + self.cont_corr_index4(ply).map_or(0, |i| self.corr_cont[i]);
             raw + (get(P::CorrPawnW) * pawn + get(P::CorrNpW) * np + get(P::CorrContW) * cont) / (256 * CORR_GRAIN)
         } else {
             raw + pawn / CORR_GRAIN
@@ -842,6 +975,9 @@ impl Searcher {
         blend(&mut self.corr_np[Self::np_index(pos, WHITE)]);
         blend(&mut self.corr_np[Self::np_index(pos, BLACK)]);
         if let Some(i) = self.cont_corr_index(ply) {
+            blend(&mut self.corr_cont[i]);
+        }
+        if let Some(i) = self.cont_corr_index4(ply) {
             blend(&mut self.corr_cont[i]);
         }
     }
@@ -876,7 +1012,12 @@ impl Searcher {
     #[inline]
     fn quiet_score(&self, pos: &Position, m: Move, ply: usize) -> i32 {
         let key = pos.board[m.from()] as usize * 64 + m.to();
-        let mut s = self.history[pos.stm][m.from()][m.to()];
+        let tb = self.threat_bb[ply];
+        let (fi, ti) = ((tb >> m.from()) as usize & 1, (tb >> m.to()) as usize & 1);
+        let mut s = self.history[pos.stm][fi][ti][m.from()][m.to()];
+        if get(P::PawnHist) != 0 {
+            s += self.pawn_hist[(pos.pawn_hash as usize % PAWN_HIST) * PIECE_SQ + key] as i32;
+        }
         let k1 = self.cont_key[ply];
         if k1 != NO_KEY {
             s += self.cont[k1 * PIECE_SQ + key] as i32;
@@ -898,7 +1039,32 @@ impl Searcher {
 
     fn update_quiet(&mut self, pos: &Position, m: Move, ply: usize, bonus: i32) {
         let key = pos.board[m.from()] as usize * 64 + m.to();
-        gravity(&mut self.history[pos.stm][m.from()][m.to()], bonus);
+        let tb = self.threat_bb[ply];
+        let (fi, ti) = ((tb >> m.from()) as usize & 1, (tb >> m.to()) as usize & 1);
+        gravity(&mut self.history[pos.stm][fi][ti][m.from()][m.to()], bonus);
+        if get(P::PawnHist) != 0 {
+            gravity16(&mut self.pawn_hist[(pos.pawn_hash as usize % PAWN_HIST) * PIECE_SQ + key], bonus);
+        }
+        if get(P::ContSum) != 0 {
+            // Each table moves toward the bonus by how far the tables' sum is
+            // from saturation, so together they stay bounded.
+            let mut idx = [(usize::MAX, 0i32); 3];
+            if self.cont_key[ply] != NO_KEY {
+                idx[0] = (self.cont_key[ply] * PIECE_SQ + key, bonus);
+            }
+            if ply >= 1 && self.cont_key[ply - 1] != NO_KEY {
+                idx[1] = (self.cont_key[ply - 1] * PIECE_SQ + key, bonus);
+            }
+            if ply >= 3 && get(P::Cont4) != 0 && self.cont_key[ply - 3] != NO_KEY {
+                idx[2] = (self.cont_key[ply - 3] * PIECE_SQ + key, bonus / 2);
+            }
+            let sum: i32 = idx.iter().filter(|e| e.0 != usize::MAX).map(|e| self.cont[e.0] as i32).sum();
+            for &(i, b) in idx.iter().filter(|e| e.0 != usize::MAX) {
+                let x = self.cont[i] as i32 + b - sum * b.abs() / HIST_MAX;
+                self.cont[i] = x.clamp(-32_767, 32_767) as i16;
+            }
+            return;
+        }
         let k1 = self.cont_key[ply];
         if k1 != NO_KEY {
             gravity16(&mut self.cont[k1 * PIECE_SQ + key], bonus);
@@ -984,6 +1150,15 @@ impl Searcher {
         if !root {
             if pos.halfmove >= 100 || pos.insufficient_material() || self.is_repetition(pos) {
                 return self.draw_score(pos);
+            }
+            if get(P::Cuckoo) != 0 {
+                let ds = self.draw_score(pos);
+                if alpha < ds && self.upcoming_repetition(pos, ply) {
+                    alpha = ds;
+                    if alpha >= beta {
+                        return alpha;
+                    }
+                }
             }
             alpha = alpha.max(-MATE + ply as i32);
             beta = beta.min(MATE - ply as i32 - 1);
@@ -1145,6 +1320,7 @@ impl Searcher {
         if list.is_empty() {
             return if in_check { -MATE + ply as i32 } else { self.draw_score(pos) };
         }
+        self.threat_bb[ply] = if get(P::ThreatHist) != 0 { attacked_by(pos, pos.stm ^ 1) } else { 0 };
         // The hash move goes first, and is tried before the rest are scored:
         // it often cuts off on its own. (Same order as scoring everything.)
         let mut scores = [0i32; MAX_MOVES];
@@ -1534,6 +1710,18 @@ impl Searcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cuckoo_table_holds_every_reversible_move() {
+        crate::attacks::init();
+        let c = &*CUCKOO;
+        assert_eq!(c.keys.iter().filter(|&&k| k != 0).count(), 3668);
+        // Ng1-f3 for white: found under either hash.
+        let z = &crate::position::ZOBRIST;
+        let p = make_piece(WHITE, KNIGHT) as usize;
+        let key = z.piece[p][6] ^ z.piece[p][21] ^ z.side;
+        assert!(c.keys[cuckoo_h1(key)] == key || c.keys[cuckoo_h2(key)] == key);
+    }
 
     fn best(fen: &str, depth: i32) -> SearchResult {
         crate::attacks::init();

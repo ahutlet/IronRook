@@ -45,20 +45,35 @@ params! {
     RepThreefold = "RepThreefold", 1, 0, 1;
     // Bullet with increment: plan over 30 moves, count half the increment (testing).
     TmReserve = "TmReserve", 0, 0, 1;
-    // Batch 5 (testing, off): features with measured gains in other engines.
+    // Batch 5: features with measured gains in other engines. Quiescence
+    // futility (200), move-count pruning (3) and fail-high averaging:
+    // +54.8 [+36.2, +73.7] after 486 games at 8+0.08, on. Hindsight extension,
+    // 4-ply continuation history and margins from the reduced depth:
+    // +25.6 [+12.9, +38.4] after 1114 games, on.
     NmpCutOnly = "NmpCutOnly", 0, 0, 1;
-    QsFhAvg = "QsFailHighAvg", 0, 0, 1;
-    QsFut = "QsFutility", 0, 0, 1000;
-    QsMcp = "QsMoveCount", 0, 0, 10;
-    HindExt = "HindsightExt", 0, 0, 1;
+    QsFhAvg = "QsFailHighAvg", 1, 0, 1;
+    QsFut = "QsFutility", 200, 0, 1000;
+    QsMcp = "QsMoveCount", 3, 0, 10;
+    HindExt = "HindsightExt", 1, 0, 1;
     HindRed = "HindsightRed", 0, 0, 1;
     HindRedMargin = "HindsightRedMargin", 200, -200, 600;
-    Cont4 = "ContHist4", 0, 0, 1;
-    LmrDepthPrune = "LmrDepthPrune", 0, 0, 1;
+    Cont4 = "ContHist4", 1, 0, 1;
+    LmrDepthPrune = "LmrDepthPrune", 1, 0, 1;
     // Batch 6 (testing): extend every check by a ply (on, as before); capture
     // futility in the main search (margin, 0 = off).
     CheckExt = "CheckExtension", 1, 0, 1;
     CapFut = "CaptureFutility", 0, 0, 1000;
+    // Batch 7 (testing, off): main history split by whether the move's from
+    // and to squares are attacked by the opponent; pawn-structure history.
+    ThreatHist = "ThreatHistory", 0, 0, 1;
+    PawnHist = "PawnHistory", 0, 0, 1;
+    // Continuation histories saturate against their sum, not each its own value.
+    ContSum = "ContHistSum", 0, 0, 1;
+    // Batch 8 (testing, off): upcoming-repetition detection with cuckoo tables
+    // (a reversible move back to a position in the search: alpha >= draw);
+    // continuation correction from the move 4 plies back as well.
+    Cuckoo = "Cuckoo", 0, 0, 1;
+    CorrCont4 = "CorrCont4", 0, 0, 1;
     // Margins and constants (defaults = the hand-picked values), for tuning.
     RfpMargin = "RfpMargin", 80, 20, 200;
     NmpBase = "NmpBase", 3, 1, 6;

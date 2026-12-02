@@ -533,6 +533,7 @@ mod tests {
             ft_b: v(hidden),
             out_w: v(buckets * 2 * hidden),
             out_b: v(buckets),
+            layers: None,
         })
     }
 
