@@ -38,10 +38,23 @@ params! {
     CorrCont = "CorrCont", 1, 0, 1;
     ImprovingFallback = "ImprovingFallback", 1, 0, 1;
     FhBlend = "FailHighBlend", 1, 0, 1;
-    // Repeats of positions from before the search count only as threefold (testing).
-    RepThreefold = "RepThreefold", 0, 0, 1;
+    // Repeats of positions from before the search count only as threefold
+    // (as in Stockfish). A rules fix after a game where the engine took a
+    // single repeat of a game position for a draw: -1.6 [-10.7, +7.4] after
+    // 1700 games at 8+0.08 in self-play, where such positions are rare. On.
+    RepThreefold = "RepThreefold", 1, 0, 1;
     // Bullet with increment: plan over 30 moves, count half the increment (testing).
     TmReserve = "TmReserve", 0, 0, 1;
+    // Batch 5 (testing, off): features with measured gains in other engines.
+    NmpCutOnly = "NmpCutOnly", 0, 0, 1;
+    QsFhAvg = "QsFailHighAvg", 0, 0, 1;
+    QsFut = "QsFutility", 0, 0, 1000;
+    QsMcp = "QsMoveCount", 0, 0, 10;
+    HindExt = "HindsightExt", 0, 0, 1;
+    HindRed = "HindsightRed", 0, 0, 1;
+    HindRedMargin = "HindsightRedMargin", 200, -200, 600;
+    Cont4 = "ContHist4", 0, 0, 1;
+    LmrDepthPrune = "LmrDepthPrune", 0, 0, 1;
     // Margins and constants (defaults = the hand-picked values), for tuning.
     RfpMargin = "RfpMargin", 80, 20, 200;
     NmpBase = "NmpBase", 3, 1, 6;
@@ -63,6 +76,50 @@ params! {
     BonusBase = "BonusBase", 100, 0, 400;
     BonusMax = "BonusMax", 1600, 500, 4000;
     QsDelta = "QsDelta", 150, 50, 500;
+    // Hard-coded constants exposed for SPSA (defaults = the old values, so
+    // behaviour is unchanged: the bench stays the same).
+    // Time management: time per move scales with how many iterations in a
+    // row kept the same best move (0, 1, 2, 3, 4+), per mille.
+    TmStab0 = "TmStab0", 2200, 1000, 4000;
+    TmStab1 = "TmStab1", 1500, 700, 3000;
+    TmStab2 = "TmStab2", 1150, 500, 2500;
+    TmStab3 = "TmStab3", 950, 400, 2000;
+    TmStab4 = "TmStab4", 800, 300, 1600;
+    TmDrop = "TmScoreDrop", 1350, 1000, 2500;
+    TmDropMargin = "TmScoreDropMargin", 25, 5, 100;
+    TmSoftPct = "TmSoftPct", 60, 30, 120;
+    TmHardMult = "TmHardPct", 300, 150, 600;
+    TmHardMaxPct = "TmHardMaxPct", 40, 20, 70;
+    TmMtgInc = "TmMovesToGoInc", 20, 10, 50;
+    TmMtgNoInc = "TmMovesToGo", 40, 20, 60;
+    TmIncPct = "TmIncPct", 75, 40, 100;
+    // Pruning and extension depths.
+    RfpDepth = "RfpDepth", 8, 4, 14;
+    RazorDepth = "RazorDepth", 3, 1, 6;
+    NmpDepth = "NmpMinDepth", 3, 1, 6;
+    ProbCutDepth = "ProbCutDepth", 5, 3, 10;
+    ProbCutRed = "ProbCutReduction", 4, 2, 6;
+    IirDepth = "IirDepth", 4, 2, 8;
+    IirCutDepth = "IirCutDepth", 7, 3, 12;
+    FutDepth = "FutDepth", 8, 4, 14;
+    HistPruneDepth = "HistPruneDepth", 4, 1, 8;
+    SeeQuietDepth = "SeeQuietDepth", 8, 4, 14;
+    SeeNoisyDepth = "SeeNoisyDepth", 6, 3, 12;
+    SeDepth = "SeDepth", 8, 4, 12;
+    SeTtMargin = "SeTtDepthMargin", 3, 1, 6;
+    AspGrowth = "AspGrowthPct", 50, 20, 150;
+    LmrDeeperBase = "LmrDeeperBase", 51, 10, 120;
+    LmrDeeperMult = "LmrDeeperMult", 10, 0, 30;
+    // Correction history: update weight cap, and how the pawn, non-pawn and
+    // continuation corrections are mixed (out of 256).
+    CorrWMax = "CorrWeightMax", 16, 4, 64;
+    CorrPawnW = "CorrPawnWeight", 128, 32, 256;
+    CorrNpW = "CorrNonPawnWeight", 128, 32, 256;
+    CorrContW = "CorrContWeight", 64, 0, 192;
+    // History malus (for the moves that failed to cut), separate from the bonus.
+    MalusMult = "MalusMult", 150, 50, 400;
+    MalusBase = "MalusBase", 100, 0, 400;
+    MalusMax = "MalusMax", 1600, 500, 4000;
 }
 
 #[inline(always)]

@@ -1,5 +1,6 @@
 target/
 target-dev/
+target-*/
 /data/
 /nets/
 /runs/

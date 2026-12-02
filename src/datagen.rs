@@ -12,6 +12,7 @@
 
 use crate::data::{RECORD_SIZE, pack, set_result};
 use crate::movegen::{MoveList, generate_all};
+use crate::params::{P, get};
 use crate::position::{Position, START_FEN};
 use crate::search::{Limits, MATE_BOUND, Searcher, Shared};
 use crate::types::*;
@@ -36,6 +37,14 @@ pub struct Config {
     /// eval) instead of uniformly random.
     pub plausible_pct: u64,
     pub plausible_margin: i32,
+    /// Extra opening moves in plausible openings. With only a few plausible
+    /// moves a ply, 8-9 of them made too few distinct openings: 37% of
+    /// gen5v's games were exact copies (one opening was played 2,076 times).
+    pub plausible_extra_plies: usize,
+    /// Each game searches `soft_nodes` +- this many percent, chosen per game,
+    /// so that a repeated opening still leads to a different game (with a
+    /// fixed node count the search is deterministic).
+    pub node_jitter_pct: u64,
     pub hash_mb: usize,
     /// Network to search with (None: the hand-written evaluation).
     pub net: Option<String>,
@@ -56,6 +65,8 @@ impl Config {
             random_plies: 8,
             plausible_pct: 0,
             plausible_margin: 60,
+            plausible_extra_plies: 4,
+            node_jitter_pct: 20,
             hash_mb: 16,
             net: None,
             games_format: false,
@@ -73,6 +84,8 @@ impl Config {
                 "random_plies" => c.random_plies = num()? as usize,
                 "plausible" => c.plausible_pct = num()?.min(100),
                 "plausible_margin" => c.plausible_margin = num()? as i32,
+                "plausible_extra" => c.plausible_extra_plies = num()? as usize,
+                "node_jitter" => c.node_jitter_pct = num()?.min(90),
                 "hash" => c.hash_mb = num()? as usize,
                 "net" => c.net = Some(v.to_string()),
                 "format" => {
@@ -114,10 +127,17 @@ struct Stats {
     black: AtomicU64,
 }
 
+/// A game-ending repetition, by the rule the search applies to positions from
+/// before its root: with `RepThreefold` on, the third occurrence (the real
+/// rule); off, any repeat. Ending games on any repeat while the search only
+/// counted threefold made it walk into repeats from won positions, so won
+/// games were recorded as draws (61% draws instead of 33% for gen6g's first
+/// 25 minutes).
 fn repeated(game: &[u64], pos: &Position) -> bool {
     let n = game.len();
     let limit = (pos.halfmove as usize).min(n);
-    (4..=limit).step_by(2).any(|d| game[n - d] == pos.hash)
+    let need = if get(P::RepThreefold) != 0 { 2 } else { 1 };
+    (4..=limit).step_by(2).filter(|&d| game[n - d] == pos.hash).count() >= need
 }
 
 /// Score marking a move whose position is not a training position (in check,
@@ -259,7 +279,7 @@ fn play_game(cfg: &Config, rng: &mut Rng, searcher: &mut Searcher, shared: &Shar
     let mut list;
 
     let plausible = (rng.next() % 100) < cfg.plausible_pct;
-    let plies = cfg.random_plies + rng.below(2);
+    let plies = cfg.random_plies + rng.below(2) + if plausible { cfg.plausible_extra_plies } else { 0 };
     for _ in 0..plies {
         list = MoveList::new();
         generate_all(&pos, &mut list);
@@ -273,7 +293,9 @@ fn play_game(cfg: &Config, rng: &mut Rng, searcher: &mut Searcher, shared: &Shar
 
     shared.tt.clear();
     searcher.clear();
-    let limits = Limits { soft_nodes: Some(cfg.soft_nodes), nodes: Some(cfg.hard_nodes), ..Default::default() };
+    let j = cfg.soft_nodes * cfg.node_jitter_pct / 100;
+    let soft = cfg.soft_nodes - j + rng.below(2 * j as usize + 1) as u64;
+    let limits = Limits { soft_nodes: Some(soft), nodes: Some(cfg.hard_nodes), ..Default::default() };
 
     // Reject openings that are already decided.
     list = MoveList::new();
@@ -556,10 +578,21 @@ pub fn genbook(args: &[String]) {
 }
 
 /// `ironrook unpack <games file> <records file>`: expands compact games.
+/// Exact duplicate games are written once (concatenate games files from
+/// several machines first to drop copies across them too).
 pub fn unpack_file(input: &str, output: &str) {
     crate::attacks::init();
     let bytes = std::fs::read(input).expect("read games file");
-    let games = GameData::parse_all(&bytes);
+    let mut games = GameData::parse_all(&bytes);
+    let total = games.len();
+    let mut seen = std::collections::HashSet::new();
+    games.retain(|g| {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        g.compact().hash(&mut h);
+        seen.insert(h.finish())
+    });
+    println!("{} of {} games are exact duplicates; dropped", total - games.len(), total);
     // Written game by game: a big games file expands about 7x.
     let tmp = format!("{output}.part");
     let mut out = std::io::BufWriter::new(std::fs::File::create(&tmp).expect("create output"));
@@ -585,6 +618,27 @@ pub fn unpack_file(input: &str, output: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Games end on the third occurrence of a position (with RepThreefold on,
+    /// the default), not the second.
+    #[test]
+    fn game_repetition_is_threefold() {
+        crate::attacks::init();
+        let mut pos = Position::from_fen(START_FEN).unwrap();
+        let mut game = Vec::new();
+        let mut occurrences = 1;
+        for (i, uci) in ["g1f3", "g8f6", "f3g1", "f6g8"].iter().cycle().take(8).enumerate() {
+            let m = pos.parse_uci_move(uci).unwrap();
+            game.push(pos.hash);
+            pos.make(m);
+            if i % 4 == 3 {
+                occurrences += 1;
+                assert_eq!(repeated(&game, &pos), occurrences >= 3, "start position seen {occurrences} times");
+            } else {
+                assert!(!repeated(&game, &pos));
+            }
+        }
+    }
 
     /// Compact games must expand to exactly the records written directly.
     #[test]

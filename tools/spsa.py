@@ -16,6 +16,7 @@ Expect thousands of iterations (hours of CPU) for a real result.
 """
 
 import json
+import math
 import os
 import random
 import re
@@ -51,12 +52,53 @@ PARAMS = {
     "BonusBase": (100, 0, 400, 15, 0.002),
     "BonusMax": (1600, 500, 4000, 120, 0.002),
     "QsDelta": (150, 50, 500, 15, 0.002),
+    # time management (per mille / percent / moves)
+    "TmStab0": (2200, 1000, 4000, 100, 0.002),
+    "TmStab1": (1500, 700, 3000, 75, 0.002),
+    "TmStab2": (1150, 500, 2500, 60, 0.002),
+    "TmStab3": (950, 400, 2000, 50, 0.002),
+    "TmStab4": (800, 300, 1600, 40, 0.002),
+    "TmScoreDrop": (1350, 1000, 2500, 70, 0.002),
+    "TmScoreDropMargin": (25, 5, 100, 3, 0.002),
+    "TmSoftPct": (60, 30, 120, 4, 0.002),
+    "TmHardPct": (300, 150, 600, 20, 0.002),
+    "TmHardMaxPct": (40, 20, 70, 3, 0.002),
+    "TmMovesToGoInc": (20, 10, 50, 2, 0.002),
+    "TmMovesToGo": (40, 20, 60, 3, 0.002),
+    "TmIncPct": (75, 40, 100, 5, 0.002),
+    # depth limits
+    "RfpDepth": (8, 4, 14, 0.75, 0.002),
+    "RazorDepth": (3, 1, 6, 0.75, 0.002),
+    "NmpMinDepth": (3, 1, 6, 0.75, 0.002),
+    "ProbCutDepth": (5, 3, 10, 0.75, 0.002),
+    "ProbCutReduction": (4, 2, 6, 0.75, 0.002),
+    "IirDepth": (4, 2, 8, 0.75, 0.002),
+    "IirCutDepth": (7, 3, 12, 0.75, 0.002),
+    "FutDepth": (8, 4, 14, 0.75, 0.002),
+    "HistPruneDepth": (4, 1, 8, 0.75, 0.002),
+    "SeeQuietDepth": (8, 4, 14, 0.75, 0.002),
+    "SeeNoisyDepth": (6, 3, 12, 0.75, 0.002),
+    "SeDepth": (8, 4, 12, 0.75, 0.002),
+    "SeTtDepthMargin": (3, 1, 6, 0.75, 0.002),
+    # search details
+    "AspGrowthPct": (50, 20, 150, 5, 0.002),
+    "LmrDeeperBase": (51, 10, 120, 5, 0.002),
+    "LmrDeeperMult": (10, 0, 30, 1.5, 0.002),
+    "CorrWeightMax": (16, 4, 64, 2, 0.002),
+    "CorrPawnWeight": (128, 32, 256, 12, 0.002),
+    "CorrNonPawnWeight": (128, 32, 256, 12, 0.002),
+    "CorrContWeight": (64, 0, 192, 8, 0.002),
+    "MalusMult": (150, 50, 400, 12, 0.002),
+    "MalusBase": (100, 0, 400, 15, 0.002),
+    "MalusMax": (1600, 500, 4000, 120, 0.002),
 }
 A_FRAC, ALPHA, GAMMA = 0.1, 0.602, 0.101
 
 state = {"k": 0, "theta": {n: float(p[0]) for n, p in PARAMS.items()}}
 if os.path.exists(STATE):
     state = json.load(open(STATE))
+    for n, p in PARAMS.items():  # parameters added since the state was saved
+        state["theta"].setdefault(n, float(p[0]))
 A = A_FRAC * ITERS
 rng = random.Random(state["k"] * 7919 + 1)
 
@@ -67,8 +109,11 @@ while state["k"] < ITERS and not os.path.exists(STOP):
         c_k = c_end * (ITERS ** GAMMA) / ((k + 1) ** GAMMA)
         signs[name] = rng.choice((-1, 1))
         t = state["theta"][name]
-        plus[name] = int(round(min(hi, max(lo, t + c_k * signs[name]))))
-        minus[name] = int(round(min(hi, max(lo, t - c_k * signs[name]))))
+        # Random rounding: plain round() sends .5 to the even neighbour, so
+        # with small integer parameters (depths) plus and minus could be equal.
+        u = rng.random()
+        plus[name] = int(math.floor(min(hi, max(lo, t + c_k * signs[name])) + u))
+        minus[name] = int(math.floor(min(hi, max(lo, t - c_k * signs[name])) + u))
     args = ["./bin/ironrook-match", f"a={ENGINE}", f"b={ENGINE}", f"a.EvalFile={NET}", f"b.EvalFile={NET}",
             "name_a=plus", "name_b=minus", "book=books/natural8.epd", "tc=5+0.05",
             f"games={GAMES}", f"concurrency={CONC}", f"seed={k + 1}"]

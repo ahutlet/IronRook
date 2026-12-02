@@ -15,7 +15,7 @@ import yaml
 ap = argparse.ArgumentParser()
 ap.add_argument("--games", type=int, default=1, help="games at once (more than 1 keeps one for people)")
 ap.add_argument("--threads", type=int, default=5)
-ap.add_argument("--hash", type=int, default=256, help="transposition table, MB")
+ap.add_argument("--hash", type=int, default=512, help="transposition table, MB (the container has 1 GB)")
 ap.add_argument("--no-egtb", action="store_true", help="don't ask Lichess's tablebase in endgames")
 ap.add_argument("--no-ponder", action="store_true", help="don't think on the opponent's time")
 args = ap.parse_args()
@@ -35,7 +35,8 @@ c["engine"].update({
 # endgame knowledge, not another engine's opinion, and most strong bots use it.
 c["engine"]["online_moves"]["online_egtb"].update({
     "enabled": not args.no_egtb,
-    "min_time": 5,
+    # bullet endgames are usually played with 1-2 s left: 5 s meant never
+    "min_time": 1,
     "max_pieces": 7,
     "source": "lichess",
     "move_quality": "best",
@@ -78,8 +79,8 @@ c["matchmaking"].update({
     "challenge_increment": [0, 1, 1, 2],
     "challenge_mode": "rated",
     "challenge_variant": "standard",
-    # a new bot's rating is a guess: aim wide until it settles, then narrow
-    "opponent_rating_difference": 500,
+    # settled now: +-500 found mostly 3000+ Stockfish bots we score 5% against
+    "opponent_rating_difference": 300,
     "opponent_min_rating": 600,
     "opponent_max_rating": 4000,
     "challenge_filter": "coarse",
