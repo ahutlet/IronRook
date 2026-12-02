@@ -55,6 +55,10 @@ params! {
     HindRedMargin = "HindsightRedMargin", 200, -200, 600;
     Cont4 = "ContHist4", 0, 0, 1;
     LmrDepthPrune = "LmrDepthPrune", 0, 0, 1;
+    // Batch 6 (testing): extend every check by a ply (on, as before); capture
+    // futility in the main search (margin, 0 = off).
+    CheckExt = "CheckExtension", 1, 0, 1;
+    CapFut = "CaptureFutility", 0, 0, 1000;
     // Margins and constants (defaults = the hand-picked values), for tuning.
     RfpMargin = "RfpMargin", 80, 20, 200;
     NmpBase = "NmpBase", 3, 1, 6;

@@ -28,6 +28,8 @@ pub struct Engine {
     rating_adv: Option<i32>,
     multipv: usize,
     show_wdl: bool,
+    /// Our own opening book (UCI option BookFile).
+    book: Option<Arc<crate::book::Book>>,
 }
 
 impl Default for Engine {
@@ -50,6 +52,7 @@ impl Engine {
             rating_adv: None,
             multipv: 1,
             show_wdl: false,
+            book: None,
         }
     }
 
@@ -124,6 +127,26 @@ impl Engine {
         }
         self.shared.stop.store(false, Relaxed);
         self.shared.ponderhit.store(false, Relaxed);
+        // A book move is played at once (when pondering, once the opponent's
+        // move comes or the search is stopped: UCI forbids an earlier bestmove).
+        if limits.depth.is_none() && limits.nodes.is_none() && !limits.infinite {
+            let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
+            let r = (seed ^ self.pos.hash).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 11;
+            if let Some(m) = self.book.as_ref().and_then(|b| b.probe(&self.pos, r)) {
+                let searchers = self.searchers.take().expect("searchers present when idle");
+                let (shared, ponder) = (self.shared.clone(), limits.ponder);
+                let handle = std::thread::spawn(move || {
+                    while ponder && !shared.stop.load(Relaxed) && !shared.ponderhit.load(Relaxed) {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                    println!("info string book move");
+                    println!("bestmove {}", m.to_uci());
+                    searchers
+                });
+                self.worker = Some(handle);
+                return;
+            }
+        }
         self.shared.tt.new_search();
         let mut searchers = self.searchers.take().expect("searchers present when idle");
         let (pos, game, shared) = (self.pos.clone(), self.game.clone(), self.shared.clone());
@@ -196,6 +219,20 @@ impl Engine {
                     }
                 }
             }
+            "bookfile" => {
+                let v = value.trim();
+                if v.is_empty() || v == "<empty>" || v == "none" {
+                    self.book = None;
+                } else {
+                    match crate::book::Book::load(v) {
+                        Ok(b) => {
+                            println!("info string book: {} positions from {v}", b.len());
+                            self.book = Some(Arc::new(b));
+                        }
+                        Err(e) => println!("info string BookFile error: {e}"),
+                    }
+                }
+            }
             "evalfile" => match crate::nnue::load_current(value.trim()) {
                 Ok(()) => println!(
                     "info string eval: {}",
@@ -235,6 +272,7 @@ impl Engine {
                 }
                 let default_net = if crate::nnue::has_embedded() { "<embedded>" } else { "none" };
                 println!("option name EvalFile type string default {default_net}");
+                println!("option name BookFile type string default <empty>");
                 println!("uciok");
             }
             "isready" => println!("readyok"),

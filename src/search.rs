@@ -79,6 +79,8 @@ pub struct SearchResult {
     pub depth: i32,
     pub nodes: u64,
     pub pv: Vec<Move>,
+    /// MultiPV: (score, first move) of each line of the last completed depth.
+    pub lines: Vec<(i32, Move)>,
 }
 
 static LN: LazyLock<[f64; 64]> = LazyLock::new(|| {
@@ -632,11 +634,12 @@ impl Searcher {
         generate_all(pos, &mut root_moves);
         if root_moves.is_empty() {
             let score = if pos.in_check() { -MATE } else { 0 };
-            return SearchResult { best: Move::NULL, score, depth: 0, nodes: 0, pv: vec![] };
+            return SearchResult { best: Move::NULL, score, depth: 0, nodes: 0, pv: vec![], lines: vec![] };
         }
 
         let max_depth = limits.depth.unwrap_or(MAX_PLY as i32 - 1).clamp(1, MAX_PLY as i32 - 1);
-        let mut result = SearchResult { best: root_moves.get(0), score: 0, depth: 0, nodes: 0, pv: vec![root_moves.get(0)] };
+        let mut result =
+            SearchResult { best: root_moves.get(0), score: 0, depth: 0, nodes: 0, pv: vec![root_moves.get(0)], lines: vec![] };
         let mut stability = 0usize;
         let mut prev_score = 0;
 
@@ -676,6 +679,9 @@ impl Searcher {
                     done = k + 1;
                 }
                 self.root_excluded.clear();
+                if done == n_lines {
+                    result.lines = lines.iter().filter(|(_, pv)| !pv.is_empty()).map(|(s, pv)| (*s, pv[0])).collect();
+                }
                 if self.print_info {
                     let ms = self.elapsed_ms();
                     let total = shared.nodes.load(Relaxed) + self.nodes - self.synced_nodes;
@@ -1212,8 +1218,20 @@ impl Searcher {
                     {
                         continue;
                     }
-                } else if depth <= get(P::SeeNoisyDepth) && !see(pos, m, -get(P::SeeNoisy) * depth) {
-                    continue;
+                } else {
+                    if depth <= get(P::SeeNoisyDepth) && !see(pos, m, -get(P::SeeNoisy) * depth) {
+                        continue;
+                    }
+                    // Capture futility: even winning the piece leaves us far below alpha.
+                    if get(P::CapFut) > 0
+                        && !in_check
+                        && depth <= 6
+                        && !m.is_promo()
+                        && static_eval + get(P::CapFut) + 100 * depth + SEE_VALUE[captured_type(pos, m)] <= alpha
+                        && !pos.gives_check(m)
+                    {
+                        continue;
+                    }
                 }
             }
             if is_quiet && had_skip {
@@ -1250,7 +1268,7 @@ impl Searcher {
             shared.tt.prefetch(child.hash);
             self.nodes += 1;
             let gives_check = child.in_check();
-            if ext == 0 && gives_check {
+            if ext == 0 && gives_check && get(P::CheckExt) != 0 {
                 ext = 1;
             }
             let new_depth = depth - 1 + ext;

@@ -22,6 +22,18 @@
 //! flags (bit 0: mirror), u32 K and the layout as 64 bytes; then ft weights
 //! [K×768][H] i16, ft bias [H] i16, output weights [buckets][2H] i16 (side to
 //! move first), output biases [buckets] i16.
+//!
+//! Version 4 (layered): the version 3 header plus u32 L1 (16) and u32 L2
+//! (32); ft weights and bias as above; then per output bucket a small
+//! network: L1 weights [buckets][L1][H] i8 (×64), L1 biases [buckets][L1]
+//! f32, L2 weights [buckets][L2][L1] f32, L2 biases [buckets][L2] f32,
+//! output weights [buckets][L2] f32, output biases [buckets] f32. Each
+//! perspective's accumulator (side to move first) is clamped to 0..QA and
+//! multiplied pairwise, a[i]·a[i + H/2] >> 8, giving H/2 bytes each; L1 sums
+//! those times its weights in integers, then everything is f32 (summed in
+//! order, no fused multiply-add, so the trainer's numpy check matches
+//! exactly), with SCReLU (clamp to 0..1, squared) after L1 and L2;
+//! eval = output · SCALE, truncated.
 
 use crate::position::Position;
 use crate::types::*;
@@ -48,7 +60,29 @@ pub struct Network {
     /// [buckets][2 * hidden], side to move's half first.
     pub out_w: Vec<i16>,
     pub out_b: Vec<i16>,
+    /// Version 4: the hidden layers that replace out_w/out_b.
+    pub layers: Option<Box<Layers>>,
 }
+
+pub const L1: usize = 16;
+pub const L2: usize = 32;
+const QL1: f64 = 64.0;
+
+/// Version 4's small per-bucket network (see the module comment).
+pub struct Layers {
+    /// [buckets][L1][hidden]
+    pub l1_w: Vec<i8>,
+    pub l1_b: Vec<f32>,
+    /// [buckets][L2][L1]
+    pub l2_w: Vec<f32>,
+    pub l2_b: Vec<f32>,
+    /// [buckets][L2]
+    pub l3_w: Vec<f32>,
+    pub l3_b: Vec<f32>,
+}
+
+/// Dequantisation of L1's integer sums: pairwise products are (255a·255b)/256.
+const L1_SCALE: f32 = (256.0 / (255.0 * 255.0 * QL1)) as f32;
 
 /// How one perspective sees the board: its king bucket's first feature and
 /// the square flip (56 for black's view, ^7 when mirrored).
@@ -89,6 +123,11 @@ fn arr<const H: usize>(s: &[i16]) -> &[i16; H] {
 }
 
 #[inline(always)]
+fn arr_t<T, const H: usize>(s: &[T]) -> &[T; H] {
+    s[..H].try_into().unwrap()
+}
+
+#[inline(always)]
 fn arr_mut<const H: usize>(s: &mut [i16]) -> &mut [i16; H] {
     (&mut s[..H]).try_into().unwrap()
 }
@@ -107,6 +146,7 @@ fn screlu_dot<const H: usize>(x: &[i16; H], w: &[i16; H]) -> i32 {
 
 const HEADER: usize = 16;
 const HEADER_V3: usize = HEADER + 8 + 64;
+const HEADER_V4: usize = HEADER_V3 + 8;
 
 impl Network {
     pub fn from_bytes(b: &[u8]) -> Result<Box<Network>, String> {
@@ -120,10 +160,11 @@ impl Network {
             1 => (1, HEADER),
             2 => (word(12) as usize, HEADER),
             3 if b.len() >= HEADER_V3 => (word(12) as usize, HEADER_V3),
+            4 if b.len() >= HEADER_V4 => (word(12) as usize, HEADER_V4),
             v => return Err(format!("unsupported network version {v}")),
         };
         let (mut mirror, mut kbuckets, mut layout) = (false, 1, [0u8; 64]);
-        if version == 3 {
+        if version >= 3 {
             mirror = word(16) & 1 != 0;
             kbuckets = word(20) as usize;
             layout.copy_from_slice(&b[24..88]);
@@ -141,6 +182,36 @@ impl Network {
             return Err(format!("unsupported bucket count {buckets}"));
         }
         let inputs = kbuckets * INPUTS;
+        if version == 4 {
+            if (word(88) as usize, word(92) as usize) != (L1, L2) {
+                return Err(format!("unsupported layer sizes {} and {} (supported: {L1}, {L2})", word(88), word(92)));
+            }
+            let ft = 2 * (inputs * hidden + hidden);
+            let want = header + ft + buckets * L1 * hidden + 4 * buckets * (L1 + L2 * L1 + L2 + L2 + 1);
+            if b.len() != want {
+                return Err(format!("network file is {} bytes, expected {want}", b.len()));
+            }
+            let mut vals = b[header..header + ft].chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]]));
+            let ft_w = (&mut vals).take(inputs * hidden).collect::<Vec<i16>>();
+            let ft_b = vals.collect::<Vec<i16>>();
+            let mut at = header + ft;
+            let l1_w = b[at..at + buckets * L1 * hidden].iter().map(|&x| x as i8).collect();
+            at += buckets * L1 * hidden;
+            let mut f32s = |n: usize| {
+                let v = b[at..at + 4 * n].chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect::<Vec<f32>>();
+                at += 4 * n;
+                v
+            };
+            let l1_b = f32s(buckets * L1);
+            let l2_w = f32s(buckets * L2 * L1);
+            let l2_b = f32s(buckets * L2);
+            let l3_w = f32s(buckets * L2);
+            let l3_b = f32s(buckets);
+            let layers = Some(Box::new(Layers { l1_w, l1_b, l2_w, l2_b, l3_w, l3_b }));
+            return Ok(Box::new(Network {
+                hidden, buckets, mirror, kbuckets, layout, ft_w, ft_b, out_w: Vec::new(), out_b: Vec::new(), layers,
+            }));
+        }
         let want = header + 2 * (inputs * hidden + hidden + buckets * 2 * hidden + buckets);
         if b.len() != want {
             return Err(format!("network file is {} bytes, expected {want}", b.len()));
@@ -151,7 +222,7 @@ impl Network {
         let ft_b = take(hidden);
         let out_w = take(buckets * 2 * hidden);
         let out_b = take(buckets);
-        Ok(Box::new(Network { hidden, buckets, mirror, kbuckets, layout, ft_w, ft_b, out_w, out_b }))
+        Ok(Box::new(Network { hidden, buckets, mirror, kbuckets, layout, ft_w, ft_b, out_w, out_b, layers: None }))
     }
 
     pub fn load(path: &str) -> Result<Box<Network>, String> {
@@ -165,6 +236,9 @@ impl Network {
             (1, true) => "768 mirrored".to_string(),
             (k, m) => format!("{k}x768{}", if m { " mirrored" } else { "" }),
         };
+        if self.layers.is_some() {
+            return format!("({inputs} -> {})x2 -> pairwise -> {L1} -> {L2} -> 1, {} buckets", self.hidden, self.buckets);
+        }
         format!("({inputs} -> {})x2 -> {}", self.hidden, self.buckets)
     }
 
@@ -271,6 +345,14 @@ impl Network {
     #[inline]
     pub fn evaluate(&self, acc: &Accumulator, pos: &Position) -> i32 {
         let b = bucket(pos.occ().count_ones(), self.buckets);
+        if let Some(l) = &self.layers {
+            return match self.hidden {
+                256 => eval_layered::<256>(l, acc, pos.stm, b),
+                512 => eval_layered::<512>(l, acc, pos.stm, b),
+                768 => eval_layered::<768>(l, acc, pos.stm, b),
+                _ => eval_layered::<1024>(l, acc, pos.stm, b),
+            };
+        }
         match self.hidden {
             256 => self.eval_h::<256>(acc, pos.stm, b),
             512 => self.eval_h::<512>(acc, pos.stm, b),
@@ -286,6 +368,43 @@ impl Network {
             + screlu_dot::<H>(arr::<H>(&acc.v[stm ^ 1]), arr::<H>(&w[H..]));
         (sum / QA + self.out_b[b] as i32) * SCALE / (QA * QB)
     }
+}
+
+/// Version 4's evaluation (see the module comment).
+#[inline(always)]
+fn eval_layered<const H: usize>(l: &Layers, acc: &Accumulator, stm: usize, b: usize) -> i32 {
+    let half = H / 2;
+    let mut s = [0u8; MAX_HIDDEN];
+    for (k, persp) in [stm, stm ^ 1].into_iter().enumerate() {
+        let v = arr::<H>(&acc.v[persp]);
+        for i in 0..half {
+            let x = v[i].clamp(0, QA as i16) as i32;
+            let y = v[i + half].clamp(0, QA as i16) as i32;
+            s[k * half + i] = ((x * y) >> 8) as u8;
+        }
+    }
+    let s = arr_t::<u8, H>(&s[..]);
+    let mut h1 = [0f32; L1];
+    for (j, h) in h1.iter_mut().enumerate() {
+        let row = arr_t::<i8, H>(&l.l1_w[(b * L1 + j) * H..]);
+        let mut z = 0i32;
+        for i in 0..H {
+            z += s[i] as i32 * row[i] as i32;
+        }
+        let c = (z as f32 * L1_SCALE + l.l1_b[b * L1 + j]).clamp(0.0, 1.0);
+        *h = c * c;
+    }
+    let mut out = l.l3_b[b];
+    for k in 0..L2 {
+        let row = &l.l2_w[(b * L2 + k) * L1..(b * L2 + k + 1) * L1];
+        let mut z = l.l2_b[b * L2 + k];
+        for j in 0..L1 {
+            z += h1[j] * row[j];
+        }
+        let c = z.clamp(0.0, 1.0);
+        out += c * c * l.l3_w[b * L2 + k];
+    }
+    (out * SCALE as f32) as i32
 }
 
 /// The pieces a move takes off and puts on (castling moves two of each).

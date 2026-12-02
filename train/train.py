@@ -30,16 +30,24 @@ class Net(torch.nn.Module):
     every bucket adds) lets the buckets learn from each other's positions;
     it is folded into each bucket's weights on export."""
 
-    def __init__(self, hidden, buckets, inputs=ironrook.PLAIN):
+    def __init__(self, hidden, buckets, inputs=ironrook.PLAIN, layered=False):
         super().__init__()
         self.inputs = inputs
+        self.hidden, self.buckets, self.layered = hidden, buckets, layered
         self.ft = torch.nn.Linear(inputs.size, hidden)
         self.fact = None
         if inputs.k > 1:
             self.fact = torch.nn.Linear(ironrook.INPUTS, hidden, bias=False)
             with torch.no_grad():
                 self.ft.weight.zero_()
-        self.out = torch.nn.Linear(2 * hidden, buckets)
+        if layered:
+            # Version 4: pairwise products (H/2 per side) -> L1 -> L2 -> 1, a
+            # set of the three small layers per output bucket.
+            self.l1 = torch.nn.Linear(hidden, ironrook.L1 * buckets)
+            self.l2 = torch.nn.Linear(ironrook.L1, ironrook.L2 * buckets)
+            self.l3 = torch.nn.Linear(ironrook.L2, buckets)
+        else:
+            self.out = torch.nn.Linear(2 * hidden, buckets)
 
     def transform(self, x):
         y = self.ft(x)
@@ -48,13 +56,25 @@ class Net(torch.nn.Module):
         return y
 
     def forward(self, x_us, x_them, bucket):
+        if self.layered:
+            h = self.hidden // 2
+            a = torch.clamp(self.transform(x_us), 0.0, 1.0)
+            b = torch.clamp(self.transform(x_them), 0.0, 1.0)
+            x = torch.cat([a[:, :h] * a[:, h:], b[:, :h] * b[:, h:]], dim=1)
+            idx = torch.arange(x.shape[0], device=x.device)
+            y = torch.clamp(self.l1(x).view(-1, self.buckets, ironrook.L1)[idx, bucket], 0.0, 1.0) ** 2
+            y = torch.clamp(self.l2(y).view(-1, self.buckets, ironrook.L2)[idx, bucket], 0.0, 1.0) ** 2
+            return self.l3(y).gather(1, bucket.unsqueeze(1)).squeeze(1)
         a = torch.clamp(self.transform(x_us), 0.0, 1.0) ** 2
         b = torch.clamp(self.transform(x_them), 0.0, 1.0) ** 2
         return self.out(torch.cat([a, b], dim=1)).gather(1, bucket.unsqueeze(1)).squeeze(1)
 
     def clip(self):
         with torch.no_grad():
-            for p in self.parameters():
+            # Only the integer layers have limits (the layered net's L2 and
+            # output are f32 in the engine).
+            ps = [self.ft.weight, self.ft.bias, self.l1.weight] if self.layered else self.parameters()
+            for p in ps:
                 p.clamp_(-ironrook.CLIP, ironrook.CLIP)
             if self.fact is not None:
                 # The folded weights (bucket + factor) must stay within CLIP too.
@@ -62,11 +82,21 @@ class Net(torch.nn.Module):
                 w = self.ft.weight.view(-1, self.inputs.k, ironrook.INPUTS)
                 w.copy_(torch.minimum(torch.maximum(w, -ironrook.CLIP - f), ironrook.CLIP - f))
 
+    def export(self, path):
+        w = self.float_weights()
+        return ironrook.export_layered(path, *w, self.inputs) if self.layered else ironrook.export(path, *w, self.inputs)
+
     def float_weights(self):
         ft_w = self.ft.weight.detach().cpu().numpy().T  # [INPUTS][H]
         if self.fact is not None:
             ft_w = ft_w + np.tile(self.fact.weight.detach().cpu().numpy().T, (self.inputs.k, 1))
         ft_b = self.ft.bias.detach().cpu().numpy()
+        if self.layered:
+            g = lambda t, *shape: t.detach().cpu().numpy().reshape(*shape)
+            B, H = self.buckets, self.hidden
+            return (ft_w, ft_b, g(self.l1.weight, B, ironrook.L1, H), g(self.l1.bias, B, ironrook.L1),
+                    g(self.l2.weight, B, ironrook.L2, ironrook.L1), g(self.l2.bias, B, ironrook.L2),
+                    g(self.l3.weight, B, ironrook.L2), g(self.l3.bias, B))
         out_w = self.out.weight.detach().cpu().numpy()  # [buckets][2H]
         out_b = self.out.bias.detach().cpu().numpy()
         return ft_w, ft_b, out_w, out_b
@@ -163,6 +193,7 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--hidden", type=int, default=256, choices=[256, 512, 768, 1024])
     ap.add_argument("--buckets", type=int, default=8, help="output buckets by piece count (1 = none)")
+    ap.add_argument("--layered", action="store_true", help="pairwise -> 16 -> 32 -> 1 hidden layers (net version 4)")
     ap.add_argument("--inputs", default="plain", choices=sorted(ironrook.INPUT_SETS),
                     help="input layout: plain, mirror (left-right by own king), kb4 (mirror + 4 king buckets)")
     ap.add_argument("--batch", type=int, default=16384)
@@ -196,7 +227,7 @@ def main():
         json.dump(vars(args), f, indent=1)
 
     inputs = ironrook.INPUT_SETS[args.inputs]
-    model = Net(args.hidden, args.buckets, inputs).to(device)
+    model = Net(args.hidden, args.buckets, inputs, args.layered).to(device)
     opt = torch.optim.Adam(model.parameters(), lr=args.lr)
     decay = (args.final_lr / args.lr) ** (1.0 / max(1, total_steps))
     sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda s: decay**s)
@@ -266,7 +297,7 @@ def main():
             dt = time.time() - t0
             vl = val_loss()
             path = os.path.join(args.out, f"net-{epoch:03d}.nnue")
-            qnet = ironrook.export(path, *model.float_weights(), inputs)
+            qnet = model.export(path)
             ironrook.write_check(path + ".check", qnet, val[:2000], inputs)
             # Written to a temporary name first: a machine stopping mid-write
             # must not leave a broken checkpoint.
@@ -283,7 +314,7 @@ def main():
                 if t.is_alive():
                     t.terminate()
     final = os.path.join(args.out, "final.nnue")
-    ironrook.export(final, *model.float_weights(), inputs)
+    model.export(final)
     print(f"done: {final}", flush=True)
 
 

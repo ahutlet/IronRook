@@ -31,6 +31,9 @@ QA = 255
 QB = 64
 SCALE = 400
 CLIP = 1.98  # |weight| limit so quantised values fit the engine's 16-bit maths
+L1, L2 = 16, 32  # layered nets (version 4): pairwise(H) -> L1 -> L2 -> 1 per output bucket
+QL1 = 64
+L1_SCALE = np.float32(256.0 / (255.0 * 255.0 * QL1))
 PIECE_CHARS = "PNBRQK"
 
 
@@ -168,6 +171,54 @@ def export(path, ft_w, ft_b, out_w, out_b, inputs=PLAIN):
     return qw, qb, qo, qob
 
 
+def export_layered(path, ft_w, ft_b, l1_w, l1_b, l2_w, l2_b, l3_w, l3_b, inputs=PLAIN):
+    """Version 4 (see src/nnue.rs). Shapes: ft_w [inputs.size][H], ft_b [H],
+    l1_w [B][L1][H] (side to move's pairwise half first), l1_b [B][L1],
+    l2_w [B][L2][L1], l2_b [B][L2], l3_w [B][L2], l3_b [B]."""
+    qi16 = lambda a, sc: np.clip(np.round(np.asarray(a, dtype=np.float64) * sc), -32768, 32767).astype("<i2")
+    qw, qb = qi16(ft_w, QA), qi16(ft_b, QA)
+    q1 = np.clip(np.round(np.asarray(l1_w, dtype=np.float64) * QL1), -128, 127).astype("i1")
+    f = lambda a: np.ascontiguousarray(np.asarray(a, dtype="<f4"))
+    q = (qw, qb, q1, f(l1_b), f(l2_w), f(l2_b), f(l3_w), f(l3_b))
+    hidden, buckets = qw.shape[1], q[7].shape[0]
+    assert qw.shape[0] == inputs.size and q1.shape == (buckets, L1, hidden)
+    with open(path + ".tmp", "wb") as fh:
+        fh.write(b"HDXN" + struct.pack("<IIIII", 4, hidden, buckets, int(inputs.mirror), inputs.k))
+        fh.write(inputs.layout.astype(np.uint8).tobytes())
+        fh.write(struct.pack("<II", L1, L2))
+        for a in q:
+            fh.write(np.ascontiguousarray(a).tobytes())
+    os.replace(path + ".tmp", path)
+    return q
+
+
+def int_eval_layered(q, batch, inputs=PLAIN):
+    """The engine's version 4 evaluation, bit for bit (f32, sums in the
+    engine's order, no fused multiply-add)."""
+    qw, qb = (np.asarray(x, dtype=np.int64) for x in q[:2])
+    q1 = np.asarray(q[2], dtype=np.int64)
+    l1_b, l2_w, l2_b, l3_w, l3_b = q[3:]
+    hidden, half, n = qw.shape[1], qw.shape[1] // 2, len(batch)
+    rows, f_us, f_them = features(batch, inputs)
+    acc_us, acc_them = np.tile(qb, (n, 1)), np.tile(qb, (n, 1))
+    np.add.at(acc_us, rows, qw[f_us])
+    np.add.at(acc_them, rows, qw[f_them])
+    pair = lambda a: (np.clip(a[:, :half], 0, QA) * np.clip(a[:, half:], 0, QA)) >> 8
+    s = np.concatenate([pair(acc_us), pair(acc_them)], axis=1)  # [n][H]
+    b = buckets(batch, len(l3_b))
+    z1 = np.einsum("ni,nji->nj", s, q1[b])  # exact integers
+    c1 = np.clip(z1.astype(np.float32) * L1_SCALE + l1_b[b], np.float32(0), np.float32(1))
+    h1 = c1 * c1
+    out = l3_b[b].copy()
+    for k in range(L2):
+        z = l2_b[b, k].copy()
+        for j in range(L1):
+            z = z + h1[:, j] * l2_w[b, k, j]
+        c = np.clip(z, np.float32(0), np.float32(1))
+        out = out + (c * c) * l3_w[b, k]
+    return np.trunc(out * np.float32(SCALE)).astype(np.int64)
+
+
 def _tdiv(a, b):
     """Integer division truncating toward zero, like Rust's i32 `/`."""
     return np.where(a < 0, -((-a) // b), a // b)
@@ -196,7 +247,7 @@ def int_eval(q, batch, inputs=PLAIN):
 
 def write_check(path, q, batch, inputs=PLAIN):
     """`fen;eval` lines for `ironrook checknet`."""
-    evals = int_eval(q, batch, inputs)
+    evals = int_eval_layered(q, batch, inputs) if len(q) == 8 else int_eval(q, batch, inputs)
     with open(path, "w") as f:
         for rec, e in zip(batch, evals):
             f.write(f"{fen(rec)};{int(e)}\n")
