@@ -55,6 +55,17 @@ impl MoveList {
         self.moves.swap(a, b);
     }
 
+    #[inline(always)]
+    pub fn set(&mut self, i: usize, m: Move) {
+        self.moves[i] = m;
+    }
+
+    /// Keeps only the first `n` moves.
+    #[inline(always)]
+    pub fn truncate(&mut self, n: usize) {
+        self.len = self.len.min(n);
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = Move> + '_ {
         self.as_slice().iter().copied()
     }

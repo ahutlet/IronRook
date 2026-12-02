@@ -135,6 +135,8 @@ pub struct Searcher {
     corr: Vec<i32>,
     /// Non-pawn correction [side to move][piece colour][that colour's non-pawn key], flat.
     corr_np: Vec<i32>,
+    /// Correction by the last two moves [piece-square before last][last piece-square], flat.
+    corr_cont: Vec<i32>,
     killers: [[Move; 2]; MAX_PLY + 2],
     evals: [i32; MAX_PLY + 2],
     /// piece * 64 + to of the move that led to each ply (NO_KEY after a null move / at the root).
@@ -161,6 +163,8 @@ pub struct Searcher {
     pondering: bool,
     contempt: i32,
     root_stm: usize,
+    /// Index of the root position in `hashes` (positions before it are game history).
+    root_index: usize,
     /// Print UCI `info` lines (the main thread only).
     pub print_info: bool,
     /// The main thread owns the clock; helpers run until told to stop.
@@ -301,6 +305,27 @@ pub fn see(pos: &Position, m: Move, threshold: i32) -> bool {
     pos.stm != color
 }
 
+/// Whether the position with `hash` (after `hashes`, the positions before
+/// it, of which `root_index` is the search's root) is a draw by repetition;
+/// see `Searcher::is_repetition`.
+fn repetition(hashes: &[u64], root_index: usize, hash: u64, halfmove: usize, threefold: bool) -> bool {
+    let n = hashes.len();
+    let limit = halfmove.min(n);
+    let mut seen_before = false;
+    let mut d = 4;
+    while d <= limit {
+        let j = n - d;
+        if hashes[j] == hash {
+            if !threefold || j > root_index || seen_before {
+                return true;
+            }
+            seen_before = true;
+        }
+        d += 2;
+    }
+    false
+}
+
 #[inline(always)]
 fn pick(list: &mut MoveList, scores: &mut [i32; MAX_MOVES], i: usize) -> Move {
     let mut best = i;
@@ -312,6 +337,23 @@ fn pick(list: &mut MoveList, scores: &mut [i32; MAX_MOVES], i: usize) -> Move {
     list.swap(i, best);
     scores.swap(i, best);
     list.get(i)
+}
+
+/// Drops the quiet moves that don't give check from `list[start..]`, keeping
+/// the rest and their scores in order: once move-count or futility pruning
+/// applies at a node, it applies to every later quiet move but checks.
+fn drop_quiets(pos: &Position, list: &mut MoveList, scores: &mut [i32; MAX_MOVES], start: usize) {
+    let ci = pos.check_info();
+    let mut n = start;
+    for j in start..list.len() {
+        let m = list.get(j);
+        if m.is_noisy() || pos.gives_check_fast(m, &ci) {
+            list.set(n, m);
+            scores[n] = scores[j];
+            n += 1;
+        }
+    }
+    list.truncate(n);
 }
 
 /// Squares the opponent attacks with pawns, with minor pieces (or pawns), and
@@ -424,6 +466,7 @@ impl Searcher {
             capt: Box::new([[[0; 6]; 64]; 12]),
             corr: vec![0; 2 * CORR_SIZE],
             corr_np: vec![0; 4 * CORR_SIZE],
+            corr_cont: vec![0; PIECE_SQ * PIECE_SQ],
             killers: [[Move::NULL; 2]; MAX_PLY + 2],
             evals: [0; MAX_PLY + 2],
             cont_key: [NO_KEY; MAX_PLY + 2],
@@ -445,6 +488,7 @@ impl Searcher {
             pondering: false,
             contempt: 0,
             root_stm: 0,
+            root_index: 0,
             print_info: true,
             is_main: true,
         }
@@ -457,6 +501,7 @@ impl Searcher {
         *self.capt = [[[0; 6]; 64]; 12];
         self.corr.iter_mut().for_each(|v| *v = 0);
         self.corr_np.iter_mut().for_each(|v| *v = 0);
+        self.corr_cont.iter_mut().for_each(|v| *v = 0);
         self.killers = [[Move::NULL; 2]; MAX_PLY + 2];
     }
 
@@ -477,7 +522,11 @@ impl Searcher {
             // Without an increment the clock must last the whole game: plan
             // over more moves (1+0 games ended with 1 s left after 57 moves at
             // a 30-move horizon).
-            let mtg = limits.movestogo.unwrap_or(if limits.inc == 0 { 40 } else { 20 }).clamp(1, 50);
+            // With an increment, `TmReserve` plans over 30 moves and counts
+            // half the increment (Lichess lag eats part of it), so the clock
+            // settles around 15-20 s in 1+1 instead of ~5 s.
+            let reserve = get(P::TmReserve) != 0 && limits.inc > 0;
+            let mtg = limits.movestogo.unwrap_or(if limits.inc == 0 { 40 } else if reserve { 30 } else { 20 }).clamp(1, 50);
             let base = if get(P::TmLag) != 0 {
                 // The overhead (network lag on Lichess) is paid on every move,
                 // not once: plan with the clock left after paying it for each
@@ -485,7 +534,7 @@ impl Searcher {
                 // (Floored, so a low clock still gets a few milliseconds.)
                 ((time + limits.inc * (mtg - 1)).saturating_sub(overhead * (mtg + 2)) / mtg).max(avail / (4 * mtg))
             } else {
-                avail / mtg + limits.inc * 3 / 4
+                avail / mtg + limits.inc * (if reserve { 2 } else { 3 }) / 4
             }
             .max(1);
             self.hard_ms = (base * 3).min(avail * 4 / 10).max(1);
@@ -528,17 +577,14 @@ impl Searcher {
         }
     }
 
+    /// A draw by repetition. A repeat of a position inside this search counts
+    /// at once (if it's good for someone, they can repeat again). With
+    /// `RepThreefold`, a repeat of a position from before the search (the
+    /// root included) only counts when that makes three: otherwise the
+    /// opponent is free to play on, and treating it as a draw made the engine
+    /// see draws everywhere in positions where both sides shuffle.
     fn is_repetition(&self, pos: &Position) -> bool {
-        let n = self.hashes.len();
-        let limit = (pos.halfmove as usize).min(n);
-        let mut d = 4;
-        while d <= limit {
-            if self.hashes[n - d] == pos.hash {
-                return true;
-            }
-            d += 2;
-        }
-        false
+        repetition(&self.hashes, self.root_index, pos.hash, pos.halfmove as usize, get(P::RepThreefold) != 0)
     }
 
     /// Searches `pos`; `game` holds the hashes of the positions played before it.
@@ -554,6 +600,7 @@ impl Searcher {
         self.root_stm = pos.stm;
         self.hashes.clear();
         self.hashes.extend_from_slice(game);
+        self.root_index = game.len();
         self.killers = [[Move::NULL; 2]; MAX_PLY + 2];
         self.excluded = [Move::NULL; MAX_PLY + 2];
         self.cont_key[0] = NO_KEY;
@@ -737,12 +784,24 @@ impl Searcher {
         (pos.stm * 2 + color) * CORR_SIZE + (pos.np_hash[color] as usize & (CORR_SIZE - 1))
     }
 
+    /// Index into `corr_cont` for the two moves before `ply`, if both were real moves.
     #[inline]
-    fn corrected(&self, pos: &Position, raw: i32) -> i32 {
+    fn cont_corr_index(&self, ply: usize) -> Option<usize> {
+        if get(P::CorrCont) == 0 || ply < 2 {
+            return None;
+        }
+        let (k1, k2) = (self.cont_key[ply - 1], self.cont_key[ply]);
+        (k1 != NO_KEY && k2 != NO_KEY).then(|| k1 * PIECE_SQ + k2)
+    }
+
+    #[inline]
+    fn corrected(&self, pos: &Position, raw: i32, ply: usize) -> i32 {
         let pawn = self.corr[Self::corr_index(pos)];
         let v = if get(P::CorrNonPawn) != 0 {
             let np = (self.corr_np[Self::np_index(pos, WHITE)] + self.corr_np[Self::np_index(pos, BLACK)]) / 2;
-            raw + (pawn + np) / (2 * CORR_GRAIN)
+            // The last-two-moves table counts half as much as the others.
+            let cont = self.cont_corr_index(ply).map_or(0, |i| self.corr_cont[i]);
+            raw + (2 * (pawn + np) + cont) / (4 * CORR_GRAIN)
         } else {
             raw + pawn / CORR_GRAIN
         };
@@ -751,12 +810,15 @@ impl Searcher {
         v.clamp(-MATE_BOUND + 1, MATE_BOUND - 1)
     }
 
-    fn update_corr(&mut self, pos: &Position, diff: i32, depth: i32) {
+    fn update_corr(&mut self, pos: &Position, diff: i32, depth: i32, ply: usize) {
         let w = (depth + 1).min(16);
         let blend = |c: &mut i32| *c = ((*c * (256 - w) + diff * CORR_GRAIN * w) / 256).clamp(-CORR_MAX, CORR_MAX);
         blend(&mut self.corr[Self::corr_index(pos)]);
         blend(&mut self.corr_np[Self::np_index(pos, WHITE)]);
         blend(&mut self.corr_np[Self::np_index(pos, BLACK)]);
+        if let Some(i) = self.cont_corr_index(ply) {
+            blend(&mut self.corr_cont[i]);
+        }
     }
 
     /// Records the move leading to `ply` (NNUE delta and continuation key).
@@ -896,7 +958,7 @@ impl Searcher {
                     0
                 } else {
                     let raw = self.raw_eval(pos, ply);
-                    self.corrected(pos, raw)
+                    self.corrected(pos, raw, ply)
                 };
             }
         }
@@ -929,7 +991,7 @@ impl Searcher {
                 Some(e) => e.eval,
                 None => self.raw_eval(pos, ply),
             };
-            (raw, self.corrected(pos, raw))
+            (raw, self.corrected(pos, raw, ply))
         };
         // The table's score is a better guess than the static eval when its bound allows.
         let mut eval = static_eval;
@@ -944,7 +1006,14 @@ impl Searcher {
             }
         }
         self.evals[ply] = static_eval;
-        let improving = !in_check && ply >= 2 && static_eval > self.evals[ply - 2];
+        let improving = if in_check || ply < 2 {
+            false
+        } else if get(P::ImprovingFallback) != 0 && self.evals[ply - 2] == -INF {
+            // Two plies back was in check (no eval): compare with four back.
+            ply < 4 || self.evals[ply - 4] == -INF || static_eval > self.evals[ply - 4]
+        } else {
+            static_eval > self.evals[ply - 2]
+        };
 
         if !pv_node && !in_check && excluded.is_null() {
             // Reverse futility: far enough above beta that nothing needs searching.
@@ -1047,8 +1116,16 @@ impl Searcher {
         let mut captures = [Move::NULL; 32];
         let mut n_captures = 0;
         let mut searched = 0usize;
+        // Move-count or futility pruning has started: every later quiet move
+        // that doesn't give check is pruned, so those are dropped from the list.
+        let mut skip_quiets = false;
+        let lmp_limit = (get(P::LmpBase) + depth * depth) as usize / (2 - improving as usize);
+        let mut check_info = None;
 
-        for i in 0..list.len() {
+        for i in 0..MAX_MOVES {
+            if i >= list.len() {
+                break;
+            }
             if tt_first && i == 1 {
                 self.score_moves(pos, &list, &mut scores, tt_move, ply, 1);
             }
@@ -1057,26 +1134,42 @@ impl Searcher {
                 continue;
             }
             let is_quiet = !m.is_noisy();
-            let hist = if is_quiet { self.quiet_score(pos, m, ply) } else { 0 };
+            let had_skip = skip_quiets;
+            let mut hist = if is_quiet && !had_skip { self.quiet_score(pos, m, ply) } else { 0 };
 
             if !root && best_score > -MATE_BOUND {
-                if is_quiet && !pos.gives_check(m) {
-                    let lmp_limit = (get(P::LmpBase) + depth * depth) as usize / (2 - improving as usize);
-                    if depth <= 8 && searched >= lmp_limit {
-                        continue;
+                if is_quiet {
+                    if !skip_quiets
+                        && depth <= 8
+                        && (searched >= lmp_limit
+                            || (!in_check && static_eval + get(P::FutBase) + get(P::FutMult) * depth <= alpha))
+                    {
+                        skip_quiets = true;
+                        drop_quiets(pos, &mut list, &mut scores, i + 1);
                     }
-                    if !in_check && depth <= 8 && static_eval + get(P::FutBase) + get(P::FutMult) * depth <= alpha {
-                        continue;
-                    }
-                    if depth <= 4 && hist < -get(P::HistPrune) * depth {
-                        continue;
-                    }
-                    if depth <= 8 && !see(pos, m, -get(P::SeeQuiet) * depth) {
+                    // Quiet-move pruning, which spares checks (those get the
+                    // capture SEE test instead). Checks are looked for last.
+                    let pruned = skip_quiets
+                        || (depth <= 4 && hist < -get(P::HistPrune) * depth)
+                        || (depth <= 8 && !see(pos, m, -get(P::SeeQuiet) * depth));
+                    if pruned {
+                        let ci = check_info.get_or_insert_with(|| pos.check_info());
+                        if !pos.gives_check_fast(m, ci) || (depth <= 6 && !see(pos, m, -get(P::SeeNoisy) * depth)) {
+                            continue;
+                        }
+                    } else if depth <= 6
+                        && get(P::SeeNoisy) < get(P::SeeQuiet)
+                        && !see(pos, m, -get(P::SeeNoisy) * depth)
+                        && pos.gives_check(m)
+                    {
                         continue;
                     }
                 } else if depth <= 6 && !see(pos, m, -get(P::SeeNoisy) * depth) {
                     continue;
                 }
+            }
+            if is_quiet && had_skip {
+                hist = self.quiet_score(pos, m, ply); // a check, kept for searching
             }
 
             // Singular extension: if every other move falls well short of the
@@ -1206,6 +1299,11 @@ impl Searcher {
         if searched == 0 && !excluded.is_null() {
             return alpha; // the excluded move was the only one
         }
+        // A fail high is only a lower bound: pull it toward beta, less so the
+        // deeper the search that found it.
+        if get(P::FhBlend) != 0 && !root && best_score >= beta && best_score.abs() < MATE_BOUND && beta.abs() < MATE_BOUND {
+            best_score = (best_score * depth + beta) / (depth + 1);
+        }
         if excluded.is_null() {
             let bound = if best_score >= beta {
                 BOUND_LOWER
@@ -1220,7 +1318,7 @@ impl Searcher {
                 && !(bound == BOUND_LOWER && best_score <= static_eval)
                 && !(bound == BOUND_UPPER && best_score >= static_eval)
             {
-                self.update_corr(pos, best_score - static_eval, depth);
+                self.update_corr(pos, best_score - static_eval, depth, ply);
             }
             let store_move = if best_move.is_null() { tt_move } else { best_move };
             let raw_to_store = if in_check { 0 } else { raw_eval };
@@ -1244,7 +1342,7 @@ impl Searcher {
                 0
             } else {
                 let raw = self.raw_eval(pos, ply);
-                self.corrected(pos, raw)
+                self.corrected(pos, raw, ply)
             };
         }
         let pv_node = beta - alpha > 1;
@@ -1277,7 +1375,7 @@ impl Searcher {
             }
         } else {
             raw_eval = if let Some(e) = tt { e.eval } else { self.raw_eval(pos, ply) };
-            static_eval = self.corrected(pos, raw_eval);
+            static_eval = self.corrected(pos, raw_eval, ply);
             best_score = static_eval;
             if best_score >= beta {
                 return best_score;
@@ -1360,6 +1458,25 @@ mod tests {
         let mut s = Searcher::new();
         s.print_info = false;
         s.go(&pos, &[], &Limits { depth: Some(depth), ..Default::default() }, &shared)
+    }
+
+    #[test]
+    fn repetition_rules() {
+        // Positions A B C D A: the last A repeats the first.
+        let h = [1u64, 2, 3, 4];
+        // A repeat inside the search (root at index 0, so A at 0 is the root:
+        // not inside) and of the game before it.
+        assert!(repetition(&h, 0, 1, 10, false), "old rule: any repeat is a draw");
+        assert!(!repetition(&h, 0, 1, 10, true), "a repeat of the root is not threefold");
+        assert!(!repetition(&h, 3, 1, 10, true), "a repeat of game history is not threefold");
+        // A B C D A B C D A: the third A is a draw under either rule.
+        let h3 = [1u64, 2, 3, 4, 1, 2, 3, 4];
+        assert!(repetition(&h3, 7, 1, 10, true));
+        // A repeat strictly inside the search counts at once.
+        let h_in = [9u64, 1, 2, 3, 4];
+        assert!(repetition(&h_in, 0, 1, 10, true), "A first seen after the root");
+        // An irreversible move in between (halfmove clock) rules it out.
+        assert!(!repetition(&h, 0, 1, 3, false));
     }
 
     #[test]

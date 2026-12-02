@@ -173,6 +173,21 @@ impl GameData {
         out
     }
 
+    /// Length of the whole games at the start of `bytes` (a games file cut
+    /// off mid-game, e.g. by a machine stopping, ends in a partial one).
+    pub fn complete_len(bytes: &[u8]) -> usize {
+        let mut i = 0;
+        while i + GAME_HEADER <= bytes.len() {
+            let n = u16::from_le_bytes([bytes[i + 32], bytes[i + 33]]) as usize;
+            let end = i + GAME_HEADER + 4 * n;
+            if end > bytes.len() {
+                break;
+            }
+            i = end;
+        }
+        i
+    }
+
     /// Reads games written by `compact`; stops at a truncated tail.
     pub fn parse_all(bytes: &[u8]) -> Vec<GameData> {
         let mut games = Vec::new();
@@ -332,6 +347,18 @@ pub fn run(cfg: Config) {
     };
     if let Some(dir) = cfg.out.parent() {
         let _ = std::fs::create_dir_all(dir);
+    }
+    if cfg.games_format {
+        // Resuming after an abrupt stop: drop a partial last game, or the
+        // games appended after it would be misread.
+        if let Ok(bytes) = std::fs::read(&cfg.out) {
+            let whole = GameData::complete_len(&bytes);
+            if whole < bytes.len() {
+                let f = OpenOptions::new().write(true).open(&cfg.out).expect("open output file");
+                f.set_len(whole as u64).expect("trim a partial game");
+                println!("datagen: trimmed a partial game ({} bytes) from the end of {}", bytes.len() - whole, cfg.out.display());
+            }
+        }
     }
     let file = OpenOptions::new().create(true).append(true).open(&cfg.out).expect("open output file");
     let existing = if cfg.games_format { 0 } else { file.metadata().map(|m| m.len()).unwrap_or(0) / RECORD_SIZE as u64 };
@@ -575,6 +602,9 @@ mod tests {
             }
         }
         let compact: Vec<u8> = games.iter().flat_map(|g| g.compact()).collect();
+        assert_eq!(GameData::complete_len(&compact), compact.len());
+        let first = games[0].compact().len();
+        assert_eq!(GameData::complete_len(&compact[..first + 40]), first, "a cut-off second game is not counted");
         let parsed = GameData::parse_all(&compact);
         assert_eq!(parsed.len(), games.len());
         for (a, b) in games.iter().zip(&parsed) {

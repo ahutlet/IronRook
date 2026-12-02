@@ -97,6 +97,16 @@ pub struct Position {
     pub pinned: u64,
 }
 
+/// Per-position data for fast check detection (`Position::check_info`).
+pub struct CheckInfo {
+    /// Squares from which each piece type of the side to move gives check.
+    pub squares: [u64; 6],
+    /// The side to move's pieces that alone block one of its sliders from the enemy king.
+    pub blockers: u64,
+    /// The enemy king.
+    pub ksq: usize,
+}
+
 impl Default for Position {
     fn default() -> Self {
         Position::from_fen(START_FEN).unwrap()
@@ -447,6 +457,49 @@ impl Position {
         let bq = (self.pieces[BISHOP] | self.pieces[QUEEN]) & ours;
         let rq = (self.pieces[ROOK] | self.pieces[QUEEN]) & ours;
         (bishop_attacks(ksq, occ) & bq) | (rook_attacks(ksq, occ) & rq) != 0
+    }
+
+    /// What `gives_check_fast` needs, worked out once for a position.
+    pub fn check_info(&self) -> CheckInfo {
+        let us = self.stm;
+        let ksq = self.king_sq(us ^ 1);
+        let occ = self.occ();
+        let (b, r) = (bishop_attacks(ksq, occ), rook_attacks(ksq, occ));
+        let mut squares = [0u64; 6];
+        squares[PAWN] = PAWN_ATTACKS[us ^ 1][ksq];
+        squares[KNIGHT] = KNIGHT_ATTACKS[ksq];
+        squares[BISHOP] = b;
+        squares[ROOK] = r;
+        squares[QUEEN] = b | r;
+        // Our pieces standing alone between one of our sliders and their king.
+        let mut blockers = 0u64;
+        let mut snipers = ((rook_attacks(ksq, 0) & (self.pieces[ROOK] | self.pieces[QUEEN]))
+            | (bishop_attacks(ksq, 0) & (self.pieces[BISHOP] | self.pieces[QUEEN])))
+            & self.colors[us];
+        while snipers != 0 {
+            let s = pop_lsb(&mut snipers);
+            let b = between(ksq, s) & occ;
+            if b.count_ones() == 1 && b & self.colors[us] != 0 {
+                blockers |= b;
+            }
+        }
+        CheckInfo { squares, blockers, ksq }
+    }
+
+    /// Same answer as `gives_check`, faster when many moves of one position
+    /// are asked about. A piece checks directly from `squares[its type]`
+    /// (worked out with the current occupancy, which is exact: a slider that
+    /// opened its own line by moving along it would already have been giving
+    /// check), and a move discovers check when it takes a lone blocker off
+    /// the line to the king.
+    #[inline]
+    pub fn gives_check_fast(&self, m: Move, ci: &CheckInfo) -> bool {
+        if m.is_promo() || m.is_castle() || m.is_ep() {
+            return self.gives_check(m);
+        }
+        let (from, to) = (m.from(), m.to());
+        let pt = piece_type(self.board[from]);
+        ci.squares[pt] & bb(to) != 0 || (ci.blockers & bb(from) != 0 && line(ci.ksq, from) & bb(to) == 0)
     }
 
     /// Whether `us` has anything but pawns and the king (null-move safety).

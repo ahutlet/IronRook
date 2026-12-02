@@ -30,7 +30,17 @@ params! {
     NodeTm = "NodeTimeManagement", 0, 0, 1;
     TmLag = "TimeLagPerMove", 0, 0, 1;
     TtPv = "TtPvReduction", 0, 0, 3;
-    LmrDeeper = "LmrDeeperShallower", 0, 0, 1;
+    // Deeper/shallower re-search: +25.9 [+9.5, +42.5] after 644 games at 8+0.08, on.
+    LmrDeeper = "LmrDeeperShallower", 1, 0, 1;
+    // Batch 4 (testing together): last-two-moves correction history, the
+    // improving flag looking past a ply in check, fail-high blending.
+    CorrCont = "CorrCont", 0, 0, 1;
+    ImprovingFallback = "ImprovingFallback", 0, 0, 1;
+    FhBlend = "FailHighBlend", 0, 0, 1;
+    // Repeats of positions from before the search count only as threefold (testing).
+    RepThreefold = "RepThreefold", 0, 0, 1;
+    // Bullet with increment: plan over 30 moves, count half the increment (testing).
+    TmReserve = "TmReserve", 0, 0, 1;
     // Margins and constants (defaults = the hand-picked values), for tuning.
     RfpMargin = "RfpMargin", 80, 20, 200;
     NmpBase = "NmpBase", 3, 1, 6;
