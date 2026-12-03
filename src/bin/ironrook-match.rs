@@ -15,7 +15,8 @@
 //! `tc=base+inc` in seconds, or `nodes=N` per move; `lag=ms` charged to the
 //! mover's clock on every move on top of its thinking (network lag, as on
 //! Lichess); `games=`; `concurrency=`;
-//! `sprt=elo0,elo1`; `seed=`; `pgn=` file for finished games.
+//! `sprt=elo0,elo1`; `seed=`; `pgn=` file for finished games; `adjudicate=0`
+//! to play every game to its end.
 
 use ironrook::movegen::{MoveList, generate_all};
 use ironrook::position::{Position, START_FEN};
@@ -136,7 +137,13 @@ struct GameResult {
     pgn: String,
 }
 
+/// `adjudicate=0` plays every game to its end (as on Lichess); otherwise
+/// games end early once both engines see ±10 pawns for 6 plies, or a dead
+/// level score after move 40.
+static ADJUDICATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
 fn play(engines: &mut [Engine; 2], a_is_white: bool, opening: &str, limit: Limit) -> Result<GameResult, (usize, String)> {
+    let adjudicate = ADJUDICATE.load(std::sync::atomic::Ordering::Relaxed);
     for (i, e) in engines.iter_mut().enumerate() {
         e.send("ucinewgame").map_err(|m| (i, m))?;
         e.ready().map_err(|m| (i, m))?;
@@ -223,13 +230,13 @@ fn play(engines: &mut [Engine; 2], a_is_white: bool, opening: &str, limit: Limit
         hashes.push(pos.hash);
         moves.push(bm);
         pos.make(m);
-        if win_run >= 6 {
+        if adjudicate && win_run >= 6 {
             break (1.0, "adjudicated win");
         }
-        if win_run <= -6 {
+        if adjudicate && win_run <= -6 {
             break (0.0, "adjudicated win");
         }
-        if draw_run >= 10 {
+        if adjudicate && draw_run >= 10 {
             break (0.5, "adjudicated draw");
         }
     };
@@ -353,6 +360,7 @@ fn main() {
             "pgn" => pgn_path = Some(v.into()),
             "nodes" => limit = Limit::Nodes(v.parse().expect("nodes")),
             "lag" => lag = v.parse().expect("lag in ms"),
+            "adjudicate" => ADJUDICATE.store(v != "0", std::sync::atomic::Ordering::Relaxed),
             "tc" => {
                 let (base, inc) = v.split_once('+').unwrap_or((v, "0"));
                 let ms = |s: &str| (s.parse::<f64>().expect("tc") * 1000.0).round() as i64;

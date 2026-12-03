@@ -771,6 +771,7 @@ impl Searcher {
         let mut result =
             SearchResult { best: root_moves.get(0), score: 0, depth: 0, nodes: 0, pv: vec![root_moves.get(0)], lines: vec![] };
         let mut stability = 0usize;
+        let mut score_steady = 0usize;
         let mut prev_score = 0;
 
         // MultiPV: after the best line, search again without the moves already
@@ -854,6 +855,12 @@ impl Searcher {
             if depth >= 4 && score < prev_score - get(P::TmDropMargin) {
                 scale *= get(P::TmDrop) as f64 / 1000.0;
             }
+            // Score stability: a score that keeps moving needs more time.
+            score_steady = if (score - prev_score).abs() <= 10 { score_steady + 1 } else { 0 };
+            if get(P::TmScoreStab) != 0 && depth >= 4 {
+                scale *= [1.25, 1.15, 1.0, 0.95, 0.9][score_steady.min(4)];
+            }
+            scale = scale.min(get(P::TmScaleMax) as f64 / 1000.0);
             // Effort: when the best move took most of the nodes the choice is
             // clear; when the search was spread out, think longer.
             if get(P::NodeTm) != 0 && depth >= 6 && self.nodes > 0 {
@@ -1644,7 +1651,8 @@ impl Searcher {
                 1_000_000
             } else if m.is_noisy() {
                 let victim = if m.is_capture() { SEE_VALUE[captured_type(pos, m)] } else { 0 };
-                16 * victim - piece_type(pos.board[m.from()]) as i32 + if m.is_promo() { 8000 } else { 0 }
+                let order = if get(P::QsCaptHist) != 0 { self.capture_score(pos, m) / 16 } else { -(piece_type(pos.board[m.from()]) as i32) };
+                16 * victim + order + if m.is_promo() { 8000 } else { 0 }
             } else {
                 -100_000
             };

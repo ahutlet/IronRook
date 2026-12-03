@@ -41,6 +41,10 @@ pub struct Config {
     /// moves a ply, 8-9 of them made too few distinct openings: 37% of
     /// gen5v's games were exact copies (one opening was played 2,076 times).
     pub plausible_extra_plies: usize,
+    /// Plausible openings start with this many uniformly random moves: the
+    /// node jitter barely varies games (the node limit is only checked
+    /// between iterations), so 5-10% of games were still exact copies.
+    pub plausible_random_first: usize,
     /// Each game searches `soft_nodes` +- this many percent, chosen per game,
     /// so that a repeated opening still leads to a different game (with a
     /// fixed node count the search is deterministic).
@@ -66,6 +70,7 @@ impl Config {
             plausible_pct: 0,
             plausible_margin: 60,
             plausible_extra_plies: 4,
+            plausible_random_first: 2,
             node_jitter_pct: 20,
             hash_mb: 16,
             net: None,
@@ -85,6 +90,7 @@ impl Config {
                 "plausible" => c.plausible_pct = num()?.min(100),
                 "plausible_margin" => c.plausible_margin = num()? as i32,
                 "plausible_extra" => c.plausible_extra_plies = num()? as usize,
+                "plausible_random_first" => c.plausible_random_first = num()? as usize,
                 "node_jitter" => c.node_jitter_pct = num()?.min(90),
                 "hash" => c.hash_mb = num()? as usize,
                 "net" => c.net = Some(v.to_string()),
@@ -280,13 +286,17 @@ fn play_game(cfg: &Config, rng: &mut Rng, searcher: &mut Searcher, shared: &Shar
 
     let plausible = (rng.next() % 100) < cfg.plausible_pct;
     let plies = cfg.random_plies + rng.below(2) + if plausible { cfg.plausible_extra_plies } else { 0 };
-    for _ in 0..plies {
+    for i in 0..plies {
         list = MoveList::new();
         generate_all(&pos, &mut list);
         if list.is_empty() {
             return None;
         }
-        let m = if plausible { plausible_move(&pos, &list, cfg.plausible_margin, rng) } else { list.get(rng.below(list.len())) };
+        let m = if plausible && i >= cfg.plausible_random_first {
+            plausible_move(&pos, &list, cfg.plausible_margin, rng)
+        } else {
+            list.get(rng.below(list.len()))
+        };
         game.push(pos.hash);
         pos.make(m);
     }

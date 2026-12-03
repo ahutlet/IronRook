@@ -147,13 +147,23 @@ class Pool:
         share = np.array([s * w for s, w in zip(sizes, weights)], dtype=np.float64)
         self.p = share / share.sum()
 
+    BLOCK = 32  # positions read together (1 KB)
+
     def sample(self, rng, k):
-        counts = rng.multinomial(k, self.p)
-        parts = [
-            np.asarray(self.files[f][np.sort(rng.integers(0, self.sizes[f], c))])
-            for f, c in enumerate(counts)
-            if c > 0
-        ]
+        """k positions in blocks of BLOCK consecutive records from random
+        places: with data larger than RAM, single random records cost one
+        disk read each (a 16 KB page for 32 bytes) and starved the GPU
+        (~30k reads/s on the Mac); blocks need 32x fewer reads, and a batch
+        of 16384 still mixes 512 places across all the files."""
+        b = self.BLOCK
+        counts = rng.multinomial(max(1, k // b), self.p)
+        parts = []
+        for f, c in enumerate(counts):
+            if c == 0:
+                continue
+            starts = np.sort(rng.integers(0, max(1, self.sizes[f] - b), c))
+            idx = (starts[:, None] + np.arange(b)).ravel()
+            parts.append(np.asarray(self.files[f][np.minimum(idx, self.sizes[f] - 1)]))
         return np.concatenate(parts) if len(parts) > 1 else parts[0]
 
 

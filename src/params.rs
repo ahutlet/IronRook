@@ -76,6 +76,16 @@ params! {
     // continuation correction from the move 4 plies back as well.
     Cuckoo = "Cuckoo", 0, 0, 1;
     CorrCont4 = "CorrCont4", 0, 0, 1;
+    // Batch 9 (testing, off): capture history in quiescence move ordering
+    // (instead of least valuable attacker); time scaled by how steady the
+    // score has been over the last iterations.
+    QsCaptHist = "QsCaptureHistory", 0, 0, 1;
+    // Score stability: +9.6 [+3.0, +16.2] after 3844 games at 8+0.08, on.
+    TmScoreStab = "TmScoreStability", 1, 0, 1;
+    // Cap on the combined time scale (per mille; 10000 = no cap). With
+    // stability, score drop and score stability stacked, one move could
+    // take ~3.7x the plan (15 s at 2+1 on Lichess).
+    TmScaleMax = "TmScaleMax", 10000, 1000, 10000;
     // Margins and constants (defaults = the hand-picked values), for tuning.
     RfpMargin = "RfpMargin", 80, 20, 200;
     NmpBase = "NmpBase", 3, 1, 6;

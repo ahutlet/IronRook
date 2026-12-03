@@ -18,7 +18,7 @@ ap.add_argument("--threads", type=int, default=5)
 ap.add_argument("--hash", type=int, default=512, help="transposition table, MB (the container has 1 GB)")
 ap.add_argument("--no-egtb", action="store_true", help="don't ask Lichess's tablebase in endgames")
 ap.add_argument("--no-ponder", action="store_true", help="don't think on the opponent's time")
-ap.add_argument("--book", action="store_true", help="use our own opening book (engines/book.txt); off: the weighted book lost 7 Elo in self-play")
+ap.add_argument("--no-book", action="store_true", help="don't use our own opening book (engines/book.txt)")
 args = ap.parse_args()
 
 c = yaml.safe_load(open("config.yml.default"))
@@ -32,9 +32,10 @@ c["engine"].update({
     "ponder": not args.no_ponder,
     "uci_options": {"Threads": args.threads, "Hash": args.hash, "Move Overhead": 60},
 })
-# Our own book (built by `ironrook makebook` from IronRook's searches):
-# book moves are played at once, which saves clock in the opening.
-if args.book:
+# Our own book (built by `ironrook makebook` from IronRook's searches),
+# best move only: +9.0 [+2.6, +15.5] in self-play from book positions; the
+# weighted choice among moves within 30 cp (lichess/book-weighted.txt) lost 7.
+if not args.no_book:
     c["engine"]["uci_options"]["BookFile"] = "/bot/engines/book.txt"
 # Endgames with up to 7 pieces are solved; Lichess serves the tables. This is
 # endgame knowledge, not another engine's opinion, and most strong bots use it.
@@ -102,4 +103,4 @@ c["pgn_directory"] = "game_records"
 yaml.safe_dump(c, open("config.yml", "w"), sort_keys=False)
 print(f"config.yml written: IronRook, {args.games} game(s) at once, {args.threads} threads, "
       f"{args.hash} MB hash, tablebase {'off' if args.no_egtb else 'on'}, ponder {'off' if args.no_ponder else 'on'}, "
-      f"book {'on' if args.book else 'off'}")
+      f"book {'off' if args.no_book else 'on'}")
