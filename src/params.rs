@@ -63,12 +63,14 @@ params! {
     // futility in the main search (margin, 0 = off).
     CheckExt = "CheckExtension", 1, 0, 1;
     CapFut = "CaptureFutility", 0, 0, 1000;
-    // Batch 7 (testing, off): main history split by whether the move's from
-    // and to squares are attacked by the opponent; pawn-structure history.
-    ThreatHist = "ThreatHistory", 0, 0, 1;
+    // Batch 7: main history split by whether the move's from and to squares
+    // are attacked by the opponent: +4.7 [+0.8, +8.6] after 11706 games, on.
+    // Pawn-structure history: −1.8 after 2943 games, off.
+    ThreatHist = "ThreatHistory", 1, 0, 1;
     PawnHist = "PawnHistory", 0, 0, 1;
-    // Continuation histories saturate against their sum, not each its own value.
-    ContSum = "ContHistSum", 0, 0, 1;
+    // Continuation histories saturate against their sum, not each its own
+    // value: +14.6 [+5.9, +23.3] after 2452 games at 8+0.08, on.
+    ContSum = "ContHistSum", 1, 0, 1;
     // Batch 8 (testing, off): upcoming-repetition detection with cuckoo tables
     // (a reversible move back to a position in the search: alpha >= draw);
     // continuation correction from the move 4 plies back as well.
@@ -95,6 +97,12 @@ params! {
     BonusBase = "BonusBase", 100, 0, 400;
     BonusMax = "BonusMax", 1600, 500, 4000;
     QsDelta = "QsDelta", 150, 50, 500;
+    // LMR adjustments in 1/1024 ply (1024 = the old one-ply steps), for tuning.
+    LmrNonPvW = "LmrNonPvW", 1024, 0, 3072;
+    LmrImprovingW = "LmrImprovingW", 1024, 0, 3072;
+    LmrGivesCheckW = "LmrGivesCheckW", 1024, 0, 3072;
+    LmrInCheckW = "LmrInCheckW", 1024, 0, 3072;
+    LmrKillerW = "LmrKillerW", 1024, 0, 3072;
     // Hard-coded constants exposed for SPSA (defaults = the old values, so
     // behaviour is unchanged: the bench stays the same).
     // Time management: time per move scales with how many iterations in a

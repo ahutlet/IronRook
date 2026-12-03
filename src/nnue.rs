@@ -62,6 +62,35 @@ pub struct Network {
     pub out_b: Vec<i16>,
     /// Version 4: the hidden layers that replace out_w/out_b.
     pub layers: Option<Box<Layers>>,
+    /// Unique per loaded network (refresh caches belong to one network).
+    pub id: u64,
+}
+
+fn next_net_id() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Accumulator refresh cache ("Finny table"): for each perspective and king
+/// orientation (bucket and mirror half), the accumulator of the board that
+/// orientation last saw. A refresh then only applies the pieces that differ
+/// instead of rebuilding from every piece: with many king buckets, king
+/// moves change orientation often.
+pub struct RefreshCache {
+    net_id: u64,
+    entries: Vec<CacheEntry>,
+}
+
+struct CacheEntry {
+    v: Vec<i16>,
+    pieces: [u64; 12],
+    valid: bool,
+}
+
+impl Default for RefreshCache {
+    fn default() -> Self {
+        RefreshCache { net_id: 0, entries: Vec::new() }
+    }
 }
 
 pub const L1: usize = 16;
@@ -72,6 +101,9 @@ const QL1: f64 = 64.0;
 pub struct Layers {
     /// [buckets][L1][hidden]
     pub l1_w: Vec<i8>,
+    /// The same weights for the sparse product, widened, by input pair:
+    /// [buckets][hidden / 2][L1][2] i16.
+    pub l1_pairs: Vec<i16>,
     pub l1_b: Vec<f32>,
     /// [buckets][L2][L1]
     pub l2_w: Vec<f32>,
@@ -119,11 +151,6 @@ pub fn bucket(pieces: u32, buckets: usize) -> usize {
 
 #[inline(always)]
 fn arr<const H: usize>(s: &[i16]) -> &[i16; H] {
-    s[..H].try_into().unwrap()
-}
-
-#[inline(always)]
-fn arr_t<T, const H: usize>(s: &[T]) -> &[T; H] {
     s[..H].try_into().unwrap()
 }
 
@@ -195,7 +222,7 @@ impl Network {
             let ft_w = (&mut vals).take(inputs * hidden).collect::<Vec<i16>>();
             let ft_b = vals.collect::<Vec<i16>>();
             let mut at = header + ft;
-            let l1_w = b[at..at + buckets * L1 * hidden].iter().map(|&x| x as i8).collect();
+            let l1_w = b[at..at + buckets * L1 * hidden].iter().map(|&x| x as i8).collect::<Vec<i8>>();
             at += buckets * L1 * hidden;
             let mut f32s = |n: usize| {
                 let v = b[at..at + 4 * n].chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect::<Vec<f32>>();
@@ -207,9 +234,11 @@ impl Network {
             let l2_b = f32s(buckets * L2);
             let l3_w = f32s(buckets * L2);
             let l3_b = f32s(buckets);
-            let layers = Some(Box::new(Layers { l1_w, l1_b, l2_w, l2_b, l3_w, l3_b }));
+            let l1_pairs = pair_layout(&l1_w, buckets, hidden);
+            let layers = Some(Box::new(Layers { l1_w, l1_pairs, l1_b, l2_w, l2_b, l3_w, l3_b }));
             return Ok(Box::new(Network {
                 hidden, buckets, mirror, kbuckets, layout, ft_w, ft_b, out_w: Vec::new(), out_b: Vec::new(), layers,
+                id: next_net_id(),
             }));
         }
         let want = header + 2 * (inputs * hidden + hidden + buckets * 2 * hidden + buckets);
@@ -222,7 +251,7 @@ impl Network {
         let ft_b = take(hidden);
         let out_w = take(buckets * 2 * hidden);
         let out_b = take(buckets);
-        Ok(Box::new(Network { hidden, buckets, mirror, kbuckets, layout, ft_w, ft_b, out_w, out_b, layers: None }))
+        Ok(Box::new(Network { hidden, buckets, mirror, kbuckets, layout, ft_w, ft_b, out_w, out_b, layers: None, id: next_net_id() }))
     }
 
     pub fn load(path: &str) -> Result<Box<Network>, String> {
@@ -278,6 +307,48 @@ impl Network {
                     *a = a.wrapping_add(*w);
                 }
             }
+        }
+    }
+
+    /// The accumulator for `pos` through `cache` (same result as `refresh`).
+    pub fn refresh_cached(&self, pos: &Position, cache: &mut RefreshCache, acc: &mut Accumulator) {
+        let per_persp = self.kbuckets * 2;
+        if cache.net_id != self.id || cache.entries.len() != 2 * per_persp {
+            cache.net_id = self.id;
+            cache.entries =
+                (0..2 * per_persp).map(|_| CacheEntry { v: vec![0; self.hidden], pieces: [0; 12], valid: false }).collect();
+        }
+        let h = self.hidden;
+        for persp in [WHITE, BLACK] {
+            let o = self.orient(pos.king_sq(persp), persp);
+            let idx = persp * per_persp + (o.base as usize / INPUTS) * 2 + (o.flip & 7 != 0) as usize;
+            let e = &mut cache.entries[idx];
+            if !e.valid {
+                e.v.copy_from_slice(&self.ft_b);
+                e.pieces = [0; 12];
+                e.valid = true;
+            }
+            for p in 0..12u8 {
+                let now = pos.pieces[piece_type(p)] & pos.colors[piece_color(p)];
+                let old = e.pieces[p as usize];
+                let mut gone = old & !now;
+                while gone != 0 {
+                    let f = feature(o, persp, p, pop_lsb(&mut gone));
+                    for (a, w) in e.v.iter_mut().zip(&self.ft_w[f * h..(f + 1) * h]) {
+                        *a = a.wrapping_sub(*w);
+                    }
+                }
+                let mut came = now & !old;
+                while came != 0 {
+                    let f = feature(o, persp, p, pop_lsb(&mut came));
+                    for (a, w) in e.v.iter_mut().zip(&self.ft_w[f * h..(f + 1) * h]) {
+                        *a = a.wrapping_add(*w);
+                    }
+                }
+                e.pieces[p as usize] = now;
+            }
+            acc.v[persp][..h].copy_from_slice(&e.v);
+            acc.orient[persp] = o;
         }
     }
 
@@ -370,6 +441,65 @@ impl Network {
     }
 }
 
+/// L1 weights [buckets][L1][hidden] -> [buckets][hidden / 2][L1][2] as i16.
+fn pair_layout(l1_w: &[i8], buckets: usize, hidden: usize) -> Vec<i16> {
+    let mut out = vec![0i16; buckets * hidden * L1];
+    for b in 0..buckets {
+        for i in 0..hidden {
+            for j in 0..L1 {
+                out[((b * hidden / 2 + i / 2) * L1 + j) * 2 + i % 2] = l1_w[(b * L1 + j) * hidden + i] as i16;
+            }
+        }
+    }
+    out
+}
+
+/// L1 sums over the input pairs that are not both 0 (trained nets leave most
+/// pairwise products at 0, so most weights are never read). AVX2: one exact
+/// i16 multiply-add (`vpmaddwd`) gives 8 outputs for a pair.
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+fn l1_sums(s: &[u8], pairs: &[i16], h: usize) -> [i32; L1] {
+    use std::arch::x86_64::*;
+    let mut nz = [0u16; MAX_HIDDEN / 2];
+    let mut n = 0;
+    for p in 0..h / 2 {
+        nz[n] = p as u16;
+        n += ((s[2 * p] | s[2 * p + 1]) != 0) as usize;
+    }
+    let mut z = [0i32; L1];
+    // SAFETY: compiled only with AVX2 enabled; every load is inside `pairs`
+    // (p < h / 2, 32 i16 per pair) and `z` holds 16 i32.
+    unsafe {
+        let (mut a0, mut a1) = (_mm256_setzero_si256(), _mm256_setzero_si256());
+        for &p in &nz[..n] {
+            let p = p as usize;
+            let x = _mm256_set1_epi32(s[2 * p] as i32 | (s[2 * p + 1] as i32) << 16);
+            let w = pairs.as_ptr().add(p * 2 * L1);
+            a0 = _mm256_add_epi32(a0, _mm256_madd_epi16(x, _mm256_loadu_si256(w as *const __m256i)));
+            a1 = _mm256_add_epi32(a1, _mm256_madd_epi16(x, _mm256_loadu_si256(w.add(16) as *const __m256i)));
+        }
+        _mm256_storeu_si256(z.as_mut_ptr() as *mut __m256i, a0);
+        _mm256_storeu_si256(z.as_mut_ptr().add(8) as *mut __m256i, a1);
+    }
+    z
+}
+
+#[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+fn l1_sums(s: &[u8], pairs: &[i16], h: usize) -> [i32; L1] {
+    let mut z = [0i32; L1];
+    for p in 0..h / 2 {
+        let (x0, x1) = (s[2 * p] as i32, s[2 * p + 1] as i32);
+        if x0 | x1 == 0 {
+            continue;
+        }
+        let w = &pairs[p * 2 * L1..(p + 1) * 2 * L1];
+        for j in 0..L1 {
+            z[j] += x0 * w[2 * j] as i32 + x1 * w[2 * j + 1] as i32;
+        }
+    }
+    z
+}
+
 /// Version 4's evaluation (see the module comment).
 #[inline(always)]
 fn eval_layered<const H: usize>(l: &Layers, acc: &Accumulator, stm: usize, b: usize) -> i32 {
@@ -383,15 +513,11 @@ fn eval_layered<const H: usize>(l: &Layers, acc: &Accumulator, stm: usize, b: us
             s[k * half + i] = ((x * y) >> 8) as u8;
         }
     }
-    let s = arr_t::<u8, H>(&s[..]);
+    // Exact integer sums: the order does not matter.
+    let z = l1_sums(&s[..H], &l.l1_pairs[b * H * L1..(b + 1) * H * L1], H);
     let mut h1 = [0f32; L1];
     for (j, h) in h1.iter_mut().enumerate() {
-        let row = arr_t::<i8, H>(&l.l1_w[(b * L1 + j) * H..]);
-        let mut z = 0i32;
-        for i in 0..H {
-            z += s[i] as i32 * row[i] as i32;
-        }
-        let c = (z as f32 * L1_SCALE + l.l1_b[b * L1 + j]).clamp(0.0, 1.0);
+        let c = (z[j] as f32 * L1_SCALE + l.l1_b[b * L1 + j]).clamp(0.0, 1.0);
         *h = c * c;
     }
     let mut out = l.l3_b[b];
@@ -534,6 +660,7 @@ mod tests {
             out_w: v(buckets * 2 * hidden),
             out_b: v(buckets),
             layers: None,
+            id: next_net_id(),
         })
     }
 
@@ -547,7 +674,7 @@ mod tests {
             "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
             "rnbqkbnr/ppp1p1pp/8/3pPp2/8/8/PPPP1PPP/RNBQKBNR w KQkq f6 0 3",
         ];
-        fn walk(net: &Network, pos: &Position, acc: &Accumulator, depth: u32) {
+        fn walk(net: &Network, pos: &Position, acc: &Accumulator, depth: u32, cache: &mut RefreshCache) {
             let mut fresh = Accumulator::default();
             net.refresh(pos, &mut fresh);
             let h = net.hidden;
@@ -562,11 +689,11 @@ mod tests {
                 child.make(m);
                 let mut child_acc = Accumulator::default();
                 if net.needs_refresh(pos, m) {
-                    net.refresh(&child, &mut child_acc);
+                    net.refresh_cached(&child, cache, &mut child_acc);
                 } else {
                     net.apply(acc, &Dirty::of_move(pos, m), &mut child_acc);
                 }
-                walk(net, &child, &child_acc, depth - 1);
+                walk(net, &child, &child_acc, depth - 1, cache);
             }
         }
         let nets = [
@@ -577,11 +704,12 @@ mod tests {
             random_net_with(9, 512, 1, false, 4, test_layout()),
         ];
         for net in &nets {
+            let mut cache = RefreshCache::default();
             for fen in fens {
                 let pos = Position::from_fen(fen).unwrap();
                 let mut acc = Accumulator::default();
-                net.refresh(&pos, &mut acc);
-                walk(net, &pos, &acc, 2);
+                net.refresh_cached(&pos, &mut cache, &mut acc);
+                walk(net, &pos, &acc, 2, &mut cache);
             }
         }
     }

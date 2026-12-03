@@ -186,11 +186,18 @@ struct NnueStack {
     acc: Vec<Accumulator>,
     ok: [bool; MAX_PLY + 2],
     dirty: [Dirty; MAX_PLY + 2],
+    /// Refreshes after king moves that change bucket or mirror half.
+    cache: crate::nnue::RefreshCache,
 }
 
 impl NnueStack {
     fn new() -> NnueStack {
-        NnueStack { acc: vec![Accumulator::default(); MAX_PLY + 2], ok: [false; MAX_PLY + 2], dirty: [Dirty::default(); MAX_PLY + 2] }
+        NnueStack {
+            acc: vec![Accumulator::default(); MAX_PLY + 2],
+            ok: [false; MAX_PLY + 2],
+            dirty: [Dirty::default(); MAX_PLY + 2],
+            cache: crate::nnue::RefreshCache::default(),
+        }
     }
 
     fn ensure(&mut self, net: &Network, ply: usize) {
@@ -990,7 +997,8 @@ impl Searcher {
                 // The king changed bucket or mirror half: rebuild (rare).
                 let mut child = pos.clone();
                 child.make(m);
-                net.refresh(&child, &mut self.nn.acc[ply]);
+                let nn = &mut *self.nn;
+                net.refresh_cached(&child, &mut nn.cache, &mut nn.acc[ply]);
                 self.nn.ok[ply] = true;
             } else {
                 self.nn.dirty[ply] = if m.is_null() { Dirty::default() } else { Dirty::of_move(pos, m) };
@@ -1458,18 +1466,19 @@ impl Searcher {
                 let mut r = 0;
                 if depth >= 3 && searched >= 1 + pv_node as usize && (is_quiet || scores[i] < 0) {
                     r = lmr(depth, searched);
-                    r += !pv_node as i32;
+                    // Adjustments in 1/1024 ply, summed then truncated (each
+                    // weight is 1024 by default: whole plies, as before).
+                    let is_killer = is_quiet && (m == self.killers[ply][0] || m == self.killers[ply][1]);
+                    let frac = !pv_node as i32 * get(P::LmrNonPvW) - improving as i32 * get(P::LmrImprovingW)
+                        - gives_check as i32 * get(P::LmrGivesCheckW)
+                        - in_check as i32 * get(P::LmrInCheckW)
+                        - is_killer as i32 * get(P::LmrKillerW);
+                    r += frac / 1024;
                     r += cut_node as i32 * get(P::LmrCut);
-                    r -= improving as i32;
-                    r -= gives_check as i32;
-                    r -= in_check as i32;
                     r -= (tt_pv && !pv_node) as i32 * get(P::TtPv);
                     if is_quiet {
                         r += (!tt_move.is_null() && tt_move.is_noisy()) as i32 * get(P::LmrTtCapture);
                         r -= hist / get(P::LmrHistDiv);
-                        if m == self.killers[ply][0] || m == self.killers[ply][1] {
-                            r -= 1;
-                        }
                     }
                     r = r.clamp(0, (new_depth - 1).max(0));
                 }

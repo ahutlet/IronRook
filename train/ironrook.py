@@ -60,10 +60,28 @@ def _kb4():
     return out
 
 
+def _kb16():
+    """16 buckets, mirrored onto files a-d (as in Integral and Stormphrax):
+    one per square on the first two ranks, pairs of files on ranks 3-4,
+    then 2x2 blocks up to rank 8."""
+    by_rank = [
+        [0, 1, 2, 3],
+        [4, 5, 6, 7],
+        [8, 8, 9, 9],
+        [10, 10, 11, 11],
+        [12, 12, 13, 13],
+        [12, 12, 13, 13],
+        [14, 14, 15, 15],
+        [14, 14, 15, 15],
+    ]
+    return [by_rank[sq // 8][min(sq % 8, 7 - sq % 8)] for sq in range(64)]
+
+
 INPUT_SETS = {
     "plain": Inputs("plain", False, [0] * 64),
     "mirror": Inputs("mirror", True, [0] * 64),
     "kb4": Inputs("kb4", True, _kb4()),
+    "kb16": Inputs("kb16", True, _kb16()),
 }
 PLAIN = INPUT_SETS["plain"]
 
