@@ -29,7 +29,7 @@
 //! f32, L2 weights [buckets][L2][L1] f32, L2 biases [buckets][L2] f32,
 //! output weights [buckets][L2] f32, output biases [buckets] f32. Each
 //! perspective's accumulator (side to move first) is clamped to 0..QA and
-//! multiplied pairwise, a[i]·a[i + H/2] >> 8, giving H/2 bytes each; L1 sums
+//! multiplied pairwise, a[i]·a[i + H/2] >> 9 (0..127), giving H/2 bytes each; L1 sums
 //! those times its weights in integers, then everything is f32 (summed in
 //! order, no fused multiply-add, so the trainer's numpy check matches
 //! exactly), with SCReLU (clamp to 0..1, squared) after L1 and L2;
@@ -101,20 +101,25 @@ const QL1: f64 = 64.0;
 pub struct Layers {
     /// [buckets][L1][hidden]
     pub l1_w: Vec<i8>,
-    /// The same weights for the sparse product, widened, by input pair:
-    /// [buckets][hidden / 2][L1][2] i16.
-    pub l1_pairs: Vec<i16>,
+    /// The same weights in blocks of 4 inputs for the sparse product:
+    /// [buckets][hidden / 4][L1][4] i8, so one 32-byte vector holds a block's
+    /// weights for 8 outputs.
+    pub l1_blocks: Vec<i8>,
     pub l1_b: Vec<f32>,
     /// [buckets][L2][L1]
     pub l2_w: Vec<f32>,
+    /// The same, transposed ([buckets][L1][L2]): the L2 loop then runs over
+    /// outputs, which vectorizes while each output keeps its summation order.
+    pub l2_wt: Vec<f32>,
     pub l2_b: Vec<f32>,
     /// [buckets][L2]
     pub l3_w: Vec<f32>,
     pub l3_b: Vec<f32>,
 }
 
-/// Dequantisation of L1's integer sums: pairwise products are (255a·255b)/256.
-const L1_SCALE: f32 = (256.0 / (255.0 * 255.0 * QL1)) as f32;
+/// Dequantisation of L1's integer sums: pairwise products are (255a·255b)/512,
+/// at most 127, so that u8 x i8 pairs fit an i16 (`vpmaddubsw`).
+const L1_SCALE: f32 = (512.0 / (255.0 * 255.0 * QL1)) as f32;
 
 /// How one perspective sees the board: its king bucket's first feature and
 /// the square flip (56 for black's view, ^7 when mirrored).
@@ -234,8 +239,16 @@ impl Network {
             let l2_b = f32s(buckets * L2);
             let l3_w = f32s(buckets * L2);
             let l3_b = f32s(buckets);
-            let l1_pairs = pair_layout(&l1_w, buckets, hidden);
-            let layers = Some(Box::new(Layers { l1_w, l1_pairs, l1_b, l2_w, l2_b, l3_w, l3_b }));
+            let l1_blocks = block_layout(&l1_w, buckets, hidden);
+            let mut l2_wt = vec![0f32; buckets * L1 * L2];
+            for bb in 0..buckets {
+                for k in 0..L2 {
+                    for j in 0..L1 {
+                        l2_wt[(bb * L1 + j) * L2 + k] = l2_w[(bb * L2 + k) * L1 + j];
+                    }
+                }
+            }
+            let layers = Some(Box::new(Layers { l1_w, l1_blocks, l1_b, l2_w, l2_wt, l2_b, l3_w, l3_b }));
             return Ok(Box::new(Network {
                 hidden, buckets, mirror, kbuckets, layout, ft_w, ft_b, out_w: Vec::new(), out_b: Vec::new(), layers,
                 id: next_net_id(),
@@ -441,42 +454,75 @@ impl Network {
     }
 }
 
-/// L1 weights [buckets][L1][hidden] -> [buckets][hidden / 2][L1][2] as i16.
-fn pair_layout(l1_w: &[i8], buckets: usize, hidden: usize) -> Vec<i16> {
-    let mut out = vec![0i16; buckets * hidden * L1];
+/// L1 weights [buckets][L1][hidden] -> [buckets][hidden / 4][L1][4].
+fn block_layout(l1_w: &[i8], buckets: usize, hidden: usize) -> Vec<i8> {
+    let mut out = vec![0i8; buckets * hidden * L1];
     for b in 0..buckets {
         for i in 0..hidden {
             for j in 0..L1 {
-                out[((b * hidden / 2 + i / 2) * L1 + j) * 2 + i % 2] = l1_w[(b * L1 + j) * hidden + i] as i16;
+                out[((b * hidden / 4 + i / 4) * L1 + j) * 4 + i % 4] = l1_w[(b * L1 + j) * hidden + i];
             }
         }
     }
     out
 }
 
-/// L1 sums over the input pairs that are not both 0 (trained nets leave most
-/// pairwise products at 0, so most weights are never read). AVX2: one exact
-/// i16 multiply-add (`vpmaddwd`) gives 8 outputs for a pair.
+/// For each 8-bit mask, the positions of its set bits (the non-zero blocks
+/// among 8).
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
-fn l1_sums(s: &[u8], pairs: &[i16], h: usize) -> [i32; L1] {
-    use std::arch::x86_64::*;
-    let mut nz = [0u16; MAX_HIDDEN / 2];
-    let mut n = 0;
-    for p in 0..h / 2 {
-        nz[n] = p as u16;
-        n += ((s[2 * p] | s[2 * p + 1]) != 0) as usize;
+const NNZ_TABLE: [[u16; 8]; 256] = {
+    let mut t = [[0u16; 8]; 256];
+    let mut m = 0;
+    while m < 256 {
+        let (mut k, mut bit) = (0, 0);
+        while bit < 8 {
+            if m & (1 << bit) != 0 {
+                t[m][k] = bit as u16;
+                k += 1;
+            }
+            bit += 1;
+        }
+        m += 1;
     }
+    t
+};
+
+/// L1 sums over the blocks of 4 inputs that are not all 0 (trained nets leave
+/// most pairwise products at 0, so most weights are never read), as in
+/// Stockfish: one compare finds 8 non-zero blocks through `NNZ_TABLE`, and
+/// per block one `vpmaddubsw` + `vpmaddwd` gives 8 outputs. Exact integers.
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+fn l1_sums(s: &[u8], blocks: &[i8], h: usize) -> [i32; L1] {
+    use std::arch::x86_64::*;
+    let mut nz = [0u16; MAX_HIDDEN / 4 + 8];
+    let mut n = 0;
     let mut z = [0i32; L1];
-    // SAFETY: compiled only with AVX2 enabled; every load is inside `pairs`
-    // (p < h / 2, 32 i16 per pair) and `z` holds 16 i32.
+    // SAFETY: compiled only with AVX2; `s` holds h bytes (a multiple of 32),
+    // `nz` has room for 8 more entries than blocks, every block's 64 weight
+    // bytes are inside `blocks`, and `z` holds 16 i32.
     unsafe {
-        let (mut a0, mut a1) = (_mm256_setzero_si256(), _mm256_setzero_si256());
-        for &p in &nz[..n] {
-            let p = p as usize;
-            let x = _mm256_set1_epi32(s[2 * p] as i32 | (s[2 * p + 1] as i32) << 16);
-            let w = pairs.as_ptr().add(p * 2 * L1);
-            a0 = _mm256_add_epi32(a0, _mm256_madd_epi16(x, _mm256_loadu_si256(w as *const __m256i)));
-            a1 = _mm256_add_epi32(a1, _mm256_madd_epi16(x, _mm256_loadu_si256(w.add(16) as *const __m256i)));
+        let zero = _mm256_setzero_si256();
+        let mut base = _mm_setzero_si128();
+        let eight = _mm_set1_epi16(8);
+        for c in 0..h / 32 {
+            let v = _mm256_loadu_si256(s.as_ptr().add(32 * c) as *const __m256i);
+            let zeros = _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(v, zero))) as usize;
+            let mask = !zeros & 0xff;
+            let idx = _mm_loadu_si128(NNZ_TABLE[mask].as_ptr() as *const __m128i);
+            _mm_storeu_si128(nz.as_mut_ptr().add(n) as *mut __m128i, _mm_add_epi16(base, idx));
+            n += mask.count_ones() as usize;
+            base = _mm_add_epi16(base, eight);
+        }
+        let ones = _mm256_set1_epi16(1);
+        let (mut a0, mut a1) = (zero, zero);
+        for &q in &nz[..n] {
+            let q = q as usize;
+            let x = _mm256_set1_epi32(std::ptr::read_unaligned(s.as_ptr().add(4 * q) as *const i32));
+            let w = blocks.as_ptr().add(q * 4 * L1);
+            let p0 = _mm256_maddubs_epi16(x, _mm256_loadu_si256(w as *const __m256i));
+            let p1 = _mm256_maddubs_epi16(x, _mm256_loadu_si256(w.add(32) as *const __m256i));
+            a0 = _mm256_add_epi32(a0, _mm256_madd_epi16(p0, ones));
+            a1 = _mm256_add_epi32(a1, _mm256_madd_epi16(p1, ones));
         }
         _mm256_storeu_si256(z.as_mut_ptr() as *mut __m256i, a0);
         _mm256_storeu_si256(z.as_mut_ptr().add(8) as *mut __m256i, a1);
@@ -485,16 +531,18 @@ fn l1_sums(s: &[u8], pairs: &[i16], h: usize) -> [i32; L1] {
 }
 
 #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
-fn l1_sums(s: &[u8], pairs: &[i16], h: usize) -> [i32; L1] {
+fn l1_sums(s: &[u8], blocks: &[i8], h: usize) -> [i32; L1] {
     let mut z = [0i32; L1];
-    for p in 0..h / 2 {
-        let (x0, x1) = (s[2 * p] as i32, s[2 * p + 1] as i32);
-        if x0 | x1 == 0 {
+    for q in 0..h / 4 {
+        let x = &s[4 * q..4 * q + 4];
+        if x == [0, 0, 0, 0] {
             continue;
         }
-        let w = &pairs[p * 2 * L1..(p + 1) * 2 * L1];
+        let w = &blocks[q * 4 * L1..(q + 1) * 4 * L1];
         for j in 0..L1 {
-            z[j] += x0 * w[2 * j] as i32 + x1 * w[2 * j + 1] as i32;
+            for k in 0..4 {
+                z[j] += x[k] as i32 * w[j * 4 + k] as i32;
+            }
         }
     }
     z
@@ -510,25 +558,34 @@ fn eval_layered<const H: usize>(l: &Layers, acc: &Accumulator, stm: usize, b: us
         for i in 0..half {
             let x = v[i].clamp(0, QA as i16) as i32;
             let y = v[i + half].clamp(0, QA as i16) as i32;
-            s[k * half + i] = ((x * y) >> 8) as u8;
+            s[k * half + i] = ((x * y) >> 9) as u8;
         }
     }
     // Exact integer sums: the order does not matter.
-    let z = l1_sums(&s[..H], &l.l1_pairs[b * H * L1..(b + 1) * H * L1], H);
+    let z = l1_sums(&s[..H], &l.l1_blocks[b * H * L1..(b + 1) * H * L1], H);
     let mut h1 = [0f32; L1];
     for (j, h) in h1.iter_mut().enumerate() {
         let c = (z[j] as f32 * L1_SCALE + l.l1_b[b * L1 + j]).clamp(0.0, 1.0);
         *h = c * c;
     }
-    let mut out = l.l3_b[b];
-    for k in 0..L2 {
-        let row = &l.l2_w[(b * L2 + k) * L1..(b * L2 + k + 1) * L1];
-        let mut z = l.l2_b[b * L2 + k];
-        for j in 0..L1 {
-            z += h1[j] * row[j];
+    // L2 over all 32 outputs at once (vector lanes); each output still sums
+    // bias + h1[0]·w + h1[1]·w + ... in that order, as the trainer does.
+    let mut z2: [f32; L2] = l.l2_b[b * L2..(b + 1) * L2].try_into().unwrap();
+    for (j, &hj) in h1.iter().enumerate() {
+        let row: &[f32; L2] = l.l2_wt[(b * L1 + j) * L2..(b * L1 + j + 1) * L2].try_into().unwrap();
+        for k in 0..L2 {
+            z2[k] += hj * row[k];
         }
-        let c = z.clamp(0.0, 1.0);
-        out += c * c * l.l3_w[b * L2 + k];
+    }
+    let w3: &[f32; L2] = l.l3_w[b * L2..(b + 1) * L2].try_into().unwrap();
+    let mut t = [0f32; L2];
+    for k in 0..L2 {
+        let c = z2[k].clamp(0.0, 1.0);
+        t[k] = c * c * w3[k];
+    }
+    let mut out = l.l3_b[b];
+    for x in t {
+        out += x;
     }
     (out * SCALE as f32) as i32
 }

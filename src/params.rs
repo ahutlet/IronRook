@@ -26,8 +26,10 @@ params! {
     CorrNonPawn = "CorrNonPawn", 1, 0, 1;
     FiftyFade = "FiftyFade", 1, 0, 1;
     Threats = "ThreatOrdering", 1, 0, 1;
-    // Node-effort time scaling: -6 Elo [-22, +9] after 630 games at 8+0.08, off.
-    NodeTm = "NodeTimeManagement", 0, 0, 1;
+    // Node-effort time scaling: -6 Elo [-22, +9] after 630 games at 8+0.08
+    // (2026-12-01); retested 2026-12-03 at 12+0.1 with lag, games played out:
+    // +9.4 [+0.5, +18.2] after 2038 games (non-regression passed), on.
+    NodeTm = "NodeTimeManagement", 1, 0, 1;
     TmLag = "TimeLagPerMove", 0, 0, 1;
     TtPv = "TtPvReduction", 0, 0, 3;
     // Deeper/shallower re-search: +25.9 [+9.5, +42.5] after 644 games at 8+0.08, on.

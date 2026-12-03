@@ -876,7 +876,9 @@ impl Searcher {
             if !self.pondering
                 && (self.elapsed_ms() >= soft.min(self.hard_ms)
                     || self.nodes >= self.node_limit
-                    || self.nodes >= limits.soft_nodes.unwrap_or(u64::MAX))
+                    || self.nodes >= limits.soft_nodes.unwrap_or(u64::MAX)
+                    // Only one legal move: nothing to think about on the clock.
+                    || (root_moves.len() == 1 && limits.time.is_some() && depth >= 4))
             {
                 break;
             }

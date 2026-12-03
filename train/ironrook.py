@@ -33,7 +33,7 @@ SCALE = 400
 CLIP = 1.98  # |weight| limit so quantised values fit the engine's 16-bit maths
 L1, L2 = 16, 32  # layered nets (version 4): pairwise(H) -> L1 -> L2 -> 1 per output bucket
 QL1 = 64
-L1_SCALE = np.float32(256.0 / (255.0 * 255.0 * QL1))
+L1_SCALE = np.float32(512.0 / (255.0 * 255.0 * QL1))  # pairwise products >> 9: 0..127
 PIECE_CHARS = "PNBRQK"
 
 
@@ -210,6 +210,32 @@ def export_layered(path, ft_w, ft_b, l1_w, l1_b, l2_w, l2_b, l3_w, l3_b, inputs=
     return q
 
 
+def load_layered(path):
+    """A version 4 file -> (inputs, the quantised tuple export_layered returns)."""
+    b = open(path, "rb").read()
+    assert b[:4] == b"HDXN" and struct.unpack("<I", b[4:8])[0] == 4, "not a layered (version 4) net"
+    hidden, buckets, flags, k = struct.unpack("<IIII", b[8:24])
+    layout = np.frombuffer(b[24:88], dtype=np.uint8).astype(np.int64)
+    mirror = bool(flags & 1)
+    inputs = next((i for i in INPUT_SETS.values() if i.mirror == mirror and np.array_equal(i.layout, layout)), None) or Inputs("file", mirror, layout)
+    at = 96
+    def take(dtype, n):
+        nonlocal at
+        a = np.frombuffer(b, dtype=dtype, count=n, offset=at)
+        at += a.nbytes
+        return a
+    qw = take("<i2", inputs.size * hidden).reshape(inputs.size, hidden)
+    qb = take("<i2", hidden)
+    q1 = take("i1", buckets * L1 * hidden).reshape(buckets, L1, hidden)
+    l1_b = take("<f4", buckets * L1).reshape(buckets, L1)
+    l2_w = take("<f4", buckets * L2 * L1).reshape(buckets, L2, L1)
+    l2_b = take("<f4", buckets * L2).reshape(buckets, L2)
+    l3_w = take("<f4", buckets * L2).reshape(buckets, L2)
+    l3_b = take("<f4", buckets)
+    assert at == len(b)
+    return inputs, (qw, qb, q1, l1_b, l2_w, l2_b, l3_w, l3_b)
+
+
 def int_eval_layered(q, batch, inputs=PLAIN):
     """The engine's version 4 evaluation, bit for bit (f32, sums in the
     engine's order, no fused multiply-add)."""
@@ -221,7 +247,7 @@ def int_eval_layered(q, batch, inputs=PLAIN):
     acc_us, acc_them = np.tile(qb, (n, 1)), np.tile(qb, (n, 1))
     np.add.at(acc_us, rows, qw[f_us])
     np.add.at(acc_them, rows, qw[f_them])
-    pair = lambda a: (np.clip(a[:, :half], 0, QA) * np.clip(a[:, half:], 0, QA)) >> 8
+    pair = lambda a: (np.clip(a[:, :half], 0, QA) * np.clip(a[:, half:], 0, QA)) >> 9
     s = np.concatenate([pair(acc_us), pair(acc_them)], axis=1)  # [n][H]
     b = buckets(batch, len(l3_b))
     z1 = np.einsum("ni,nji->nj", s, q1[b])  # exact integers

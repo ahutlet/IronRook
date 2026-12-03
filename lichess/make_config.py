@@ -19,6 +19,7 @@ ap.add_argument("--hash", type=int, default=512, help="transposition table, MB (
 ap.add_argument("--no-egtb", action="store_true", help="don't ask Lichess's tablebase in endgames")
 ap.add_argument("--no-ponder", action="store_true", help="don't think on the opponent's time")
 ap.add_argument("--no-book", action="store_true", help="don't use our own opening book (engines/book.txt)")
+ap.add_argument("--book-file", default="/bot/engines/book.txt", help="path of the book as the engine sees it")
 args = ap.parse_args()
 
 c = yaml.safe_load(open("config.yml.default"))
@@ -33,10 +34,11 @@ c["engine"].update({
     "uci_options": {"Threads": args.threads, "Hash": args.hash, "Move Overhead": 60},
 })
 # Our own book (built by `ironrook makebook` from IronRook's searches),
-# best move only: +9.0 [+2.6, +15.5] in self-play from book positions; the
-# weighted choice among moves within 30 cp (lichess/book-weighted.txt) lost 7.
+# best move only, built with net G0-512: +10.7 [+3.4, +18.1] in self-play from
+# book positions (the net-F book: +9.0); the weighted choice among moves
+# within 30 cp (lichess/book-weighted.txt) lost 7 with the net-F book.
 if not args.no_book:
-    c["engine"]["uci_options"]["BookFile"] = "/bot/engines/book.txt"
+    c["engine"]["uci_options"]["BookFile"] = args.book_file
 # Endgames with up to 7 pieces are solved; Lichess serves the tables. This is
 # endgame knowledge, not another engine's opinion, and most strong bots use it.
 c["engine"]["online_moves"]["online_egtb"].update({
@@ -48,7 +50,10 @@ c["engine"]["online_moves"]["online_egtb"].update({
     "move_quality": "best",
 })
 c["engine"]["draw_or_resign"].update({
-    "resign_enabled": True,
+    # No resigning on our own eval (it can misjudge, and bots blunder or
+    # flag); a tablebase loss (7 pieces or fewer, exact) still resigns.
+    "resign_enabled": False,
+    "resign_for_egtb_minus_two": True,
     "resign_score": -1500,
     "resign_moves": 5,
     "offer_draw_enabled": True,
