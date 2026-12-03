@@ -61,6 +61,7 @@ class Net(torch.nn.Module):
             a = torch.clamp(self.transform(x_us), 0.0, 1.0)
             b = torch.clamp(self.transform(x_them), 0.0, 1.0)
             x = torch.cat([a[:, :h] * a[:, h:], b[:, :h] * b[:, h:]], dim=1)
+            self.pair = x  # for the sparsity penalty and statistics
             idx = torch.arange(x.shape[0], device=x.device)
             y = torch.clamp(self.l1(x).view(-1, self.buckets, ironrook.L1)[idx, bucket], 0.0, 1.0) ** 2
             y = torch.clamp(self.l2(y).view(-1, self.buckets, ironrook.L2)[idx, bucket], 0.0, 1.0) ** 2
@@ -219,6 +220,10 @@ def main():
     ap.add_argument("--workers", type=int, default=0, help="loader processes instead of threads (0 = threads)")
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--resume", action="store_true", help="continue from <out>/last.pt if it is there (same data and options)")
+    ap.add_argument("--init", default="", help="start from this run's weights (a last.pt), with a fresh optimizer and schedule")
+    ap.add_argument("--sparsity", type=float, default=0.0,
+                    help="layered nets: add this times the mean pairwise activation to the loss, so most of them become 0 "
+                         "and the engine skips them (as in bullet/Viridithas; ~0.005)")
     args = ap.parse_args()
 
     os.makedirs(args.out, exist_ok=True)
@@ -242,6 +247,9 @@ def main():
     decay = (args.final_lr / args.lr) ** (1.0 / max(1, total_steps))
     sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda s: decay**s)
 
+    if args.init:
+        model.load_state_dict(torch.load(args.init, map_location=device)["model"])
+        print(f"weights from {args.init}", flush=True)
     start_epoch = 1
     last = os.path.join(args.out, "last.pt")
     if args.resume and os.path.exists(last):
@@ -256,15 +264,26 @@ def main():
 
     val_dev = [to_device(prepare(val[i : i + 65536], args.wdl, args.buckets, inputs), device) for i in range(0, len(val), 65536)]
 
+    # A pairwise product is non-zero in the engine when (255a)(255b) >> 9 >= 1.
+    nz_min = 512.0 / (255 * 255)
+    sparsity_note = [""]
+
     def val_loss():
         model.eval()
-        tot, cnt = 0.0, 0
+        tot, cnt, nzb, nzi, blocks = 0.0, 0, 0.0, 0.0, 0
         with torch.no_grad():
             for x_us, x_them, t, bk in val_dev:
                 p = torch.sigmoid(model(x_us, x_them, bk))
                 tot += float(((p - t) ** 2).sum())
                 cnt += len(t)
+                if args.layered:
+                    on = model.pair >= nz_min
+                    nzi += float(on.float().sum())
+                    nzb += float(on.view(len(t), -1, 4).any(dim=2).float().sum())
+                    blocks += on.shape[1] // 4 * len(t)
         model.train()
+        if blocks:
+            sparsity_note[0] = f"  non-zero: {100 * nzi / (4 * blocks):.0f}% of inputs, {100 * nzb / blocks:.0f}% of 4-blocks"
         return tot / cnt
 
     if args.workers > 0:
@@ -286,7 +305,7 @@ def main():
     for t in threads:
         t.start()
 
-    print(f"epoch 0  val {val_loss():.6f}", flush=True)
+    print(f"epoch 0  val {val_loss():.6f}{sparsity_note[0]}", flush=True)
     step = 0
     try:
         for epoch in range(start_epoch, args.epochs + 1):
@@ -297,7 +316,10 @@ def main():
                 p = torch.sigmoid(model(x_us, x_them, bk))
                 loss = ((p - t) ** 2).mean()
                 opt.zero_grad(set_to_none=True)
-                loss.backward()
+                if args.sparsity and args.layered:
+                    (loss + args.sparsity * model.pair.mean()).backward()
+                else:
+                    loss.backward()
                 opt.step()
                 sched.step()
                 model.clip()
@@ -315,7 +337,7 @@ def main():
                         "args": vars(args), "epoch": epoch}, last + ".tmp")
             os.replace(last + ".tmp", last)
             print(f"epoch {epoch}  train {running / steps_per_epoch:.6f}  val {vl:.6f}  "
-                  f"lr {sched.get_last_lr()[0]:.2e}  {steps_per_epoch * args.batch / dt:,.0f} pos/s  -> {path}", flush=True)
+                  f"lr {sched.get_last_lr()[0]:.2e}  {steps_per_epoch * args.batch / dt:,.0f} pos/s  -> {path}{sparsity_note[0]}", flush=True)
     finally:
         stop.set()
         if args.workers > 0:

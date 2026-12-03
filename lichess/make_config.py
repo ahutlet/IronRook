@@ -20,6 +20,8 @@ ap.add_argument("--no-egtb", action="store_true", help="don't ask Lichess's tabl
 ap.add_argument("--no-ponder", action="store_true", help="don't think on the opponent's time")
 ap.add_argument("--no-book", action="store_true", help="don't use our own opening book (engines/book.txt)")
 ap.add_argument("--book-file", default="/bot/engines/book.txt", help="path of the book as the engine sees it")
+ap.add_argument("--option", action="append", default=[], metavar="NAME=VALUE",
+                help="extra UCI option for the engine (repeatable), e.g. tuned search values")
 args = ap.parse_args()
 
 c = yaml.safe_load(open("config.yml.default"))
@@ -31,7 +33,8 @@ c["engine"].update({
     # thinking on the opponent's time: tested through python-chess (lichess-bot's
     # engine layer) with no flags or illegal moves before it was switched on
     "ponder": not args.no_ponder,
-    "uci_options": {"Threads": args.threads, "Hash": args.hash, "Move Overhead": 60},
+    "uci_options": {"Threads": args.threads, "Hash": args.hash, "Move Overhead": 60,
+                    **{k: int(v) for k, v in (o.split("=", 1) for o in args.option)}},
 })
 # Our own book (built by `ironrook makebook` from IronRook's searches),
 # best move only, built with net G0-512: +10.7 [+3.4, +18.1] in self-play from

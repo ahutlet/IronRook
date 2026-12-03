@@ -26,6 +26,10 @@ fn main() {
         ),
         Some("genbook") => ironrook::datagen::genbook(&args[2..]),
         Some("makebook") => ironrook::book::make_book(&args[2..]),
+        Some("evalbench") => ironrook::nnue::evalbench(
+            args.get(2).expect("evalbench <net> <check file>"),
+            args.get(3).expect("evalbench <net> <check file>"),
+        ),
         Some("datastats") => ironrook::datagen::stats(args.get(2).expect("datastats <file>")),
         _ => ironrook::uci::run(),
     }

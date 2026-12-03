@@ -94,6 +94,13 @@ impl Default for RefreshCache {
 }
 
 pub const L1: usize = 16;
+/// Nets whose L1 input has fewer non-zero 4-input blocks than this share
+/// use the sparse L1 (the list of non-zero blocks costs about as much as it
+/// saves above ~75%, as other engines found too).
+const SPARSE_BELOW: f64 = 0.75;
+/// Room for the non-zero block list: every block, plus slack for the
+/// 4- or 8-entry stores that may run past the end.
+const NZ_LEN: usize = MAX_HIDDEN / 4 + 8;
 pub const L2: usize = 32;
 const QL1: f64 = 64.0;
 
@@ -115,6 +122,10 @@ pub struct Layers {
     /// [buckets][L2]
     pub l3_w: Vec<f32>,
     pub l3_b: Vec<f32>,
+    /// Most 4-input blocks of L1's input are zero (a net trained with an
+    /// activation penalty): L1 then runs over the non-zero blocks only.
+    /// Measured when the net is loaded.
+    pub sparse: bool,
 }
 
 /// Dequantisation of L1's integer sums: pairwise products are (255a·255b)/512,
@@ -248,11 +259,16 @@ impl Network {
                     }
                 }
             }
-            let layers = Some(Box::new(Layers { l1_w, l1_blocks, l1_b, l2_w, l2_wt, l2_b, l3_w, l3_b }));
-            return Ok(Box::new(Network {
+            let layers = Some(Box::new(Layers { l1_w, l1_blocks, l1_b, l2_w, l2_wt, l2_b, l3_w, l3_b, sparse: false }));
+            let mut net = Box::new(Network {
                 hidden, buckets, mirror, kbuckets, layout, ft_w, ft_b, out_w: Vec::new(), out_b: Vec::new(), layers,
                 id: next_net_id(),
-            }));
+            });
+            let share = net.nonzero_block_share();
+            if let Some(l) = net.layers.as_mut() {
+                l.sparse = share < SPARSE_BELOW;
+            }
+            return Ok(net);
         }
         let want = header + 2 * (inputs * hidden + hidden + buckets * 2 * hidden + buckets);
         if b.len() != want {
@@ -267,6 +283,33 @@ impl Network {
         Ok(Box::new(Network { hidden, buckets, mirror, kbuckets, layout, ft_w, ft_b, out_w, out_b, layers: None, id: next_net_id() }))
     }
 
+    /// Share of L1's 4-input blocks that are not all zero, over the bench
+    /// positions (both sides to move).
+    pub fn nonzero_block_share(&self) -> f64 {
+        crate::attacks::init();
+        let h = self.hidden;
+        let (mut on, mut all) = (0usize, 0usize);
+        let mut acc = Box::new(Accumulator::default());
+        for fen in crate::bench::POSITIONS {
+            let Ok(pos) = Position::from_fen(fen) else { continue };
+            self.refresh(&pos, &mut acc);
+            for persp in [WHITE, BLACK] {
+                let v = &acc.v[persp];
+                for q in 0..h / 8 {
+                    let nz = (0..4).any(|k| {
+                        let i = 4 * q + k;
+                        let x = v[i].clamp(0, QA as i16) as i32;
+                        let y = v[i + h / 2].clamp(0, QA as i16) as i32;
+                        (x * y) >> 9 != 0
+                    });
+                    on += nz as usize;
+                    all += 1;
+                }
+            }
+        }
+        on as f64 / all.max(1) as f64
+    }
+
     pub fn load(path: &str) -> Result<Box<Network>, String> {
         let b = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
         Network::from_bytes(&b)
@@ -278,8 +321,9 @@ impl Network {
             (1, true) => "768 mirrored".to_string(),
             (k, m) => format!("{k}x768{}", if m { " mirrored" } else { "" }),
         };
-        if self.layers.is_some() {
-            return format!("({inputs} -> {})x2 -> pairwise -> {L1} -> {L2} -> 1, {} buckets", self.hidden, self.buckets);
+        if let Some(l) = &self.layers {
+            let kind = if l.sparse { "sparse" } else { "dense" };
+            return format!("({inputs} -> {})x2 -> pairwise -> {L1} ({kind}) -> {L2} -> 1, {} buckets", self.hidden, self.buckets);
         }
         format!("({inputs} -> {})x2 -> {}", self.hidden, self.buckets)
     }
@@ -467,70 +511,152 @@ fn block_layout(l1_w: &[i8], buckets: usize, hidden: usize) -> Vec<i8> {
     out
 }
 
-/// For each 8-bit mask, the positions of its set bits (the non-zero blocks
-/// among 8).
-#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
-const NNZ_TABLE: [[u16; 8]; 256] = {
-    let mut t = [[0u16; 8]; 256];
-    let mut m = 0;
-    while m < 256 {
-        let (mut k, mut bit) = (0, 0);
-        while bit < 8 {
-            if m & (1 << bit) != 0 {
-                t[m][k] = bit as u16;
-                k += 1;
-            }
-            bit += 1;
-        }
-        m += 1;
-    }
-    t
-};
-
-/// L1 sums over the blocks of 4 inputs that are not all 0 (trained nets leave
-/// most pairwise products at 0, so most weights are never read), as in
-/// Stockfish: one compare finds 8 non-zero blocks through `NNZ_TABLE`, and
-/// per block one `vpmaddubsw` + `vpmaddwd` gives 8 outputs. Exact integers.
-#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+/// x86 with AVX-512 VNNI (Zen 4+, Intel Cascade/Ice Lake+), dense (trained
+/// nets leave ~90% of the 4-input blocks non-zero): per block, two 256-bit
+/// `vpdpbusd` add its 4-term dot products to 8 outputs each (256-bit: no
+/// AVX-512 clock penalty on Intel, same throughput on AMD). 8 blocks per
+/// step into 16 independent sums hide the instruction's latency. Exact.
+#[cfg(all(target_arch = "x86_64", target_feature = "avx512vnni", target_feature = "avx512vl"))]
 fn l1_sums(s: &[u8], blocks: &[i8], h: usize) -> [i32; L1] {
     use std::arch::x86_64::*;
-    let mut nz = [0u16; MAX_HIDDEN / 4 + 8];
-    let mut n = 0;
     let mut z = [0i32; L1];
-    // SAFETY: compiled only with AVX2; `s` holds h bytes (a multiple of 32),
-    // `nz` has room for 8 more entries than blocks, every block's 64 weight
-    // bytes are inside `blocks`, and `z` holds 16 i32.
+    assert!(h % 32 == 0 && s.len() >= h && blocks.len() >= h * L1);
+    // SAFETY: AVX-512 VNNI and VL are enabled; the reads stay inside `s` (h
+    // bytes) and `blocks` (h · L1 bytes); `z` holds 16 i32.
     unsafe {
-        let zero = _mm256_setzero_si256();
-        let mut base = _mm_setzero_si128();
-        let eight = _mm_set1_epi16(8);
-        for c in 0..h / 32 {
-            let v = _mm256_loadu_si256(s.as_ptr().add(32 * c) as *const __m256i);
-            let zeros = _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(v, zero))) as usize;
-            let mask = !zeros & 0xff;
-            let idx = _mm_loadu_si128(NNZ_TABLE[mask].as_ptr() as *const __m128i);
-            _mm_storeu_si128(nz.as_mut_ptr().add(n) as *mut __m128i, _mm_add_epi16(base, idx));
-            n += mask.count_ones() as usize;
-            base = _mm_add_epi16(base, eight);
+        let mut a = [_mm256_setzero_si256(); 16];
+        for g in 0..h / 32 {
+            for u in 0..8 {
+                let q = 8 * g + u;
+                let x = _mm256_set1_epi32(std::ptr::read_unaligned(s.as_ptr().add(4 * q) as *const i32));
+                let w = blocks.as_ptr().add(q * 4 * L1);
+                a[2 * u] = _mm256_dpbusd_epi32(a[2 * u], x, _mm256_loadu_si256(w as *const __m256i));
+                a[2 * u + 1] = _mm256_dpbusd_epi32(a[2 * u + 1], x, _mm256_loadu_si256(w.add(32) as *const __m256i));
+            }
         }
-        let ones = _mm256_set1_epi16(1);
-        let (mut a0, mut a1) = (zero, zero);
-        for &q in &nz[..n] {
-            let q = q as usize;
-            let x = _mm256_set1_epi32(std::ptr::read_unaligned(s.as_ptr().add(4 * q) as *const i32));
-            let w = blocks.as_ptr().add(q * 4 * L1);
-            let p0 = _mm256_maddubs_epi16(x, _mm256_loadu_si256(w as *const __m256i));
-            let p1 = _mm256_maddubs_epi16(x, _mm256_loadu_si256(w.add(32) as *const __m256i));
-            a0 = _mm256_add_epi32(a0, _mm256_madd_epi16(p0, ones));
-            a1 = _mm256_add_epi32(a1, _mm256_madd_epi16(p1, ones));
+        let mut lo = a[0];
+        let mut hi = a[1];
+        for u in 1..8 {
+            lo = _mm256_add_epi32(lo, a[2 * u]);
+            hi = _mm256_add_epi32(hi, a[2 * u + 1]);
         }
-        _mm256_storeu_si256(z.as_mut_ptr() as *mut __m256i, a0);
-        _mm256_storeu_si256(z.as_mut_ptr().add(8) as *mut __m256i, a1);
+        _mm256_storeu_si256(z.as_mut_ptr() as *mut __m256i, lo);
+        _mm256_storeu_si256(z.as_mut_ptr().add(8) as *mut __m256i, hi);
     }
     z
 }
 
-#[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+/// x86 with AVX2, dense: per block of 4 inputs, `vpmaddubsw` + `vpmaddwd`
+/// give its dot products for 8 outputs per register. Exact integers.
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2", not(all(target_feature = "avx512vnni", target_feature = "avx512vl"))))]
+fn l1_sums(s: &[u8], blocks: &[i8], h: usize) -> [i32; L1] {
+    use std::arch::x86_64::*;
+    let mut z = [0i32; L1];
+    assert!(s.len() >= h && blocks.len() >= h * L1);
+    // SAFETY: compiled only with AVX2; the reads stay inside `s` (h bytes)
+    // and `blocks` (h · L1 bytes); `z` holds 16 i32.
+    unsafe {
+        let ones = _mm256_set1_epi16(1);
+        let mut a = [_mm256_setzero_si256(); 4];
+        for g in 0..h / 8 {
+            for u in 0..2 {
+                let q = 2 * g + u;
+                let x = _mm256_set1_epi32(std::ptr::read_unaligned(s.as_ptr().add(4 * q) as *const i32));
+                let w = blocks.as_ptr().add(q * 4 * L1);
+                let p0 = _mm256_maddubs_epi16(x, _mm256_loadu_si256(w as *const __m256i));
+                let p1 = _mm256_maddubs_epi16(x, _mm256_loadu_si256(w.add(32) as *const __m256i));
+                a[2 * u] = _mm256_add_epi32(a[2 * u], _mm256_madd_epi16(p0, ones));
+                a[2 * u + 1] = _mm256_add_epi32(a[2 * u + 1], _mm256_madd_epi16(p1, ones));
+            }
+        }
+        _mm256_storeu_si256(z.as_mut_ptr() as *mut __m256i, _mm256_add_epi32(a[0], a[2]));
+        _mm256_storeu_si256(z.as_mut_ptr().add(8) as *mut __m256i, _mm256_add_epi32(a[1], a[3]));
+    }
+    z
+}
+
+/// ARM with the dot-product extension (Apple M-series, recent Cortex). Dense:
+/// trained nets leave ~90% of the 4-input blocks non-zero, so skipping them
+/// costs more than it saves. 16 inputs per step: each lane of `x` holds one
+/// block of 4 activations (0..127, so they fit an i8) and `sdot` by lane adds
+/// that block's 4-term dot product to 4 outputs. 16 independent sums (4 per
+/// lane) keep the multiply units busy instead of waiting on each other. Exact.
+#[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
+fn l1_sums(s: &[u8], blocks: &[i8], h: usize) -> [i32; L1] {
+    use std::arch::aarch64::*;
+    let mut z = [0i32; L1];
+    debug_assert!(h % 16 == 0 && s.len() >= h && blocks.len() >= h * L1);
+    // SAFETY: NEON and dotprod are enabled; h is a multiple of 16, `s` holds
+    // h bytes and `blocks` h * L1 bytes, so every 16- and 64-byte read is inside.
+    unsafe {
+        let mut a = [vdupq_n_s32(0); 16];
+        for g in 0..h / 16 {
+            let x = vld1q_s8(s.as_ptr().add(16 * g) as *const i8);
+            let w = blocks.as_ptr().add(g * 16 * L1);
+            let w0 = vld1q_s8_x4(w);
+            let w1 = vld1q_s8_x4(w.add(64));
+            let w2 = vld1q_s8_x4(w.add(128));
+            let w3 = vld1q_s8_x4(w.add(192));
+            a[0] = vdotq_laneq_s32::<0>(a[0], w0.0, x);
+            a[1] = vdotq_laneq_s32::<0>(a[1], w0.1, x);
+            a[2] = vdotq_laneq_s32::<0>(a[2], w0.2, x);
+            a[3] = vdotq_laneq_s32::<0>(a[3], w0.3, x);
+            a[4] = vdotq_laneq_s32::<1>(a[4], w1.0, x);
+            a[5] = vdotq_laneq_s32::<1>(a[5], w1.1, x);
+            a[6] = vdotq_laneq_s32::<1>(a[6], w1.2, x);
+            a[7] = vdotq_laneq_s32::<1>(a[7], w1.3, x);
+            a[8] = vdotq_laneq_s32::<2>(a[8], w2.0, x);
+            a[9] = vdotq_laneq_s32::<2>(a[9], w2.1, x);
+            a[10] = vdotq_laneq_s32::<2>(a[10], w2.2, x);
+            a[11] = vdotq_laneq_s32::<2>(a[11], w2.3, x);
+            a[12] = vdotq_laneq_s32::<3>(a[12], w3.0, x);
+            a[13] = vdotq_laneq_s32::<3>(a[13], w3.1, x);
+            a[14] = vdotq_laneq_s32::<3>(a[14], w3.2, x);
+            a[15] = vdotq_laneq_s32::<3>(a[15], w3.3, x);
+        }
+        for v in 0..4 {
+            let r = vaddq_s32(vaddq_s32(a[v], a[4 + v]), vaddq_s32(a[8 + v], a[12 + v]));
+            vst1q_s32(z.as_mut_ptr().add(4 * v), r);
+        }
+    }
+    z
+}
+
+/// NEON without the dot-product extension: 8-bit widening multiplies and
+/// pairwise accumulation into i32. Exact integers.
+#[cfg(all(target_arch = "aarch64", not(target_feature = "dotprod")))]
+fn l1_sums(s: &[u8], blocks: &[i8], h: usize) -> [i32; L1] {
+    use std::arch::aarch64::*;
+    let mut z = [0i32; L1];
+    // SAFETY: NEON is always present on aarch64; every block's 64 weight
+    // bytes are inside `blocks` and every 4-byte input read inside `s`.
+    unsafe {
+        // acc[r] holds outputs 2r and 2r+1, each as two partial sums.
+        let mut acc = [vdupq_n_s32(0); 8];
+        for q in 0..h / 4 {
+            let xw = std::ptr::read_unaligned(s.as_ptr().add(4 * q) as *const u32);
+            if xw == 0 {
+                continue;
+            }
+            let x = vreinterpretq_s8_u32(vdupq_n_u32(xw));
+            let w = blocks.as_ptr().add(q * 4 * L1);
+            for v in 0..4 {
+                // 16 weight bytes: outputs 4v..4v+3, 4 inputs each.
+                let wv = vld1q_s8(w.add(16 * v));
+                acc[2 * v] = vpadalq_s16(acc[2 * v], vmull_s8(vget_low_s8(wv), vget_low_s8(x)));
+                acc[2 * v + 1] = vpadalq_s16(acc[2 * v + 1], vmull_high_s8(wv, x));
+            }
+        }
+        for v in 0..4 {
+            // (o0a, o0b, o1a, o1b) + (o2a, o2b, o3a, o3b) pairwise -> o0..o3.
+            let r = vpaddq_s32(acc[2 * v], acc[2 * v + 1]);
+            vst1q_s32(z.as_mut_ptr().add(4 * v), r);
+        }
+    }
+    z
+}
+
+#[cfg(not(any(all(target_arch = "x86_64", target_feature = "avx2"), target_arch = "aarch64")))]
 fn l1_sums(s: &[u8], blocks: &[i8], h: usize) -> [i32; L1] {
     let mut z = [0i32; L1];
     for q in 0..h / 4 {
@@ -551,18 +677,430 @@ fn l1_sums(s: &[u8], blocks: &[i8], h: usize) -> [i32; L1] {
 /// Version 4's evaluation (see the module comment).
 #[inline(always)]
 fn eval_layered<const H: usize>(l: &Layers, acc: &Accumulator, stm: usize, b: usize) -> i32 {
-    let half = H / 2;
-    let mut s = [0u8; MAX_HIDDEN];
-    for (k, persp) in [stm, stm ^ 1].into_iter().enumerate() {
-        let v = arr::<H>(&acc.v[persp]);
-        for i in 0..half {
-            let x = v[i].clamp(0, QA as i16) as i32;
-            let y = v[i + half].clamp(0, QA as i16) as i32;
-            s[k * half + i] = ((x * y) >> 9) as u8;
+    let blocks = &l.l1_blocks[b * H * L1..(b + 1) * H * L1];
+    // Exact integer sums: the order does not matter, so dense and sparse agree.
+    let z = if l.sparse {
+        let mut s = [0u8; H];
+        pairwise::<H>(acc, stm, &mut s);
+        let mut nz = [0u16; NZ_LEN];
+        let n = find_nnz(&s, &mut nz);
+        l1_sparse(&s, blocks, &nz[..n])
+    } else {
+        #[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
+        {
+            l1_fused_neon::<H>(acc, stm, blocks)
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_feature = "dotprod")))]
+        {
+            let mut s = [0u8; H];
+            pairwise::<H>(acc, stm, &mut s);
+            l1_sums(&s, blocks, H)
+        }
+    };
+    layered_tail(l, &z, b)
+}
+
+/// For each 4-bit mask, the positions of its set bits as u16 lanes.
+#[cfg(target_arch = "aarch64")]
+const NNZ4: [u64; 16] = {
+    let mut t = [0u64; 16];
+    let mut m = 0;
+    while m < 16 {
+        let (mut k, mut bit) = (0, 0);
+        while bit < 4 {
+            if m & (1 << bit) != 0 {
+                t[m] |= (bit as u64) << (16 * k);
+                k += 1;
+            }
+            bit += 1;
+        }
+        m += 1;
+    }
+    t
+};
+
+/// The 4-input blocks of `s` that are not all zero, listed without branches
+/// (each step writes 4 entries and advances by the number that count).
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+fn find_nnz(s: &[u8], nz: &mut [u16; NZ_LEN]) -> usize {
+    use std::arch::aarch64::*;
+    let mut n = 0;
+    assert!(s.len() % 16 == 0 && s.len() / 4 + 4 <= NZ_LEN);
+    // SAFETY: NEON is always present on aarch64; 16-byte reads inside `s`;
+    // the 8-byte write at n <= s.len() / 4 stays inside `nz` (NZ_LEN slack).
+    unsafe {
+        let bits = vld1q_u32([1u32, 2, 4, 8].as_ptr());
+        for g in 0..s.len() / 16 {
+            let v = vld1q_u32(s.as_ptr().add(16 * g) as *const u32);
+            let m = vaddvq_u32(vandq_u32(vtstq_u32(v, v), bits)) as usize;
+            let idx = NNZ4[m] + (4 * g as u64) * 0x0001_0001_0001_0001;
+            std::ptr::write_unaligned(nz.as_mut_ptr().add(n) as *mut u64, idx);
+            n += m.count_ones() as usize;
         }
     }
-    // Exact integer sums: the order does not matter.
-    let z = l1_sums(&s[..H], &l.l1_blocks[b * H * L1..(b + 1) * H * L1], H);
+    n
+}
+
+/// For each 8-bit mask, the positions of its set bits.
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+const NNZ8: [[u16; 8]; 256] = {
+    let mut t = [[0u16; 8]; 256];
+    let mut m = 0;
+    while m < 256 {
+        let (mut k, mut bit) = (0, 0);
+        while bit < 8 {
+            if m & (1 << bit) != 0 {
+                t[m][k] = bit as u16;
+                k += 1;
+            }
+            bit += 1;
+        }
+        m += 1;
+    }
+    t
+};
+
+/// The 4-input blocks of `s` that are not all zero, listed without branches
+/// (each step writes 8 entries and advances by the number that count).
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[inline(always)]
+fn find_nnz(s: &[u8], nz: &mut [u16; NZ_LEN]) -> usize {
+    use std::arch::x86_64::*;
+    let mut n = 0;
+    assert!(s.len() % 32 == 0 && s.len() / 4 + 8 <= NZ_LEN);
+    // SAFETY: AVX2 is enabled; 32-byte reads inside `s`; the 16-byte write at
+    // n <= s.len() / 4 stays inside `nz` (NZ_LEN slack).
+    unsafe {
+        let zero = _mm256_setzero_si256();
+        let mut base = _mm_setzero_si128();
+        let eight = _mm_set1_epi16(8);
+        for c in 0..s.len() / 32 {
+            let v = _mm256_loadu_si256(s.as_ptr().add(32 * c) as *const __m256i);
+            let zeros = _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(v, zero))) as usize;
+            let mask = !zeros & 0xff;
+            let idx = _mm_loadu_si128(NNZ8[mask].as_ptr() as *const __m128i);
+            _mm_storeu_si128(nz.as_mut_ptr().add(n) as *mut __m128i, _mm_add_epi16(base, idx));
+            n += mask.count_ones() as usize;
+            base = _mm_add_epi16(base, eight);
+        }
+    }
+    n
+}
+
+#[cfg(not(any(target_arch = "aarch64", all(target_arch = "x86_64", target_feature = "avx2"))))]
+fn find_nnz(s: &[u8], nz: &mut [u16; NZ_LEN]) -> usize {
+    let mut n = 0;
+    for q in 0..s.len() / 4 {
+        nz[n] = q as u16;
+        n += (s[4 * q..4 * q + 4] != [0; 4]) as usize;
+    }
+    n
+}
+
+/// L1 over the listed non-zero blocks only (ARM, dotprod): per block, its 4
+/// activations in every lane and one `sdot` per 4 outputs; 4 blocks per step
+/// into 16 independent sums. Exact.
+#[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
+fn l1_sparse(s: &[u8], blocks: &[i8], nz: &[u16]) -> [i32; L1] {
+    use std::arch::aarch64::*;
+    let mut z = [0i32; L1];
+    // Indices come from `find_nnz` over `s`; clamping them (one instruction)
+    // keeps every read in bounds whatever the list holds.
+    let last = (s.len() / 4).min(blocks.len() / (4 * L1)).checked_sub(1).expect("empty L1 input");
+    // SAFETY: NEON and dotprod are enabled; every block index is clamped to
+    // `last`, so its 4 inputs and 64 weight bytes are inside `s` and `blocks`.
+    unsafe {
+        let mut a = [vdupq_n_s32(0); 16];
+        let step = |a: &mut [int32x4_t], q: usize| {
+            let x = vreinterpretq_s8_u32(vld1q_dup_u32(s.as_ptr().add(4 * q) as *const u32));
+            let w = vld1q_s8_x4(blocks.as_ptr().add(q * 4 * L1));
+            a[0] = vdotq_s32(a[0], w.0, x);
+            a[1] = vdotq_s32(a[1], w.1, x);
+            a[2] = vdotq_s32(a[2], w.2, x);
+            a[3] = vdotq_s32(a[3], w.3, x);
+        };
+        let chunks = nz.chunks_exact(4);
+        let rest = chunks.remainder();
+        for c in chunks {
+            for (u, &q) in c.iter().enumerate() {
+                step(&mut a[4 * u..4 * u + 4], (q as usize).min(last));
+            }
+        }
+        for (u, &q) in rest.iter().enumerate() {
+            step(&mut a[4 * u..4 * u + 4], (q as usize).min(last));
+        }
+        for v in 0..4 {
+            let r = vaddq_s32(vaddq_s32(a[v], a[4 + v]), vaddq_s32(a[8 + v], a[12 + v]));
+            vst1q_s32(z.as_mut_ptr().add(4 * v), r);
+        }
+    }
+    z
+}
+
+/// L1 over the listed non-zero blocks only (x86, AVX2): per block
+/// `vpmaddubsw` + `vpmaddwd` for 8 outputs per register; 4 blocks per step
+/// into independent sums. Exact.
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+fn l1_sparse(s: &[u8], blocks: &[i8], nz: &[u16]) -> [i32; L1] {
+    use std::arch::x86_64::*;
+    let mut z = [0i32; L1];
+    // Indices come from `find_nnz` over `s`; clamping them (one instruction)
+    // keeps every read in bounds whatever the list holds.
+    let last = (s.len() / 4).min(blocks.len() / (4 * L1)).checked_sub(1).expect("empty L1 input");
+    // SAFETY: AVX2 is enabled; every block index is clamped to `last`, so its
+    // 4 inputs and 64 weight bytes are inside `s` and `blocks`; `z` holds 16 i32.
+    unsafe {
+        let ones = _mm256_set1_epi16(1);
+        let mut a = [_mm256_setzero_si256(); 8];
+        let step = |a: &mut [__m256i], q: usize| {
+            let x = _mm256_set1_epi32(std::ptr::read_unaligned(s.as_ptr().add(4 * q) as *const i32));
+            let w = blocks.as_ptr().add(q * 4 * L1);
+            let p0 = _mm256_maddubs_epi16(x, _mm256_loadu_si256(w as *const __m256i));
+            let p1 = _mm256_maddubs_epi16(x, _mm256_loadu_si256(w.add(32) as *const __m256i));
+            a[0] = _mm256_add_epi32(a[0], _mm256_madd_epi16(p0, ones));
+            a[1] = _mm256_add_epi32(a[1], _mm256_madd_epi16(p1, ones));
+        };
+        let chunks = nz.chunks_exact(4);
+        let rest = chunks.remainder();
+        for c in chunks {
+            for (u, &q) in c.iter().enumerate() {
+                step(&mut a[2 * u..2 * u + 2], (q as usize).min(last));
+            }
+        }
+        for (u, &q) in rest.iter().enumerate() {
+            step(&mut a[2 * u..2 * u + 2], (q as usize).min(last));
+        }
+        let lo = _mm256_add_epi32(_mm256_add_epi32(a[0], a[2]), _mm256_add_epi32(a[4], a[6]));
+        let hi = _mm256_add_epi32(_mm256_add_epi32(a[1], a[3]), _mm256_add_epi32(a[5], a[7]));
+        _mm256_storeu_si256(z.as_mut_ptr() as *mut __m256i, lo);
+        _mm256_storeu_si256(z.as_mut_ptr().add(8) as *mut __m256i, hi);
+    }
+    z
+}
+
+#[cfg(not(any(all(target_arch = "aarch64", target_feature = "dotprod"), all(target_arch = "x86_64", target_feature = "avx2"))))]
+fn l1_sparse(s: &[u8], blocks: &[i8], nz: &[u16]) -> [i32; L1] {
+    let mut z = [0i32; L1];
+    for &q in nz {
+        let q = q as usize;
+        for j in 0..L1 {
+            for k in 0..4 {
+                z[j] += s[4 * q + k] as i32 * blocks[(q * L1 + j) * 4 + k] as i32;
+            }
+        }
+    }
+    z
+}
+
+/// ARM: the pairwise products and L1 in one pass, 16 inputs at a time, so the
+/// products (arithmetic) overlap L1's weight loads. Per 16: x = clamp(a, 0,
+/// 255) << 6 (a saturating shift, then a cap) and y = min(b, 255); `sqdmulh` gives (2·x·y) >> 16 = (a·b) >> 9
+/// (a negative y gives a negative product, which the unsigned narrowing
+/// saturates to 0, as clamping y would). Exact; same sums as `l1_sums`.
+#[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
+#[inline(always)]
+fn l1_fused_neon<const H: usize>(acc: &Accumulator, stm: usize, blocks: &[i8]) -> [i32; L1] {
+    use std::arch::aarch64::*;
+    let half = H / 2;
+    let mut z = [0i32; L1];
+    assert!(blocks.len() >= H * L1 && half % 16 == 0);
+    // SAFETY: NEON and dotprod are enabled; each perspective's row holds H
+    // i16 (16-element reads at g·16 and half + g·16 stay below H) and
+    // `blocks` holds H · L1 bytes (256-byte reads at (k·half + 16g) · L1).
+    unsafe {
+        let top = vdupq_n_s16(QA as i16);
+        let cap = vdupq_n_u16((QA as u16) << 6);
+        let mut a = [vdupq_n_s32(0); 16];
+        for (k, persp) in [stm, stm ^ 1].into_iter().enumerate() {
+            let v = acc.v[persp].as_ptr();
+            for g in 0..half / 16 {
+                // Saturating unsigned shift: negative -> 0, then cap at 255 << 6.
+                let x0 = vreinterpretq_s16_u16(vminq_u16(vqshluq_n_s16::<6>(vld1q_s16(v.add(16 * g))), cap));
+                let x1 = vreinterpretq_s16_u16(vminq_u16(vqshluq_n_s16::<6>(vld1q_s16(v.add(16 * g + 8))), cap));
+                let y0 = vminq_s16(vld1q_s16(v.add(half + 16 * g)), top);
+                let y1 = vminq_s16(vld1q_s16(v.add(half + 16 * g + 8)), top);
+                let p = vqmovun_high_s16(vqmovun_s16(vqdmulhq_s16(x0, y0)), vqdmulhq_s16(x1, y1));
+                let x = vreinterpretq_s8_u8(p);
+                let w = blocks.as_ptr().add((k * half + 16 * g) * L1);
+                let w0 = vld1q_s8_x4(w);
+                let w1 = vld1q_s8_x4(w.add(64));
+                let w2 = vld1q_s8_x4(w.add(128));
+                let w3 = vld1q_s8_x4(w.add(192));
+                a[0] = vdotq_laneq_s32::<0>(a[0], w0.0, x);
+                a[1] = vdotq_laneq_s32::<0>(a[1], w0.1, x);
+                a[2] = vdotq_laneq_s32::<0>(a[2], w0.2, x);
+                a[3] = vdotq_laneq_s32::<0>(a[3], w0.3, x);
+                a[4] = vdotq_laneq_s32::<1>(a[4], w1.0, x);
+                a[5] = vdotq_laneq_s32::<1>(a[5], w1.1, x);
+                a[6] = vdotq_laneq_s32::<1>(a[6], w1.2, x);
+                a[7] = vdotq_laneq_s32::<1>(a[7], w1.3, x);
+                a[8] = vdotq_laneq_s32::<2>(a[8], w2.0, x);
+                a[9] = vdotq_laneq_s32::<2>(a[9], w2.1, x);
+                a[10] = vdotq_laneq_s32::<2>(a[10], w2.2, x);
+                a[11] = vdotq_laneq_s32::<2>(a[11], w2.3, x);
+                a[12] = vdotq_laneq_s32::<3>(a[12], w3.0, x);
+                a[13] = vdotq_laneq_s32::<3>(a[13], w3.1, x);
+                a[14] = vdotq_laneq_s32::<3>(a[14], w3.2, x);
+                a[15] = vdotq_laneq_s32::<3>(a[15], w3.3, x);
+            }
+        }
+        for v in 0..4 {
+            let r = vaddq_s32(vaddq_s32(a[v], a[4 + v]), vaddq_s32(a[8 + v], a[12 + v]));
+            vst1q_s32(z.as_mut_ptr().add(4 * v), r);
+        }
+    }
+    z
+}
+
+/// The pairwise products of both perspectives (side to move first), AVX2:
+/// x = clamp(a, 0, 255) << 7, y = min(b, 255); the signed high product is
+/// (x·y) >> 16 = (a·b) >> 9, and a negative y gives a negative product that
+/// the unsigned packing saturates to 0, as clamping y would. Exact.
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[inline(always)]
+fn pairwise<const H: usize>(acc: &Accumulator, stm: usize, s: &mut [u8; H]) {
+    use std::arch::x86_64::*;
+    let half = H / 2;
+    assert!(half % 32 == 0);
+    // SAFETY: AVX2 is enabled; reads stay inside each H-long row (g·32 + 16
+    // + 16 <= half, and half + the same), writes inside `s` (k·half + g·32 + 32 <= H).
+    unsafe {
+        let zero = _mm256_setzero_si256();
+        let top = _mm256_set1_epi16(QA as i16);
+        for (k, persp) in [stm, stm ^ 1].into_iter().enumerate() {
+            let v = acc.v[persp].as_ptr();
+            for g in 0..half / 32 {
+                let ld = |i: usize| _mm256_loadu_si256(v.add(i) as *const __m256i);
+                let x0 = _mm256_slli_epi16::<7>(_mm256_min_epi16(_mm256_max_epi16(ld(32 * g), zero), top));
+                let x1 = _mm256_slli_epi16::<7>(_mm256_min_epi16(_mm256_max_epi16(ld(32 * g + 16), zero), top));
+                let y0 = _mm256_min_epi16(ld(half + 32 * g), top);
+                let y1 = _mm256_min_epi16(ld(half + 32 * g + 16), top);
+                let p = _mm256_packus_epi16(_mm256_mulhi_epi16(x0, y0), _mm256_mulhi_epi16(x1, y1));
+                // packus works per 128-bit lane: restore the element order.
+                let p = _mm256_permute4x64_epi64::<0b11_01_10_00>(p);
+                _mm256_storeu_si256(s.as_mut_ptr().add(k * half + 32 * g) as *mut __m256i, p);
+            }
+        }
+    }
+}
+
+/// The pairwise products of both perspectives (side to move first), in
+/// 16-bit lanes: 255 · 255 < 65536, so the unsigned product is exact.
+#[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+#[inline(always)]
+fn pairwise<const H: usize>(acc: &Accumulator, stm: usize, s: &mut [u8; H]) {
+    let half = H / 2;
+    for (k, persp) in [stm, stm ^ 1].into_iter().enumerate() {
+        let v = arr::<H>(&acc.v[persp]);
+        let out = &mut s[k * half..(k + 1) * half];
+        for i in 0..half {
+            let x = v[i].clamp(0, QA as i16) as u16;
+            let y = v[i + half].clamp(0, QA as i16) as u16;
+            out[i] = (x.wrapping_mul(y) >> 9) as u8;
+        }
+    }
+}
+
+/// L1's activation, L2 and the output, in NEON registers: the same operations
+/// in the same order as the portable version below (multiply, then add: no
+/// fused multiply-add; the output summed as a tree).
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+fn layered_tail(l: &Layers, z: &[i32; L1], b: usize) -> i32 {
+    use std::arch::aarch64::*;
+    let l1b: &[f32; L1] = l.l1_b[b * L1..(b + 1) * L1].try_into().unwrap();
+    let l2b: &[f32; L2] = l.l2_b[b * L2..(b + 1) * L2].try_into().unwrap();
+    let l2wt: &[f32; L1 * L2] = l.l2_wt[b * L1 * L2..(b + 1) * L1 * L2].try_into().unwrap();
+    let l3w: &[f32; L2] = l.l3_w[b * L2..(b + 1) * L2].try_into().unwrap();
+    // SAFETY: NEON is always present on aarch64; every read is inside the
+    // fixed-size arrays above (L1 = 16, L2 = 32).
+    unsafe {
+        let (f0, f1) = (vdupq_n_f32(0.0), vdupq_n_f32(1.0));
+        let mut h1 = [0f32; L1];
+        for v in 0..L1 / 4 {
+            let zf = vcvtq_f32_s32(vld1q_s32(z.as_ptr().add(4 * v)));
+            let c = vaddq_f32(vmulq_n_f32(zf, L1_SCALE), vld1q_f32(l1b.as_ptr().add(4 * v)));
+            let c = vminq_f32(vmaxq_f32(c, f0), f1);
+            vst1q_f32(h1.as_mut_ptr().add(4 * v), vmulq_f32(c, c));
+        }
+        let mut z2 = [f0; L2 / 4];
+        for (v, r) in z2.iter_mut().enumerate() {
+            *r = vld1q_f32(l2b.as_ptr().add(4 * v));
+        }
+        for (j, &hj) in h1.iter().enumerate() {
+            let row = l2wt.as_ptr().add(j * L2);
+            for (v, r) in z2.iter_mut().enumerate() {
+                *r = vaddq_f32(*r, vmulq_n_f32(vld1q_f32(row.add(4 * v)), hj));
+            }
+        }
+        let mut t = [f0; L2 / 4];
+        for v in 0..L2 / 4 {
+            let c = vminq_f32(vmaxq_f32(z2[v], f0), f1);
+            t[v] = vmulq_f32(vmulq_f32(c, c), vld1q_f32(l3w.as_ptr().add(4 * v)));
+        }
+        // Tree: lanes k and k + 16, then k + 8, k + 4, k + 2, k + 1.
+        let u = [vaddq_f32(t[0], t[4]), vaddq_f32(t[1], t[5]), vaddq_f32(t[2], t[6]), vaddq_f32(t[3], t[7])];
+        let u = [vaddq_f32(u[0], u[2]), vaddq_f32(u[1], u[3])];
+        let u = vaddq_f32(u[0], u[1]);
+        let u = vadd_f32(vget_low_f32(u), vget_high_f32(u));
+        let sum = vget_lane_f32::<0>(u) + vget_lane_f32::<1>(u);
+        ((l.l3_b[b] + sum) * SCALE as f32) as i32
+    }
+}
+
+/// L1's activation, L2 and the output in AVX registers: the same operations in
+/// the same order as the portable version below (multiply, then add: no fused
+/// multiply-add; the output summed as a tree).
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[inline(always)]
+fn layered_tail(l: &Layers, z: &[i32; L1], b: usize) -> i32 {
+    use std::arch::x86_64::*;
+    let l1b: &[f32; L1] = l.l1_b[b * L1..(b + 1) * L1].try_into().unwrap();
+    let l2b: &[f32; L2] = l.l2_b[b * L2..(b + 1) * L2].try_into().unwrap();
+    let l2wt: &[f32; L1 * L2] = l.l2_wt[b * L1 * L2..(b + 1) * L1 * L2].try_into().unwrap();
+    let l3w: &[f32; L2] = l.l3_w[b * L2..(b + 1) * L2].try_into().unwrap();
+    // SAFETY: AVX2 is enabled; every read is inside the fixed-size arrays
+    // above (L1 = 16, L2 = 32).
+    unsafe {
+        let (f0, f1) = (_mm256_setzero_ps(), _mm256_set1_ps(1.0));
+        let scale = _mm256_set1_ps(L1_SCALE);
+        let mut h1 = [0f32; L1];
+        for v in 0..L1 / 8 {
+            let zf = _mm256_cvtepi32_ps(_mm256_loadu_si256(z.as_ptr().add(8 * v) as *const __m256i));
+            let c = _mm256_add_ps(_mm256_mul_ps(zf, scale), _mm256_loadu_ps(l1b.as_ptr().add(8 * v)));
+            let c = _mm256_min_ps(_mm256_max_ps(c, f0), f1);
+            _mm256_storeu_ps(h1.as_mut_ptr().add(8 * v), _mm256_mul_ps(c, c));
+        }
+        let mut z2 = [f0; L2 / 8];
+        for (v, r) in z2.iter_mut().enumerate() {
+            *r = _mm256_loadu_ps(l2b.as_ptr().add(8 * v));
+        }
+        for (j, &hj) in h1.iter().enumerate() {
+            let row = l2wt.as_ptr().add(j * L2);
+            let hv = _mm256_set1_ps(hj);
+            for (v, r) in z2.iter_mut().enumerate() {
+                *r = _mm256_add_ps(*r, _mm256_mul_ps(hv, _mm256_loadu_ps(row.add(8 * v))));
+            }
+        }
+        let mut t = [f0; L2 / 8];
+        for v in 0..L2 / 8 {
+            let c = _mm256_min_ps(_mm256_max_ps(z2[v], f0), f1);
+            t[v] = _mm256_mul_ps(_mm256_mul_ps(c, c), _mm256_loadu_ps(l3w.as_ptr().add(8 * v)));
+        }
+        // Tree: lanes k and k + 16, then k + 8, k + 4, k + 2, k + 1.
+        let u = _mm256_add_ps(_mm256_add_ps(t[0], t[2]), _mm256_add_ps(t[1], t[3]));
+        let x = _mm_add_ps(_mm256_castps256_ps128(u), _mm256_extractf128_ps::<1>(u));
+        let x = _mm_add_ps(x, _mm_movehl_ps(x, x));
+        let x = _mm_add_ss(x, _mm_shuffle_ps::<1>(x, x));
+        ((l.l3_b[b] + _mm_cvtss_f32(x)) * SCALE as f32) as i32
+    }
+}
+
+/// L1's activation, L2 and the output.
+#[cfg(not(any(target_arch = "aarch64", all(target_arch = "x86_64", target_feature = "avx2"))))]
+#[inline(always)]
+fn layered_tail(l: &Layers, z: &[i32; L1], b: usize) -> i32 {
     let mut h1 = [0f32; L1];
     for (j, h) in h1.iter_mut().enumerate() {
         let c = (z[j] as f32 * L1_SCALE + l.l1_b[b * L1 + j]).clamp(0.0, 1.0);
@@ -583,11 +1121,16 @@ fn eval_layered<const H: usize>(l: &Layers, acc: &Accumulator, stm: usize, b: us
         let c = z2[k].clamp(0.0, 1.0);
         t[k] = c * c * w3[k];
     }
-    let mut out = l.l3_b[b];
-    for x in t {
-        out += x;
+    // Summed as a tree (halves added lane by lane), which vectorizes; the
+    // trainer's reference model (train/ironrook.py) sums in the same order.
+    let mut w = L2 / 2;
+    while w >= 1 {
+        for k in 0..w {
+            t[k] += t[k + w];
+        }
+        w /= 2;
     }
-    (out * SCALE as f32) as i32
+    ((l.l3_b[b] + t[0]) * SCALE as f32) as i32
 }
 
 /// The pieces a move takes off and puts on (castling moves two of each).
@@ -787,6 +1330,45 @@ mod tests {
     }
 
     #[test]
+    fn sparse_l1_matches_dense() {
+        // Random activations (0..127) with whole blocks zeroed, random weights.
+        let mut rng = 0x2545F4914F6CDD1Du64;
+        let mut next = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        for h in [256usize, 512, 1024] {
+            for density in [0u64, 10, 30, 70, 100] {
+                let mut s = vec![0u8; h];
+                for q in 0..h / 4 {
+                    if next() % 100 < density {
+                        for k in 0..4 {
+                            s[4 * q + k] = if next() % 3 == 0 { 0 } else { (next() % 128) as u8 };
+                        }
+                    }
+                }
+                let blocks: Vec<i8> = (0..h * L1).map(|_| (next() % 256) as u8 as i8).collect();
+                let mut want = [0i32; L1];
+                for q in 0..h / 4 {
+                    for j in 0..L1 {
+                        for k in 0..4 {
+                            want[j] += s[4 * q + k] as i32 * blocks[(q * L1 + j) * 4 + k] as i32;
+                        }
+                    }
+                }
+                let mut nz = [0u16; NZ_LEN];
+                let n = find_nnz(&s, &mut nz);
+                let expect_n = (0..h / 4).filter(|&q| s[4 * q..4 * q + 4] != [0; 4]).count();
+                assert_eq!(n, expect_n, "h {h} density {density}");
+                assert_eq!(l1_sparse(&s, &blocks, &nz[..n]), want, "sparse, h {h} density {density}");
+                assert_eq!(l1_sums(&s, &blocks, h), want, "dense, h {h} density {density}");
+            }
+        }
+    }
+
+    #[test]
     fn buckets_cover_every_piece_count() {
         assert_eq!(bucket(2, 8), 0);
         assert_eq!(bucket(32, 8), 7);
@@ -794,4 +1376,114 @@ mod tests {
         let seen: std::collections::HashSet<usize> = (2..=32).map(|n| bucket(n, 8)).collect();
         assert_eq!(seen.len(), 8);
     }
+}
+
+/// `ironrook evalbench <net> <check file>`: times each stage of the
+/// evaluation over the check file's positions (ns per evaluation).
+pub fn evalbench(net_path: &str, check_path: &str) {
+    use std::hint::black_box;
+    use std::time::Instant;
+    crate::attacks::init();
+    let net = Network::load(net_path).expect("net");
+    let text = std::fs::read_to_string(check_path).expect("check file");
+    let mut items = Vec::new();
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        let fen = line.rsplit_once(';').map_or(line, |x| x.0);
+        let pos = Position::from_fen(fen).expect("FEN");
+        let mut acc = Box::new(Accumulator::default());
+        net.refresh(&pos, &mut acc);
+        items.push((pos, acc));
+    }
+    if let (Some(_), 512) = (&net.layers, net.hidden) {
+        // How sparse the 4-input blocks would be if the hidden neurons were
+        // reordered by how often their pairwise product is non-zero.
+        const H: usize = 512;
+        let mut freq = [0usize; H / 2];
+        let mut all = Vec::new();
+        for (pos, acc) in &items {
+            let mut s = [0u8; H];
+            pairwise::<H>(acc, pos.stm, &mut s);
+            for p in 0..H / 2 {
+                freq[p] += (s[p] != 0) as usize + (s[H / 2 + p] != 0) as usize;
+            }
+            all.push(s);
+        }
+        let mut order: Vec<usize> = (0..H / 2).collect();
+        order.sort_by_key(|&p| freq[p]);
+        let blocks = |perm: &[usize]| {
+            let mut nz = 0;
+            for s in &all {
+                for half in [0, H / 2] {
+                    for q in 0..H / 8 {
+                        nz += (0..4).any(|k| s[half + perm[4 * q + k]] != 0) as usize;
+                    }
+                }
+            }
+            100.0 * nz as f64 / (all.len() * H / 4) as f64
+        };
+        let ident: Vec<usize> = (0..H / 2).collect();
+        let dead = freq.iter().filter(|&&f| f == 0).count();
+        let mut fs: Vec<f64> = freq.iter().map(|&f| f as f64 / (2 * all.len()) as f64).collect();
+        fs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "non-zero 4-blocks: {:.0}% as stored, {:.0}% sorted by activity; {} never active; activity deciles {:?}",
+            blocks(&ident),
+            blocks(&order),
+            dead,
+            (0..=10).map(|d| (100.0 * fs[(d * (fs.len() - 1)) / 10]).round() as i32).collect::<Vec<_>>()
+        );
+    }
+    // A handful of positions, so everything stays in cache as in a search
+    // (the accumulator was just updated there).
+    items.truncate(std::env::var("EVALBENCH_N").ok().and_then(|v| v.parse().ok()).unwrap_or(8));
+    let n = items.len();
+    let reps = 4_000_000 / n.max(1) + 1;
+    let time = |f: &mut dyn FnMut()| {
+        let t = Instant::now();
+        for _ in 0..reps {
+            f();
+        }
+        t.elapsed().as_nanos() as f64 / (reps * n) as f64
+    };
+    let full = time(&mut || {
+        for (pos, acc) in &items {
+            black_box(net.evaluate(black_box(acc), pos));
+        }
+    });
+    println!("{}: {} positions, full evaluation {:.1} ns", net.describe(), n, full);
+    let Some(l) = &net.layers else { return };
+    if net.hidden != 512 {
+        return;
+    }
+    const H: usize = 512;
+    let mut ss = vec![[0u8; H]; n];
+    let pw = time(&mut || {
+        for ((pos, acc), s) in items.iter().zip(ss.iter_mut()) {
+            pairwise::<H>(black_box(acc), pos.stm, s);
+            black_box(&*s);
+        }
+    });
+    let bs: Vec<usize> = items.iter().map(|(p, _)| bucket(p.occ().count_ones(), net.buckets)).collect();
+    let mut zs = vec![[0i32; L1]; n];
+    let l1t = time(&mut || {
+        for ((s, &b), z) in ss.iter().zip(&bs).zip(zs.iter_mut()) {
+            *z = l1_sums(black_box(&s[..]), &l.l1_blocks[b * H * L1..(b + 1) * H * L1], H);
+            black_box(&*z);
+        }
+    });
+    let tail = time(&mut || {
+        for (z, &b) in zs.iter().zip(&bs) {
+            black_box(layered_tail(l, black_box(z), b));
+        }
+    });
+    let nnz: usize = ss.iter().map(|s| (0..H / 4).filter(|&q| s[4 * q..4 * q + 4] != [0; 4]).count()).sum();
+    let nzb: usize = ss.iter().map(|s| s[..H].iter().filter(|&&x| x != 0).count()).sum();
+    println!(
+        "pairwise {:.1} ns, L1 {:.1} ns, L2+out {:.1} ns; non-zero: {:.0}% of 4-blocks, {:.0}% of inputs",
+        pw,
+        l1t,
+        tail,
+        100.0 * nnz as f64 / (n * H / 4) as f64,
+        100.0 * nzb as f64 / (n * H) as f64
+    );
 }

@@ -238,7 +238,9 @@ def load_layered(path):
 
 def int_eval_layered(q, batch, inputs=PLAIN):
     """The engine's version 4 evaluation, bit for bit (f32, sums in the
-    engine's order, no fused multiply-add)."""
+    engine's order, no fused multiply-add). Changed 2026-12-03: the output
+    sum is a tree; check files written before then need rewriting
+    (train/recheck.py)."""
     qw, qb = (np.asarray(x, dtype=np.int64) for x in q[:2])
     q1 = np.asarray(q[2], dtype=np.int64)
     l1_b, l2_w, l2_b, l3_w, l3_b = q[3:]
@@ -253,13 +255,18 @@ def int_eval_layered(q, batch, inputs=PLAIN):
     z1 = np.einsum("ni,nji->nj", s, q1[b])  # exact integers
     c1 = np.clip(z1.astype(np.float32) * L1_SCALE + l1_b[b], np.float32(0), np.float32(1))
     h1 = c1 * c1
-    out = l3_b[b].copy()
+    t = np.empty((n, L2), dtype=np.float32)
     for k in range(L2):
         z = l2_b[b, k].copy()
         for j in range(L1):
             z = z + h1[:, j] * l2_w[b, k, j]
         c = np.clip(z, np.float32(0), np.float32(1))
-        out = out + (c * c) * l3_w[b, k]
+        t[:, k] = (c * c) * l3_w[b, k]
+    w = L2 // 2  # summed as a tree, as the engine does (halves added lane by lane)
+    while w >= 1:
+        t = t[:, :w] + t[:, w : 2 * w]
+        w //= 2
+    out = l3_b[b] + t[:, 0]
     return np.trunc(out * np.float32(SCALE)).astype(np.int64)
 
 
