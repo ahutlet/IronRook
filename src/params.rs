@@ -42,6 +42,10 @@ params! {
     // best-move stability x instability x an effort factor that only cuts.
     // Replaces the time plan above and the per-depth factors below (testing).
     TmSf = "TmStockfish", 0, 0, 1;
+    // Tcheran 11.0: the hard limit is a share of the whole clock
+    // (TmHardClockPct, 50%) instead of a multiple of the planned time
+    // (+22 STC / +12 LTC there). Testing.
+    TmHardClock = "TmHardClock", 0, 0, 1;
     TtPv = "TtPvReduction", 0, 0, 3;
     // Deeper/shallower re-search: +25.9 [+9.5, +42.5] after 644 games at 8+0.08, on.
     LmrDeeper = "LmrDeeperShallower", 1, 0, 1;
@@ -140,6 +144,7 @@ params! {
     TmSoftPct = "TmSoftPct", 60, 30, 120;
     TmHardMult = "TmHardPct", 300, 150, 600;
     TmHardMaxPct = "TmHardMaxPct", 40, 20, 70;
+    TmHardClockPct = "TmHardClockPct", 50, 20, 80;
     TmMtgInc = "TmMovesToGoInc", 20, 10, 50;
     TmMtgNoInc = "TmMovesToGo", 40, 20, 60;
     TmIncPct = "TmIncPct", 75, 40, 100;

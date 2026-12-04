@@ -25,6 +25,32 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ironrook  # noqa: E402
 
 
+class _Grouped(torch.autograd.Function):
+    """y[rows of bucket b] = x[rows] @ wt[b], rows sorted by bucket. The
+    weight gradient is built in one piece (autograd through 16 slices would
+    allocate the whole table 16 times per step). No gradient for x (data)."""
+
+    @staticmethod
+    def forward(ctx, xs, wt, counts):
+        ctx.save_for_backward(xs)
+        ctx.counts = counts
+        out, s = [], 0
+        for b, c in enumerate(counts):
+            if c:
+                out.append(xs[s : s + c] @ wt[b])
+                s += c
+        return torch.cat(out)
+
+    @staticmethod
+    def backward(ctx, dy):
+        (xs,) = ctx.saved_tensors
+        gw, s = [], 0
+        for c in ctx.counts:
+            gw.append(xs[s : s + c].t() @ dy[s : s + c] if c else dy.new_zeros(xs.shape[1], dy.shape[1]))
+            s += c
+        return None, torch.stack(gw), None
+
+
 class Net(torch.nn.Module):
     """With king buckets, a shared "factor" weight set (one 768-input layer
     every bucket adds) lets the buckets learn from each other's positions;
@@ -50,6 +76,15 @@ class Net(torch.nn.Module):
             self.out = torch.nn.Linear(2 * hidden, buckets)
 
     def transform(self, x):
+        if isinstance(x, tuple):
+            # King buckets (see to_device): 768 inputs per position and the
+            # rows grouped by bucket, so each group multiplies only its own
+            # bucket's weights - the cost of a plain net instead of 16x.
+            x, perm, inv, counts = x
+            w = self.ft.weight.view(self.hidden, self.inputs.k, ironrook.INPUTS)
+            if self.fact is not None:
+                w = w + self.fact.weight.unsqueeze(1)  # the factoriser, folded in
+            return _Grouped.apply(x[perm], w.permute(1, 2, 0), counts)[inv] + self.ft.bias
         y = self.ft(x)
         if self.fact is not None:
             y = y + self.fact(x.view(x.shape[0], self.inputs.k, ironrook.INPUTS).sum(dim=1))
@@ -118,14 +153,31 @@ def prepare(batch, wdl, n_buckets, inputs):
     return rows, f_us, f_them, ironrook.targets(batch, wdl), ironrook.buckets(batch, n_buckets), len(batch), inputs.size
 
 
-def to_device(prepared, device):
+def to_device(prepared, device, dense=False):
+    """Dense 0/1 inputs on the device. With king buckets (unless `dense`),
+    each side is (768 inputs, rows sorted by king bucket, the inverse order,
+    rows per bucket) for Net.transform: every feature of one perspective has
+    the same king, so a position uses one bucket's 768 weights."""
     rows, f_us, f_them, target, bucket, n, size = prepared
     r = torch.from_numpy(rows).to(device).long()
-    x_us = torch.zeros(n, size, device=device)
-    x_them = torch.zeros(n, size, device=device)
-    x_us[r, torch.from_numpy(f_us).to(device).long()] = 1.0
-    x_them[r, torch.from_numpy(f_them).to(device).long()] = 1.0
-    return x_us, x_them, torch.from_numpy(target).to(device), torch.from_numpy(bucket).to(device).long()
+    k = size // ironrook.INPUTS
+
+    def side(f):
+        if k == 1 or dense:
+            x = torch.zeros(n, size, device=device)
+            x[r, torch.from_numpy(f).to(device).long()] = 1.0
+            return x
+        kb = np.zeros(n, np.int64)
+        kb[rows] = f // ironrook.INPUTS
+        x = torch.zeros(n, ironrook.INPUTS, device=device)
+        x[r, torch.from_numpy(f % ironrook.INPUTS).to(device).long()] = 1.0
+        perm = np.argsort(kb, kind="stable")
+        inv = np.empty(n, np.int64)
+        inv[perm] = np.arange(n)
+        counts = np.bincount(kb, minlength=k).tolist()
+        return x, torch.from_numpy(perm).to(device), torch.from_numpy(inv).to(device), counts
+
+    return side(f_us), side(f_them), torch.from_numpy(target).to(device), torch.from_numpy(bucket).to(device).long()
 
 
 class Pool:
@@ -214,6 +266,9 @@ def main():
     ap.add_argument("--final-lr", type=float, default=1e-5)
     ap.add_argument("--wdl", type=float, default=0.25, help="share of the target taken from the game result")
     ap.add_argument("--val", type=int, default=200_000)
+    ap.add_argument("--val-file", default="",
+                    help="validation positions from this file (e.g. unpackall's val.bin: whole games, never in "
+                         "training) instead of the tail of the last data file")
     ap.add_argument("--limit", type=int, default=0, help="use only the first N positions of each file")
     ap.add_argument("--device", default="auto")
     ap.add_argument("--loaders", type=int, default=2, help="loader threads (ignored with --workers)")
@@ -227,10 +282,12 @@ def main():
     args = ap.parse_args()
 
     os.makedirs(args.out, exist_ok=True)
-    pool = Pool(args.data, args.val, args.limit)
+    # With --val-file nothing is held back from the data files.
+    tail_val = 0 if args.val_file else args.val
+    pool = Pool(args.data, tail_val, args.limit)
     n_train = pool.n
     assert n_train > args.batch, f"only {n_train} training positions"
-    val = pool.val
+    val = np.array(ironrook.load(args.val_file)[: args.val]) if args.val_file else pool.val
     steps_per_epoch = max(1, (args.epoch_positions or n_train) // args.batch)
     total_steps = steps_per_epoch * args.epochs
     device = pick_device(args.device)
@@ -262,7 +319,11 @@ def main():
         start_epoch = ck["epoch"] + 1
         print(f"resumed from {last}: epoch {ck['epoch']} done", flush=True)
 
-    val_dev = [to_device(prepare(val[i : i + 65536], args.wdl, args.buckets, inputs), device) for i in range(0, len(val), 65536)]
+    # Validation is prepared batch by batch: dense inputs for all of it at once
+    # would need 200,000 x 12,288 x 2 floats (18 GiB) with 16 king buckets.
+    VAL_BATCH = 16384
+    val_batches = lambda: (to_device(prepare(val[i : i + VAL_BATCH], args.wdl, args.buckets, inputs), device)
+                           for i in range(0, len(val), VAL_BATCH))
 
     # A pairwise product is non-zero in the engine when (255a)(255b) >> 9 >= 1.
     nz_min = 512.0 / (255 * 255)
@@ -272,7 +333,7 @@ def main():
         model.eval()
         tot, cnt, nzb, nzi, blocks = 0.0, 0, 0.0, 0.0, 0
         with torch.no_grad():
-            for x_us, x_them, t, bk in val_dev:
+            for x_us, x_them, t, bk in val_batches():
                 p = torch.sigmoid(model(x_us, x_them, bk))
                 tot += float(((p - t) ** 2).sum())
                 cnt += len(t)
@@ -291,7 +352,7 @@ def main():
         q = ctx.Queue(maxsize=4 * args.workers)
         stop = ctx.Event()
         threads = [
-            ctx.Process(target=worker, args=(args.data, args.val, args.limit, args.batch, args.wdl, args.buckets, args.inputs,
+            ctx.Process(target=worker, args=(args.data, tail_val, args.limit, args.batch, args.wdl, args.buckets, args.inputs,
                                              args.seed * 1000 + i, q, stop), daemon=True)
             for i in range(args.workers)
         ]

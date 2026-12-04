@@ -249,6 +249,13 @@ impl Engine {
                     }
                 }
             }
+            "syzygypath" => {
+                let v = value.trim();
+                if !v.is_empty() && v != "<empty>" {
+                    let (n, maxp) = crate::tb::init(v);
+                    println!("info string tablebases: {n} tables, up to {maxp} pieces");
+                }
+            }
             "evalfile" => match crate::nnue::load_current(value.trim()) {
                 Ok(()) => println!(
                     "info string eval: {}",
@@ -289,6 +296,7 @@ impl Engine {
                 let default_net = if crate::nnue::has_embedded() { "<embedded>" } else { "none" };
                 println!("option name EvalFile type string default {default_net}");
                 println!("option name BookFile type string default <empty>");
+                println!("option name SyzygyPath type string default <empty>");
                 println!("uciok");
             }
             "isready" => println!("readyok"),

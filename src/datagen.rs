@@ -184,6 +184,43 @@ impl GameData {
         out
     }
 
+    /// The training records with tablebase labels (after `tb::init`): once
+    /// the game reaches a position the tables cover, its result for every
+    /// earlier position is the tables' verdict there (self-play often draws
+    /// won endings), and each covered position gets its own verdict. Returns
+    /// the records, whether the game's result changed, and how many records'
+    /// labels differ from the played result.
+    pub fn records_tb(&self) -> (Vec<u8>, bool, usize) {
+        let maxp = crate::tb::max_pieces();
+        let covered = |p: &Position| p.castling == 0 && p.occ().count_ones() as usize <= maxp;
+        let mut entry = None;
+        let mut pos = self.start.clone();
+        for &(m, _) in &self.moves {
+            if covered(&pos) {
+                entry = tb_result(&pos);
+                if entry.is_some() {
+                    break;
+                }
+            }
+            pos.make(m);
+        }
+        let base = entry.unwrap_or(self.result);
+        let mut out = Vec::with_capacity(self.positions() * RECORD_SIZE);
+        let mut changed = 0;
+        let mut pos = self.start.clone();
+        for &(m, score) in &self.moves {
+            if score != SKIP {
+                let label = if covered(&pos) { tb_result(&pos).unwrap_or(base) } else { base };
+                changed += (label != self.result) as usize;
+                let mut rec = pack(&pos, score, m);
+                set_result(&mut rec, label);
+                out.extend_from_slice(&rec);
+            }
+            pos.make(m);
+        }
+        (out, base != self.result, changed)
+    }
+
     pub fn compact(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(GAME_HEADER + 4 * self.moves.len());
         let mut head = pack(&self.start, 0, Move::NULL);
@@ -623,6 +660,102 @@ pub fn unpack_file(input: &str, output: &str) {
         written,
         bytes.len() as f64 / (written / RECORD_SIZE).max(1) as f64
     );
+}
+
+/// Tablebase verdict as a game result from white's view (0, 1, 2); wins
+/// and losses the fifty-move rule turns into draws count as draws.
+fn tb_result(pos: &Position) -> Option<u8> {
+    let v = crate::tb::probe_wdl(pos)?;
+    let r = if v >= 2 { 2 } else if v <= -2 { 0 } else { 1 };
+    Some(if pos.stm == WHITE { r } else { 2 - r })
+}
+
+/// A game's identity: 128 bits from two keyed hashes of its compact bytes
+/// (moves, scores and result), the same on every run and machine.
+fn game_id(compact: &[u8]) -> u128 {
+    use std::hash::{Hash, Hasher};
+    let mut a = std::collections::hash_map::DefaultHasher::new();
+    let mut b = std::collections::hash_map::DefaultHasher::new();
+    0x5bd1_e995u32.hash(&mut a);
+    0x2718_2818u32.hash(&mut b);
+    compact.hash(&mut a);
+    compact.hash(&mut b);
+    ((a.finish() as u128) << 64) | b.finish() as u128
+}
+
+/// `ironrook unpackall <out dir> <validation games per million> <games files...>`:
+/// unpacks several games files together, dropping every game that already
+/// appeared in any earlier file (generators on different machines repeat
+/// games: 5% of G0's data), and puts each game in training or validation by
+/// its hash, so a game is never in both and every run sees the same held-out
+/// games. Writes `<out dir>/<name>.bin` per input and `<out dir>/val.bin`.
+/// With `tb` (Syzygy WDL directories), labels come from the tablebases once a
+/// game reaches them (`GameData::records_tb`).
+pub fn unpack_all(out_dir: &str, val_ppm: u64, tb: Option<&str>, inputs: &[String]) {
+    crate::attacks::init();
+    if let Some(dirs) = tb {
+        let (n, maxp) = crate::tb::init(dirs);
+        assert!(n > 0, "no tablebases in {dirs}");
+        println!("tablebase labels: {n} tables, up to {maxp} pieces");
+    }
+    let (mut tb_games, mut tb_records) = (0usize, 0usize);
+    std::fs::create_dir_all(out_dir).expect("create output directory");
+    let mut seen: std::collections::HashSet<u128> = std::collections::HashSet::new();
+    let val_tmp = format!("{out_dir}/val.bin.part");
+    let mut val = std::io::BufWriter::new(std::fs::File::create(&val_tmp).expect("create val.bin"));
+    let (mut val_games, mut val_pos, mut all_dups, mut all_games, mut all_pos) = (0usize, 0usize, 0usize, 0usize, 0usize);
+    for input in inputs {
+        let bytes = std::fs::read(input).expect("read games file");
+        let games = GameData::parse_all(&bytes);
+        let stem = std::path::Path::new(input).file_stem().and_then(|s| s.to_str()).expect("input name").to_string();
+        let tmp = format!("{out_dir}/{stem}.bin.part");
+        let mut out = std::io::BufWriter::new(std::fs::File::create(&tmp).expect("create output"));
+        let (mut dups, mut kept, mut pos, mut to_val) = (0usize, 0usize, 0usize, 0usize);
+        for g in &games {
+            let id = game_id(&g.compact());
+            if !seen.insert(id) {
+                dups += 1;
+                continue;
+            }
+            let r = if tb.is_some() {
+                let (r, changed, n) = g.records_tb();
+                tb_games += changed as usize;
+                tb_records += n;
+                r
+            } else {
+                g.records()
+            };
+            if (id as u64) % 1_000_000 < val_ppm {
+                val.write_all(&r).expect("write val.bin");
+                to_val += 1;
+                val_pos += r.len() / RECORD_SIZE;
+            } else {
+                out.write_all(&r).expect("write records");
+                kept += 1;
+                pos += r.len() / RECORD_SIZE;
+            }
+        }
+        out.flush().expect("flush records");
+        drop(out);
+        std::fs::rename(&tmp, format!("{out_dir}/{stem}.bin")).expect("rename output");
+        println!(
+            "{input}: {} games, {dups} duplicates of earlier games dropped, {to_val} to validation, {kept} games / {pos} positions to {out_dir}/{stem}.bin",
+            games.len()
+        );
+        all_dups += dups;
+        all_games += kept;
+        all_pos += pos;
+        val_games += to_val;
+    }
+    val.flush().expect("flush val.bin");
+    drop(val);
+    std::fs::rename(&val_tmp, format!("{out_dir}/val.bin")).expect("rename val.bin");
+    println!(
+        "total: {all_games} training games ({all_pos} positions), {val_games} validation games ({val_pos} positions), {all_dups} duplicates dropped"
+    );
+    if tb.is_some() {
+        println!("tablebases changed the result of {tb_games} games and the label of {tb_records} positions");
+    }
 }
 
 #[cfg(test)]

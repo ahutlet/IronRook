@@ -22,7 +22,16 @@ use std::time::Instant;
 pub const MAX_PLY: usize = 128;
 pub const INF: i32 = 32_001;
 pub const MATE: i32 = 32_000;
-pub const MATE_BOUND: i32 = MATE - MAX_PLY as i32;
+/// Mates within MAX_PLY score at or beyond this.
+pub const MATE_IN_MAX: i32 = MATE - MAX_PLY as i32;
+/// A tablebase win `ply` plies from the root scores TB_WIN - ply: below every mate.
+pub const TB_WIN: i32 = MATE_IN_MAX - 1;
+/// Decisive scores (mates and tablebase wins/losses) lie at or beyond this and
+/// evaluations stay inside it: every "is this an ordinary score" check uses
+/// it, so a tablebase win never feeds correction history, fail-high
+/// averaging or reverse futility (it did at first: -10.3 Elo), and the
+/// transposition table adjusts it by ply like a mate.
+pub const MATE_BOUND: i32 = TB_WIN - MAX_PLY as i32;
 
 pub const SEE_VALUE: [i32; 6] = [100, 300, 300, 500, 900, 0];
 
@@ -332,10 +341,15 @@ fn score_from_tt(s: i32, ply: usize) -> i32 {
 }
 
 pub fn format_score(s: i32) -> String {
-    if s >= MATE_BOUND {
+    if s >= MATE_IN_MAX {
         format!("mate {}", (MATE - s + 1) / 2)
-    } else if s <= -MATE_BOUND {
+    } else if s <= -MATE_IN_MAX {
         format!("mate {}", -(MATE + s) / 2)
+    } else if s >= MATE_BOUND {
+        // A tablebase win, as Stockfish shows it: 200 pawns less the distance.
+        format!("cp {}", 20_000 - (TB_WIN - s))
+    } else if s <= -MATE_BOUND {
+        format!("cp {}", -20_000 + (TB_WIN + s))
     } else {
         format!("cp {s}")
     }
@@ -717,7 +731,12 @@ impl Searcher {
                 avail / mtg + if reserve { limits.inc * 2 / 4 } else { limits.inc * get(P::TmIncPct) as u64 / 100 }
             }
             .max(1);
-            self.hard_ms = (base * get(P::TmHardMult) as u64 / 100).min(avail * get(P::TmHardMaxPct) as u64 / 100).max(1);
+            self.hard_ms = if get(P::TmHardClock) != 0 {
+                avail * get(P::TmHardClockPct) as u64 / 100
+            } else {
+                (base * get(P::TmHardMult) as u64 / 100).min(avail * get(P::TmHardMaxPct) as u64 / 100)
+            }
+            .max(1);
             self.soft_ms = (base * get(P::TmSoftPct) as u64 / 100).min(self.hard_ms);
         }
     }
@@ -1346,6 +1365,39 @@ impl Searcher {
             }
         }
 
+        // Tablebases (SyzygyPath): right after a capture or pawn move with few
+        // enough pieces, the result with best play is known. A win or loss
+        // only bounds the score (a quicker one is better), so it cuts only
+        // when the bound allows. Not stored in the table (no eval to store).
+        // On a principal-variation node (open window) it bounds the node's
+        // final score instead, as in Stockfish: otherwise the search there
+        // ignored the tables entirely.
+        let (mut tb_floor, mut tb_ceiling) = (-INF, INF);
+        if !root
+            && excluded.is_null()
+            && pos.halfmove == 0
+            && pos.castling == 0
+            && pos.occ().count_ones() as usize <= crate::tb::max_pieces()
+        {
+            if let Some(wdl) = crate::tb::probe_wdl(pos) {
+                let (score, bound) = match wdl {
+                    2 => (TB_WIN - ply as i32, BOUND_LOWER),
+                    -2 => (-TB_WIN + ply as i32, BOUND_UPPER),
+                    w => (self.draw_score(pos) + w, BOUND_EXACT),
+                };
+                if bound == BOUND_EXACT || (bound == BOUND_LOWER && score >= beta) || (bound == BOUND_UPPER && score <= alpha) {
+                    return score;
+                }
+                if pv_node {
+                    if bound == BOUND_LOWER {
+                        tb_floor = score;
+                    } else {
+                        tb_ceiling = score;
+                    }
+                }
+            }
+        }
+
         let (raw_eval, static_eval) = if in_check {
             (-INF, -INF)
         } else if !excluded.is_null() {
@@ -1705,6 +1757,7 @@ impl Searcher {
         if get(P::FhBlend) != 0 && !root && best_score >= beta && best_score.abs() < MATE_BOUND && beta.abs() < MATE_BOUND {
             best_score = (best_score * depth + beta) / (depth + 1);
         }
+        best_score = best_score.max(tb_floor).min(tb_ceiling);
         if excluded.is_null() {
             let bound = if best_score >= beta {
                 BOUND_LOWER

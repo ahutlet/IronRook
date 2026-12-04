@@ -11,6 +11,7 @@ pub mod nnue;
 pub mod params;
 pub mod position;
 pub mod search;
+pub mod tb;
 pub mod tt;
 pub mod types;
 pub mod uci;

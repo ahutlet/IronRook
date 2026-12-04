@@ -24,6 +24,20 @@ fn main() {
             args.get(2).expect("unpack <games file> <records file>"),
             args.get(3).expect("unpack <games file> <records file>"),
         ),
+        Some("unpackall") => {
+            let usage = "unpackall <out dir> <validation games per million> [tb=<syzygy dirs>] <games files...>";
+            let tb = args.get(4).and_then(|a| a.strip_prefix("tb="));
+            ironrook::datagen::unpack_all(
+                args.get(2).expect(usage),
+                args.get(3).and_then(|v| v.parse().ok()).expect(usage),
+                tb,
+                &args[4 + tb.is_some() as usize..],
+            )
+        }
+        Some("tbprobe") => ironrook::tb::tbprobe_cmd(
+            args.get(2).expect("tbprobe <tablebase dirs> [FEN file]"),
+            args.get(3).map(String::as_str),
+        ),
         Some("genbook") => ironrook::datagen::genbook(&args[2..]),
         Some("makebook") => ironrook::book::make_book(&args[2..]),
         Some("evalbench") => ironrook::nnue::evalbench(
