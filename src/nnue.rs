@@ -95,9 +95,11 @@ impl Default for RefreshCache {
 
 pub const L1: usize = 16;
 /// Nets whose L1 input has fewer non-zero 4-input blocks than this share
-/// use the sparse L1 (the list of non-zero blocks costs about as much as it
-/// saves above ~75%, as other engines found too).
-const SPARSE_BELOW: f64 = 0.75;
+/// use the sparse L1. Measured 2026-12-04 with G0-512LS2 (60% non-zero):
+/// sparse 160 vs dense 147 ns on x86, 132 vs 96 ns on the M4, so our dense
+/// kernels win down to well below that; the sparse path is for nets trained
+/// much sparser (Avalanche's sparse net: 24%).
+const SPARSE_BELOW: f64 = 0.40;
 /// Room for the non-zero block list: every block, plus slack for the
 /// 4- or 8-entry stores that may run past the end.
 const NZ_LEN: usize = MAX_HIDDEN / 4 + 8;

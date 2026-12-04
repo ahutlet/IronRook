@@ -130,6 +130,30 @@ impl Shared {
     }
 }
 
+/// Stockfish time management's state between the moves of one game.
+#[derive(Clone, Copy, Debug)]
+struct SfTm {
+    /// `originalTimeAdjust`: set on the game's first timed search.
+    adjust: f64,
+    /// The previous search's best score and its average over iterations.
+    prev_score: Option<i32>,
+    prev_avg: Option<i32>,
+    prev_time_reduction: f64,
+    /// New best moves at the root during the current iteration.
+    best_changes: f64,
+}
+
+impl Default for SfTm {
+    fn default() -> Self {
+        SfTm { adjust: -1.0, prev_score: None, prev_avg: None, prev_time_reduction: 0.85, best_changes: 0.0 }
+    }
+}
+
+/// Linear interpolation through (x0, y0) and (x1, y1), extended past them.
+fn interpolate(x: f64, x0: f64, x1: f64, y0: f64, y1: f64) -> f64 {
+    y0 + (x - x0) * (y1 - y0) / (x1 - x0)
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Limits {
     pub depth: Option<i32>,
@@ -146,6 +170,12 @@ pub struct Limits {
     /// Searching on the opponent's time: no clock until `ponderhit`.
     pub ponder: bool,
     pub move_overhead: u64,
+    /// The opponent's clock, ms (Stockfish time management: less time when behind).
+    pub opp_time: Option<u64>,
+    /// Half-moves played since the game started (Stockfish's share grows with it).
+    pub game_ply: u32,
+    /// The UCI Ponder option is on (Stockfish adds 25% to the planned time).
+    pub ponder_option: bool,
     /// How much (cp) the side to move at the root dislikes a draw.
     pub contempt: i32,
     /// Number of best lines to report (UCI MultiPV; 0 or 1 = just the best).
@@ -257,6 +287,8 @@ pub struct Searcher {
     start: Instant,
     soft_ms: u64,
     hard_ms: u64,
+    /// Stockfish time management's state carried between moves of a game.
+    sf: SfTm,
     node_limit: u64,
     root_depth: i32,
     stopped: bool,
@@ -590,6 +622,7 @@ impl Searcher {
             start: Instant::now(),
             soft_ms: u64::MAX,
             hard_ms: u64::MAX,
+            sf: SfTm::default(),
             node_limit: u64::MAX,
             root_depth: 0,
             stopped: false,
@@ -612,6 +645,7 @@ impl Searcher {
         self.corr_np.iter_mut().for_each(|v| *v = 0);
         self.corr_cont.iter_mut().for_each(|v| *v = 0);
         self.killers = [[Move::NULL; 2]; MAX_PLY + 2];
+        self.sf = SfTm::default();
     }
 
     fn set_time(&mut self, limits: &Limits) {
@@ -626,6 +660,34 @@ impl Searcher {
             let t = mt.saturating_sub(overhead).max(1);
             self.soft_ms = t;
             self.hard_ms = t;
+        } else if let (Some(time), true, None) = (limits.time, get(P::TmSf) != 0, limits.movestogo) {
+            // Stockfish's TimeManagement::init (sudden death / increment).
+            let t = time as f64;
+            let mut mtg = 50.0;
+            if t < 1000.0 {
+                mtg = (t * 0.05).floor().max(1.0);
+            }
+            let left = (t + limits.inc as f64 * (mtg - 1.0) - overhead as f64 * (2.0 + mtg)).max(1.0);
+            if self.sf.adjust < 0.0 {
+                self.sf.adjust = 0.3272 * left.log10() - 0.4141;
+            }
+            let log_sec = (t / 1000.0).max(0.001).log10();
+            let opt_c = (0.0029869 + 0.00033554 * log_sec).min(0.004905);
+            let max_c = (3.3744 + 3.0608 * log_sec).max(3.1441);
+            let ply = limits.game_ply as f64;
+            let mut opt_scale = (0.012112 + (ply + 3.22713).powf(0.46866) * opt_c).min(0.19404 * t / left) * self.sf.adjust;
+            let max_scale = (max_c + ply / 12.352).min(6.873);
+            if let Some(opp) = limits.opp_time {
+                let adv = (t - opp as f64) / (1.0 + t + opp as f64);
+                opt_scale *= 1.0 + 0.9 * adv.min(0.0);
+            }
+            let mut opt = (opt_scale * left).max(1.0);
+            let max = opt.max((0.8097 * t - overhead as f64).min(max_scale * opt));
+            if limits.ponder_option {
+                opt += opt / 4.0;
+            }
+            self.soft_ms = opt as u64;
+            self.hard_ms = (max as u64).max(1);
         } else if let Some(time) = limits.time {
             let avail = time.saturating_sub(overhead).max(1);
             // Without an increment the clock must last the whole game: plan
@@ -773,6 +835,15 @@ impl Searcher {
         let mut stability = 0usize;
         let mut score_steady = 0usize;
         let mut prev_score = 0;
+        // Stockfish time management: per-search state.
+        let sf_on = get(P::TmSf) != 0 && limits.time.is_some() && limits.movestogo.is_none() && self.is_main;
+        let mut sf_iter = [self.sf.prev_score.unwrap_or(0); 4];
+        let mut sf_idx = 0usize;
+        let mut sf_avg: Option<i32> = None;
+        let (mut sf_last_best, mut sf_last_best_depth) = (Move::NULL, 0);
+        let mut sf_tot_changes = 0.0f64;
+        let mut sf_time_reduction = 1.0f64;
+        self.sf.best_changes = 0.0;
 
         // MultiPV: after the best line, search again without the moves already
         // shown (main thread only; helpers keep searching the best line).
@@ -847,6 +918,50 @@ impl Searcher {
                     pv.join(" ")
                 );
             }
+            if sf_on {
+                // Stockfish's per-depth decision (search.cpp, iterative_deepening).
+                // Scores: our centipawns x 2.08 ~ Stockfish's internal units.
+                let k = 2.08;
+                sf_avg = Some(sf_avg.map_or(score, |a| (score + a) / 2));
+                if result.best != sf_last_best {
+                    sf_last_best = result.best;
+                    sf_last_best_depth = depth;
+                }
+                let falling = match self.sf.prev_avg {
+                    Some(pa) => ((11.48 + 2.30 * k * (pa - score) as f64 + 1.1 * k * (sf_iter[sf_idx] - score) as f64) / 100.0)
+                        .clamp(0.576, 1.728),
+                    None => 1.728, // the first move of a game: no previous score
+                };
+                sf_time_reduction = interpolate((depth - sf_last_best_depth) as f64, 4.96, 18.79, 0.639, 1.712).clamp(0.629, 1.544);
+                let reduction = (1.468 + self.sf.prev_time_reduction) / (2.284 * sf_time_reduction);
+                sf_tot_changes = sf_tot_changes / 2.0 + self.sf.best_changes;
+                self.sf.best_changes = 0.0;
+                let instability = 1.077 + 2.229 * sf_tot_changes;
+                let effort = if self.nodes > 0 {
+                    self.root_nodes[result.best.from() * 64 + result.best.to()] as f64 * 100_000.0 / self.nodes as f64
+                } else {
+                    0.0
+                };
+                let high_effort = interpolate(effort, 75_800.0, 104_510.0, 0.969, 0.714).clamp(0.693, 0.838);
+                let mut total = self.soft_ms as f64 * falling * reduction * instability * high_effort;
+                if root_moves.len() == 1 {
+                    total = total.min(500.0);
+                }
+                sf_iter[sf_idx] = score;
+                sf_idx = (sf_idx + 1) & 3;
+                self.check_ponderhit(shared);
+                if shared.stop.load(Relaxed) {
+                    break;
+                }
+                if !self.pondering
+                    && ((self.elapsed_ms() as f64) > total.min(self.hard_ms as f64)
+                        || self.nodes >= self.node_limit
+                        || self.nodes >= limits.soft_nodes.unwrap_or(u64::MAX))
+                {
+                    break;
+                }
+                continue;
+            }
             // Time: stop earlier when the best move is stable, later when it keeps
             // changing or the score is falling.
             stability = if result.best == prev_best { stability + 1 } else { 0 };
@@ -890,6 +1005,11 @@ impl Searcher {
         shared.nodes.fetch_add(self.nodes - self.synced_nodes, Relaxed);
         self.synced_nodes = self.nodes;
         result.nodes = self.nodes;
+        if sf_on {
+            self.sf.prev_score = Some(result.score);
+            self.sf.prev_avg = sf_avg;
+            self.sf.prev_time_reduction = sf_time_reduction;
+        }
         result
     }
 
@@ -924,6 +1044,18 @@ impl Searcher {
     #[inline]
     fn draw_score(&self, pos: &Position) -> i32 {
         if pos.stm == self.root_stm { -self.contempt } else { self.contempt }
+    }
+
+    /// A quiet move can deliver checkmate on the same ply the fifty-move clock reaches 100.
+    fn fifty_move_score(&self, pos: &Position, ply: usize) -> i32 {
+        if pos.in_check() {
+            let mut evasions = MoveList::new();
+            generate_all(pos, &mut evasions);
+            if evasions.is_empty() {
+                return -MATE + ply as i32;
+            }
+        }
+        self.draw_score(pos)
     }
 
     /// Uncorrected static evaluation (NNUE when loaded, else hand-written).
@@ -1165,7 +1297,10 @@ impl Searcher {
         self.seldepth = self.seldepth.max(ply);
 
         if !root {
-            if pos.halfmove >= 100 || pos.insufficient_material() || self.is_repetition(pos) {
+            if pos.halfmove >= 100 {
+                return self.fifty_move_score(pos, ply);
+            }
+            if pos.insufficient_material() || self.is_repetition(pos) {
                 return self.draw_score(pos);
             }
             if get(P::Cuckoo) != 0 {
@@ -1522,6 +1657,9 @@ impl Searcher {
                 best_score = score;
                 if score > alpha {
                     alpha = score;
+                    if root && searched > 1 {
+                        self.sf.best_changes += 1.0; // a new best move at the root
+                    }
                     best_move = m;
                     if pv_node {
                         self.update_pv(ply, m);
@@ -1597,6 +1735,9 @@ impl Searcher {
         }
         if self.stopped {
             return 0;
+        }
+        if pos.halfmove >= 100 {
+            return self.fifty_move_score(pos, ply);
         }
         self.seldepth = self.seldepth.max(ply);
         let in_check = pos.in_check();
@@ -1788,6 +1929,16 @@ mod tests {
         let r = best("6k1/5ppp/8/8/8/8/5PPP/3R2K1 w - - 0 1", 4);
         assert_eq!(r.best.to_uci(), "d1d8");
         assert_eq!(r.score, MATE - 1);
+    }
+
+    #[test]
+    fn checkmate_takes_precedence_at_the_fifty_move_limit() {
+        for depth in [1, 5] {
+            let mate = best("7k/5K2/6Q1/8/8/8/8/8 w - - 99 1", depth);
+            assert_eq!(mate.score, MATE - 1);
+            let draw = best("7k/8/8/8/8/8/8/R3K3 w - - 99 1", depth);
+            assert_eq!(draw.score, 0);
+        }
     }
 
     #[test]
