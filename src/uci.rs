@@ -26,6 +26,14 @@ pub struct Engine {
     contempt: i32,
     /// Our rating minus the opponent's (UCI_RatingAdv), when known.
     rating_adv: Option<i32>,
+    /// The opponent's rating from UCI_Opponent ("BOT 2863 computer name", as
+    /// lichess-bot sends it; it never sends UCI_RatingAdv) and our own
+    /// (OwnRating, set in the bot's config; 0 = unknown).
+    opp_rating: Option<i32>,
+    own_rating: i32,
+    /// Contempt per 100 rating points of advantage (cp) and its cap.
+    contempt_scale: i32,
+    contempt_max: i32,
     multipv: usize,
     show_wdl: bool,
     /// The UCI Ponder option (only used by Stockfish-style time management).
@@ -52,6 +60,10 @@ impl Engine {
             move_overhead: 30,
             contempt: 0,
             rating_adv: None,
+            opp_rating: None,
+            own_rating: 0,
+            contempt_scale: 10,
+            contempt_max: 30,
             multipv: 1,
             show_wdl: false,
             ponder_option: false,
@@ -102,10 +114,17 @@ impl Engine {
         self.finish_search();
         // Against a much weaker opponent a draw is a small loss; against a much
         // stronger one, a small gain.
-        let contempt = match self.rating_adv {
-            Some(adv) => (adv / 10).clamp(-20, 30),
+        let adv = self.rating_adv.or(match (self.opp_rating, self.own_rating) {
+            (Some(opp), own) if own > 0 => Some(own - opp),
+            _ => None,
+        });
+        let contempt = match adv {
+            Some(adv) => (adv * self.contempt_scale / 100).clamp(-20, self.contempt_max),
             None => self.contempt,
         };
+        if contempt != 0 && self.pos.fullmove <= 1 {
+            println!("info string contempt {contempt} cp (rating advantage {adv:?})");
+        }
         let game_ply = 2 * (self.pos.fullmove.max(1) as u32 - 1) + (self.pos.stm == crate::types::BLACK) as u32;
         let mut limits = Limits {
             move_overhead: self.move_overhead,
@@ -224,7 +243,14 @@ impl Engine {
                 }
             }
             "uci_ratingadv" => self.rating_adv = value.trim().parse().ok(),
-            "uci_opponent" => println!("info string opponent: {}", value.trim()),
+            "uci_opponent" => {
+                // "<title or none> <rating or none> <computer|human> <name>"
+                self.opp_rating = value.split_whitespace().nth(1).and_then(|r| r.parse().ok());
+                println!("info string opponent: {} (rating {:?})", value.trim(), self.opp_rating);
+            }
+            "ownrating" => self.own_rating = value.trim().parse::<i32>().unwrap_or(0).clamp(0, 4000),
+            "contemptscale" => self.contempt_scale = value.trim().parse::<i32>().unwrap_or(10).clamp(0, 100),
+            "contemptmax" => self.contempt_max = value.trim().parse::<i32>().unwrap_or(30).clamp(0, 100),
             "threads" => {
                 if let Ok(n) = value.parse::<usize>() {
                     let n = n.clamp(1, 256);
@@ -290,6 +316,9 @@ impl Engine {
                 println!("option name Contempt type spin default 0 min -100 max 100");
                 println!("option name UCI_Opponent type string default <empty>");
                 println!("option name UCI_RatingAdv type spin default 0 min -10000 max 10000");
+                println!("option name OwnRating type spin default 0 min 0 max 4000");
+                println!("option name ContemptScale type spin default 10 min 0 max 100");
+                println!("option name ContemptMax type spin default 30 min 0 max 100");
                 for line in crate::params::uci_options() {
                     println!("{line}");
                 }

@@ -16,6 +16,16 @@ macro_rules! params {
 }
 
 params! {
+    // 2026-12-05 15:30: SPSA round 2 final (iteration 3000): +7.9 [+1.9, +14.0]
+    // at 10+0.1 over the iteration-1933 values (net B512LK16).
+    // 2026-12-05 02:30: SPSA round 2 at iteration 1933: +11.2 [+3.8, +18.6] at
+    // 8+0.08 over the iteration-1235 values (net B512LK16).
+    // 2026-12-04 18:30: SPSA round 2 at iteration 1235: +11.8 [+4.1, +19.6] at
+    // 8+0.08 over the iteration-807 values (net B512LK16).
+    // 2026-12-04: 42 values from SPSA round 2 at iteration 807 of 3000 (from
+    // round 1, G0-512L, 5+0.05): +58.1 [+38.2, +78.4] at 8+0.08 and +57.2
+    // [+38.5, +76.3] at 20+0.2 against round 1. Biggest moves: RfpDepth 4 -> 1,
+    // QsFutility 161 -> 88, QsDelta 210 -> 324, NmpMinDepth 2 -> 1.
     // 2026-12-03: 35 search values set from SPSA (2064 iterations x 60 games
     // at 5+0.05 on a 64-thread test machine; the time-management values are tested apart):
     // +167 [+134, +203] at 8+0.08 and +154 [+119, +192] at 20+0.2 against the
@@ -44,8 +54,9 @@ params! {
     TmSf = "TmStockfish", 0, 0, 1;
     // Tcheran 11.0: the hard limit is a share of the whole clock
     // (TmHardClockPct, 50%) instead of a multiple of the planned time
-    // (+22 STC / +12 LTC there). Testing.
-    TmHardClock = "TmHardClock", 0, 0, 1;
+    // (+22 STC / +12 LTC there). Ours: +10.8 [+3.6, +18.1] after 2054 games
+    // at 12+0.2 with 25 ms lag, games played out (2026-12-04): on.
+    TmHardClock = "TmHardClock", 1, 0, 1;
     TtPv = "TtPvReduction", 0, 0, 3;
     // Deeper/shallower re-search: +25.9 [+9.5, +42.5] after 644 games at 8+0.08, on.
     LmrDeeper = "LmrDeeperShallower", 1, 0, 1;
@@ -69,7 +80,7 @@ params! {
     // +25.6 [+12.9, +38.4] after 1114 games, on.
     NmpCutOnly = "NmpCutOnly", 0, 0, 1;
     QsFhAvg = "QsFailHighAvg", 1, 0, 1;
-    QsFut = "QsFutility", 161, 0, 1000;
+    QsFut = "QsFutility", 52, 0, 1000;
     QsMcp = "QsMoveCount", 3, 0, 10;
     HindExt = "HindsightExt", 1, 0, 1;
     HindRed = "HindsightRed", 0, 0, 1;
@@ -104,32 +115,32 @@ params! {
     // take ~3.7x the plan (15 s at 2+1 on Lichess).
     TmScaleMax = "TmScaleMax", 10000, 1000, 10000;
     // Margins and constants (defaults = the hand-picked values), for tuning.
-    RfpMargin = "RfpMargin", 109, 20, 200;
-    NmpBase = "NmpBase", 4, 1, 6;
-    NmpDepthDiv = "NmpDepthDiv", 256, 150, 600;
-    NmpEvalDiv = "NmpEvalDiv", 203, 80, 500;
+    RfpMargin = "RfpMargin", 121, 20, 200;
+    NmpBase = "NmpBase", 3, 1, 6;
+    NmpDepthDiv = "NmpDepthDiv", 259, 150, 600;
+    NmpEvalDiv = "NmpEvalDiv", 205, 80, 500;
     LmpBase = "LmpBase", 3, 0, 10;
-    FutBase = "FutBase", 80, 0, 300;
-    FutMult = "FutMult", 80, 30, 250;
-    HistPrune = "HistPrune", 2011, 500, 8000;
-    SeeQuiet = "SeeQuiet", 57, 10, 200;
-    SeeNoisy = "SeeNoisy", 88, 20, 300;
-    SeMargin = "SeMargin", 20, 5, 60;
-    SeDouble = "SeDouble", 20, 0, 100;
-    LmrBase = "LmrBase", 87, 0, 200;
-    LmrDiv = "LmrDiv", 229, 150, 400;
-    LmrHistDiv = "LmrHistDiv", 7363, 2000, 30000;
-    AspDelta = "AspDelta", 21, 5, 80;
-    BonusMult = "BonusMult", 145, 50, 400;
-    BonusBase = "BonusBase", 118, 0, 400;
-    BonusMax = "BonusMax", 1585, 500, 4000;
-    QsDelta = "QsDelta", 210, 50, 500;
+    FutBase = "FutBase", 67, 0, 300;
+    FutMult = "FutMult", 64, 30, 250;
+    HistPrune = "HistPrune", 2187, 500, 8000;
+    SeeQuiet = "SeeQuiet", 46, 10, 200;
+    SeeNoisy = "SeeNoisy", 83, 20, 300;
+    SeMargin = "SeMargin", 22, 5, 60;
+    SeDouble = "SeDouble", 19, 0, 100;
+    LmrBase = "LmrBase", 103, 0, 200;
+    LmrDiv = "LmrDiv", 230, 150, 400;
+    LmrHistDiv = "LmrHistDiv", 5454, 2000, 30000;
+    AspDelta = "AspDelta", 17, 5, 80;
+    BonusMult = "BonusMult", 171, 50, 400;
+    BonusBase = "BonusBase", 123, 0, 400;
+    BonusMax = "BonusMax", 1604, 500, 4000;
+    QsDelta = "QsDelta", 442, 50, 500;
     // LMR adjustments in 1/1024 ply (1024 = the old one-ply steps), for tuning.
-    LmrNonPvW = "LmrNonPvW", 1024, 0, 3072;
-    LmrImprovingW = "LmrImprovingW", 1024, 0, 3072;
-    LmrGivesCheckW = "LmrGivesCheckW", 1024, 0, 3072;
-    LmrInCheckW = "LmrInCheckW", 1024, 0, 3072;
-    LmrKillerW = "LmrKillerW", 1024, 0, 3072;
+    LmrNonPvW = "LmrNonPvW", 1129, 0, 3072;
+    LmrImprovingW = "LmrImprovingW", 1193, 0, 3072;
+    LmrGivesCheckW = "LmrGivesCheckW", 971, 0, 3072;
+    LmrInCheckW = "LmrInCheckW", 1076, 0, 3072;
+    LmrKillerW = "LmrKillerW", 1112, 0, 3072;
     // Hard-coded constants exposed for SPSA (defaults = the old values, so
     // behaviour is unchanged: the bench stays the same).
     // Time management: time per move scales with how many iterations in a
@@ -149,32 +160,32 @@ params! {
     TmMtgNoInc = "TmMovesToGo", 40, 20, 60;
     TmIncPct = "TmIncPct", 75, 40, 100;
     // Pruning and extension depths.
-    RfpDepth = "RfpDepth", 4, 1, 14;
-    RazorDepth = "RazorDepth", 3, 1, 6;
-    NmpDepth = "NmpMinDepth", 2, 1, 6;
+    RfpDepth = "RfpDepth", 2, 1, 14;
+    RazorDepth = "RazorDepth", 4, 1, 6;
+    NmpDepth = "NmpMinDepth", 1, 1, 6;
     ProbCutDepth = "ProbCutDepth", 4, 3, 10;
-    ProbCutRed = "ProbCutReduction", 4, 2, 6;
+    ProbCutRed = "ProbCutReduction", 3, 2, 6;
     IirDepth = "IirDepth", 6, 2, 8;
     IirCutDepth = "IirCutDepth", 7, 3, 12;
     FutDepth = "FutDepth", 8, 4, 14;
     HistPruneDepth = "HistPruneDepth", 5, 1, 8;
     SeeQuietDepth = "SeeQuietDepth", 8, 4, 14;
-    SeeNoisyDepth = "SeeNoisyDepth", 7, 3, 12;
-    SeDepth = "SeDepth", 8, 4, 12;
+    SeeNoisyDepth = "SeeNoisyDepth", 6, 3, 12;
+    SeDepth = "SeDepth", 6, 4, 12;
     SeTtMargin = "SeTtDepthMargin", 3, 1, 6;
-    AspGrowth = "AspGrowthPct", 54, 20, 150;
-    LmrDeeperBase = "LmrDeeperBase", 52, 10, 120;
-    LmrDeeperMult = "LmrDeeperMult", 9, 0, 30;
+    AspGrowth = "AspGrowthPct", 57, 20, 150;
+    LmrDeeperBase = "LmrDeeperBase", 54, 10, 120;
+    LmrDeeperMult = "LmrDeeperMult", 11, 0, 30;
     // Correction history: update weight cap, and how the pawn, non-pawn and
     // continuation corrections are mixed (out of 256).
-    CorrWMax = "CorrWeightMax", 17, 4, 64;
-    CorrPawnW = "CorrPawnWeight", 129, 32, 256;
-    CorrNpW = "CorrNonPawnWeight", 133, 32, 256;
-    CorrContW = "CorrContWeight", 51, 0, 192;
+    CorrWMax = "CorrWeightMax", 15, 4, 64;
+    CorrPawnW = "CorrPawnWeight", 121, 32, 256;
+    CorrNpW = "CorrNonPawnWeight", 150, 32, 256;
+    CorrContW = "CorrContWeight", 63, 0, 192;
     // History malus (for the moves that failed to cut), separate from the bonus.
-    MalusMult = "MalusMult", 161, 50, 400;
-    MalusBase = "MalusBase", 96, 0, 400;
-    MalusMax = "MalusMax", 1751, 500, 4000;
+    MalusMult = "MalusMult", 180, 50, 400;
+    MalusBase = "MalusBase", 74, 0, 400;
+    MalusMax = "MalusMax", 1983, 500, 4000;
 }
 
 #[inline(always)]
