@@ -6,6 +6,8 @@
 use crate::types::Move;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
 
+/// An entry that only carries the static eval (no score, no move).
+pub const BOUND_NONE: u8 = 0;
 pub const BOUND_LOWER: u8 = 1;
 pub const BOUND_UPPER: u8 = 2;
 pub const BOUND_EXACT: u8 = 3;

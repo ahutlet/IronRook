@@ -182,6 +182,12 @@ static LN: LazyLock<[f64; 64]> = LazyLock::new(|| {
     t
 });
 
+/// Placeholder score of a plain quiet move until `score_quiets` runs: above
+/// every bad capture (−100M and below), below every killer (89M+).
+const QUIET_PENDING: i32 = 0;
+/// Moves scored at or above this are picked before any plain quiet move.
+const ABOVE_QUIETS: i32 = 89_000_000;
+
 /// Late-move reduction for a move searched at `depth` after `searched` others
 /// (the formula; the search reads it from `Searcher::lmr_table`, filled at the
 /// start of each search because LmrBase/LmrDiv can change between searches).
@@ -248,6 +254,8 @@ pub struct Searcher {
     corr_cont: Vec<i32>,
     killers: [[Move; 2]; MAX_PLY + 2],
     evals: [i32; MAX_PLY + 2],
+    /// The net's raw eval at each ply's node (-INF in check), for `NullEvalReuse`.
+    raw_evals: [i32; MAX_PLY + 2],
     /// The late-move reduction the parent applied to the search of this ply's
     /// node (0 if none), read once on entry (hindsight extension/reduction).
     reductions: [i32; MAX_PLY + 2],
@@ -594,6 +602,7 @@ impl Searcher {
             corr_cont: vec![0; PIECE_SQ * PIECE_SQ],
             killers: [[Move::NULL; 2]; MAX_PLY + 2],
             evals: [0; MAX_PLY + 2],
+            raw_evals: [0; MAX_PLY + 2],
             reductions: [0; MAX_PLY + 2],
             cont_key: [NO_KEY; MAX_PLY + 2],
             excluded: [Move::NULL; MAX_PLY + 2],
@@ -1045,15 +1054,18 @@ impl Searcher {
 
     /// Records the move leading to `ply` (NNUE delta and continuation key).
     #[inline]
-    fn push_move(&mut self, pos: &Position, m: Move, ply: usize) {
+    fn push_move(&mut self, pos: &Position, child: &Position, m: Move, ply: usize) {
         if let Some(net) = &self.net {
             if !m.is_null() && net.needs_refresh(pos, m) {
-                // The king changed bucket or mirror half: rebuild (rare).
-                let mut child = pos.clone();
-                child.make(m);
+                // The mover's king changed bucket or mirror half: rebuild only
+                // its side (through the refresh cache) and update the other side
+                // as for any move. (Was: make the move again and rebuild both.)
+                self.nn.ensure(net, ply - 1);
                 let nn = &mut *self.nn;
-                net.refresh_cached(&child, &mut nn.cache, &mut nn.acc[ply]);
-                self.nn.ok[ply] = true;
+                let (done, rest) = nn.acc.split_at_mut(ply);
+                net.apply_sides(&done[ply - 1], &Dirty::of_move(pos, m), &mut rest[0], &[pos.stm ^ 1]);
+                net.refresh_cached_sides(child, &mut nn.cache, &mut rest[0], &[pos.stm]);
+                nn.ok[ply] = true;
             } else {
                 self.nn.dirty[ply] = if m.is_null() { Dirty::default() } else { Dirty::of_move(pos, m) };
                 self.nn.ok[ply] = false;
@@ -1160,8 +1172,12 @@ impl Searcher {
     }
 
     /// Scores list[start..] for ordering.
+    /// Scores captures, promotions and killers; plain quiet moves get
+    /// `QUIET_PENDING` until `score_quiets` (staged ordering: a cut-off by the
+    /// hash move, a capture or a killer never pays for scoring the quiets).
+    /// Quiet scores always lie between the killers and the bad captures, so
+    /// the order is exactly that of scoring everything at once.
     fn score_moves(&self, pos: &Position, list: &MoveList, scores: &mut [i32; MAX_MOVES], tt_move: Move, ply: usize, start: usize) {
-        let threats = if get(P::Threats) != 0 { Some(Threats::of(pos)) } else { None };
         for (i, m) in list.iter().enumerate().skip(start) {
             scores[i] = if m == tt_move {
                 1_000_000_000
@@ -1179,8 +1195,18 @@ impl Searcher {
             } else if m == self.killers[ply][1] {
                 89_000_000
             } else {
-                self.quiet_score(pos, m, ply) + threats.as_ref().map_or(0, |t| t.quiet_bonus(pos, m))
+                QUIET_PENDING
             };
+        }
+    }
+
+    /// The real scores of the plain quiet moves from `start` on (see `score_moves`).
+    fn score_quiets(&self, pos: &Position, list: &MoveList, scores: &mut [i32; MAX_MOVES], ply: usize, start: usize) {
+        let threats = if get(P::Threats) != 0 { Some(Threats::of(pos)) } else { None };
+        for (i, m) in list.iter().enumerate().skip(start) {
+            if scores[i] == QUIET_PENDING && !m.is_noisy() {
+                scores[i] = self.quiet_score(pos, m, ply) + threats.as_ref().map_or(0, |t| t.quiet_bonus(pos, m));
+            }
         }
     }
 
@@ -1302,10 +1328,20 @@ impl Searcher {
         } else {
             let raw = match tt {
                 Some(e) => e.eval,
-                None => self.raw_eval(pos, ply),
+                None if get(P::NullEvalReuse) != 0 && ply > 0 && self.cont_key[ply] == NO_KEY && self.raw_evals[ply - 1] != -INF => {
+                    -self.raw_evals[ply - 1] // after a null move (not stored)
+                }
+                None => {
+                    let r = self.raw_eval(pos, ply);
+                    if get(P::EvalOnlyTT) != 0 {
+                        shared.tt.store(pos.hash, Move::NULL, 0, r, 0, BOUND_NONE, pv_node);
+                    }
+                    r
+                }
             };
             (raw, self.corrected(pos, raw, ply))
         };
+        self.raw_evals[ply] = raw_eval;
         // The table's score is a better guess than the static eval when its bound allows.
         let mut eval = static_eval;
         if let Some(e) = tt {
@@ -1361,7 +1397,7 @@ impl Searcher {
                 let mut child = pos.clone();
                 child.make_null();
                 shared.tt.prefetch(child.hash);
-                self.push_move(pos, Move::NULL, ply + 1);
+                self.push_move(pos, &child, Move::NULL, ply + 1);
                 self.hashes.push(pos.hash);
                 let score = -self.negamax(&child, depth - r, ply + 1, -beta, -beta + 1, false, !cut_node, shared);
                 self.hashes.pop();
@@ -1390,7 +1426,7 @@ impl Searcher {
                     let mut child = pos.clone();
                     child.make(m);
                     shared.tt.prefetch(child.hash);
-                    self.push_move(pos, m, ply + 1);
+                    self.push_move(pos, &child, m, ply + 1);
                     self.nodes += 1;
                     self.hashes.push(pos.hash);
                     let mut v = -self.qsearch(&child, ply + 1, -pc_beta, -pc_beta + 1, shared);
@@ -1435,8 +1471,17 @@ impl Searcher {
             }
             None => false,
         };
+        // Moves still to pick that rank above the quiets (good captures,
+        // promotions, killers): once none is left, the quiets get scored.
+        let mut above_left = 0usize;
+        let mut quiets_scored = false;
         if !tt_first {
             self.score_moves(pos, &list, &mut scores, tt_move, ply, 0);
+            above_left = (0..list.len()).filter(|&j| scores[j] >= ABOVE_QUIETS).count();
+            if get(P::StagedQuiets) == 0 {
+                self.score_quiets(pos, &list, &mut scores, ply, 0);
+                quiets_scored = true;
+            }
         }
 
         let old_alpha = alpha;
@@ -1459,8 +1504,20 @@ impl Searcher {
             }
             if tt_first && i == 1 {
                 self.score_moves(pos, &list, &mut scores, tt_move, ply, 1);
+                above_left = (1..list.len()).filter(|&j| scores[j] >= ABOVE_QUIETS).count();
+                if get(P::StagedQuiets) == 0 {
+                    self.score_quiets(pos, &list, &mut scores, ply, 1);
+                    quiets_scored = true;
+                }
+            }
+            if !quiets_scored && above_left == 0 && !(tt_first && i == 0) {
+                self.score_quiets(pos, &list, &mut scores, ply, i);
+                quiets_scored = true;
             }
             let m = if tt_first && i == 0 { list.get(0) } else { pick(&mut list, &mut scores, i) };
+            if !(tt_first && i == 0) && scores[i] >= ABOVE_QUIETS {
+                above_left -= 1;
+            }
             if m == excluded || (root && self.root_excluded.contains(&m)) {
                 continue;
             }
@@ -1546,7 +1603,7 @@ impl Searcher {
             let mut child = pos.clone();
             child.make(m);
             shared.tt.prefetch(child.hash);
-            self.push_move(pos, m, ply + 1);
+            self.push_move(pos, &child, m, ply + 1);
             self.nodes += 1;
             let gives_check = child.in_check();
             if ext == 0 && gives_check && get(P::CheckExt) != 0 {
@@ -1729,7 +1786,19 @@ impl Searcher {
                 return best_score;
             }
         } else {
-            raw_eval = if let Some(e) = tt { e.eval } else { self.raw_eval(pos, ply) };
+            raw_eval = match tt {
+                Some(e) => e.eval,
+                None if get(P::NullEvalReuse) != 0 && ply > 0 && self.cont_key[ply] == NO_KEY && self.raw_evals[ply - 1] != -INF => {
+                    -self.raw_evals[ply - 1] // after a null move (not stored)
+                }
+                None => {
+                    let r = self.raw_eval(pos, ply);
+                    if get(P::EvalOnlyTT) != 0 {
+                        shared.tt.store(pos.hash, Move::NULL, 0, r, 0, BOUND_NONE, pv_node);
+                    }
+                    r
+                }
+            };
             static_eval = self.corrected(pos, raw_eval, ply);
             best_score = static_eval;
             if best_score >= beta {
@@ -1782,7 +1851,7 @@ impl Searcher {
             let mut child = pos.clone();
             child.make(m);
             shared.tt.prefetch(child.hash);
-            self.push_move(pos, m, ply + 1);
+            self.push_move(pos, &child, m, ply + 1);
             self.nodes += 1;
             searched += 1;
             let score = -self.qsearch(&child, ply + 1, -beta, -alpha, shared);

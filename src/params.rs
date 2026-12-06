@@ -41,6 +41,20 @@ params! {
     CorrNonPawn = "CorrNonPawn", 1, 0, 1;
     FiftyFade = "FiftyFade", 1, 0, 1;
     Threats = "ThreatOrdering", 1, 0, 1;
+    // Staged move ordering (2026-12-06 profile): score the plain quiet moves only
+    // when the picker reaches them (+2% nodes/s; quiets then see fresher history):
+    // +11.3 [+3.9, +18.7] at 8+0.08 after 1666 games (H1), on.
+    StagedQuiets = "StagedQuiets", 1, 0, 1;
+    // Store an eval-only hash entry right after evaluating a node that had none,
+    // so nodes that cut off before their own store (stand-pat, RFP, razoring, null
+    // move) are not evaluated again on the next visit (Stockfish does this):
+    // evaluations 78.3 -> 58.4 per 100 nodes, +5.7% nodes/s with BG1-1024, the
+    // same bench tree (2026-12-06). On.
+    EvalOnlyTT = "EvalOnlyTT", 1, 0, 1;
+    // After a null move, take the parent's raw eval negated instead of running
+    // the net (null children almost never hit the hash table; we make ~6x more
+    // null moves than Stockfish). Not stored in the table. Under test.
+    NullEvalReuse = "NullEvalReuse", 0, 0, 1;
     // Node-effort time scaling: -6 Elo [-22, +9] after 630 games at 8+0.08
     // (2026-12-01); retested 2026-12-03 at 12+0.1 with lag, games played out:
     // +9.4 [+0.5, +18.2] after 2038 games (non-regression passed), on.
