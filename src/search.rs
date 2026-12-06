@@ -182,9 +182,10 @@ static LN: LazyLock<[f64; 64]> = LazyLock::new(|| {
     t
 });
 
-/// Late-move reduction for a move searched at `depth` after `searched` others.
-#[inline]
-fn lmr(depth: i32, searched: usize) -> i32 {
+/// Late-move reduction for a move searched at `depth` after `searched` others
+/// (the formula; the search reads it from `Searcher::lmr_table`, filled at the
+/// start of each search because LmrBase/LmrDiv can change between searches).
+fn lmr_formula(depth: i32, searched: usize) -> i32 {
     let (d, m) = (depth.clamp(1, 63) as usize, searched.clamp(1, 63));
     (get(P::LmrBase) as f64 / 100.0 + LN[d] * LN[m] / (get(P::LmrDiv) as f64 / 100.0)) as i32
 }
@@ -224,6 +225,8 @@ impl NnueStack {
 
 pub struct Searcher {
     net: Option<Arc<Network>>,
+    /// `lmr_formula` for every (depth, moves searched) below 64, per search.
+    lmr_table: Box<[[i32; 64]; 64]>,
     nn: Box<NnueStack>,
     /// Butterfly history [side][from][to].
     /// [side][from attacked][to attacked][from][to] (the attacked indices are
@@ -579,6 +582,7 @@ impl Searcher {
     pub fn new() -> Searcher {
         Searcher {
             net: None,
+            lmr_table: Box::new([[0; 64]; 64]),
             nn: Box::new(NnueStack::new()),
             history: Box::new([[[[[0; 64]; 64]; 2]; 2]; 2]),
             threat_bb: [0; MAX_PLY + 2],
@@ -752,6 +756,11 @@ impl Searcher {
         false
     }
 
+    #[inline]
+    fn lmr(&self, depth: i32, searched: usize) -> i32 {
+        self.lmr_table[depth.clamp(1, 63) as usize][searched.clamp(1, 63)]
+    }
+
     fn is_repetition(&self, pos: &Position) -> bool {
         repetition(&self.hashes, self.root_index, pos.hash, pos.halfmove as usize, get(P::RepThreefold) != 0)
     }
@@ -759,6 +768,11 @@ impl Searcher {
     /// Searches `pos`; `game` holds the hashes of the positions played before it.
     pub fn go(&mut self, pos: &Position, game: &[u64], limits: &Limits, shared: &Shared) -> SearchResult {
         self.start = Instant::now();
+        for (d, row) in self.lmr_table.iter_mut().enumerate() {
+            for (m, r) in row.iter_mut().enumerate() {
+                *r = lmr_formula(d as i32, m);
+            }
+        }
         self.set_time(limits);
         self.nodes = 0;
         self.synced_nodes = 0;
@@ -1043,6 +1057,9 @@ impl Searcher {
             } else {
                 self.nn.dirty[ply] = if m.is_null() { Dirty::default() } else { Dirty::of_move(pos, m) };
                 self.nn.ok[ply] = false;
+                // Update the accumulator now, not lazily in the child: the work
+                // overlaps the child's hash-entry fetch (+5.6% nodes/s, 2026-12-06).
+                self.nn.ensure(net, ply);
             }
         }
         self.cont_key[ply] = if m.is_null() { NO_KEY } else { pos.board[m.from()] as usize * 64 + m.to() };
@@ -1342,8 +1359,9 @@ impl Searcher {
                 && eval >= beta && static_eval >= beta && pos.has_non_pawn_material(pos.stm) {
                 let r = get(P::NmpBase) + depth * 100 / get(P::NmpDepthDiv) + ((eval - beta) / get(P::NmpEvalDiv)).min(3);
                 let mut child = pos.clone();
-                self.push_move(pos, Move::NULL, ply + 1);
                 child.make_null();
+                shared.tt.prefetch(child.hash);
+                self.push_move(pos, Move::NULL, ply + 1);
                 self.hashes.push(pos.hash);
                 let score = -self.negamax(&child, depth - r, ply + 1, -beta, -beta + 1, false, !cut_node, shared);
                 self.hashes.pop();
@@ -1370,8 +1388,9 @@ impl Searcher {
                         continue;
                     }
                     let mut child = pos.clone();
-                    self.push_move(pos, m, ply + 1);
                     child.make(m);
+                    shared.tt.prefetch(child.hash);
+                    self.push_move(pos, m, ply + 1);
                     self.nodes += 1;
                     self.hashes.push(pos.hash);
                     let mut v = -self.qsearch(&child, ply + 1, -pc_beta, -pc_beta + 1, shared);
@@ -1452,7 +1471,7 @@ impl Searcher {
             if !root && best_score > -MATE_BOUND {
                 if is_quiet {
                     // Margins from the depth this move would be searched to.
-                    let pd = if get(P::LmrDepthPrune) != 0 { (depth - lmr(depth, searched)).max(0) } else { depth };
+                    let pd = if get(P::LmrDepthPrune) != 0 { (depth - self.lmr(depth, searched)).max(0) } else { depth };
                     if !skip_quiets
                         && depth <= get(P::FutDepth)
                         && (searched >= lmp_limit
@@ -1522,10 +1541,12 @@ impl Searcher {
                 }
             }
 
+            // Make the move and start fetching the child's hash entry first:
+            // push_move's bookkeeping then overlaps the memory fetch.
             let mut child = pos.clone();
-            self.push_move(pos, m, ply + 1);
             child.make(m);
             shared.tt.prefetch(child.hash);
+            self.push_move(pos, m, ply + 1);
             self.nodes += 1;
             let gives_check = child.in_check();
             if ext == 0 && gives_check && get(P::CheckExt) != 0 {
@@ -1541,7 +1562,7 @@ impl Searcher {
             } else {
                 let mut r = 0;
                 if depth >= 3 && searched >= 1 + pv_node as usize && (is_quiet || scores[i] < 0) {
-                    r = lmr(depth, searched);
+                    r = self.lmr(depth, searched);
                     // Adjustments in 1/1024 ply, summed then truncated (each
                     // weight is 1024 by default: whole plies, as before).
                     let is_killer = is_quiet && (m == self.killers[ply][0] || m == self.killers[ply][1]);
@@ -1759,8 +1780,9 @@ impl Searcher {
                 }
             }
             let mut child = pos.clone();
-            self.push_move(pos, m, ply + 1);
             child.make(m);
+            shared.tt.prefetch(child.hash);
+            self.push_move(pos, m, ply + 1);
             self.nodes += 1;
             searched += 1;
             let score = -self.qsearch(&child, ply + 1, -beta, -alpha, shared);

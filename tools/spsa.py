@@ -12,8 +12,9 @@ r_k * c_k * (wins - losses). Step sizes follow the usual schedules
 State is saved to logs/spsa-state.json after every iteration (resume by
 running the same command); touch logs/spsa.stop to stop after the current
 iteration. Tuned values only count after an SPRT against the defaults.
-Round 2 (2026-12-03): starts from round 1's values (now the defaults in
-src/params.rs); time-management values left out (self-play cannot judge them).
+Round 2 (2026-12-03): started from round 1's values; time-management values
+left out (self-play cannot judge them). Round 3 (2026-12-06, net BG1-1024):
+starts from the current defaults in src/params.rs (round 2's final values).
 Expect thousands of iterations (hours of CPU) for a real result.
 """
 
@@ -34,61 +35,61 @@ STOP = "logs/spsa.stop"
 
 # name: (start, min, max, c_end = perturbation at the end, r_end = learning rate at the end)
 PARAMS = {
-    "RfpMargin": (109, 20, 200, 8, 0.002),
-    "NmpBase": (4, 1, 6, 0.5, 0.002),
-    "NmpDepthDiv": (256, 150, 600, 25, 0.002),
-    "NmpEvalDiv": (203, 80, 500, 20, 0.002),
+    "RfpMargin": (121, 20, 200, 8, 0.002),
+    "NmpBase": (3, 1, 6, 0.5, 0.002),
+    "NmpDepthDiv": (259, 150, 600, 25, 0.002),
+    "NmpEvalDiv": (205, 80, 500, 20, 0.002),
     "LmpBase": (3, 0, 10, 1, 0.002),
-    "FutBase": (80, 0, 300, 10, 0.002),
-    "FutMult": (80, 30, 250, 10, 0.002),
-    "HistPrune": (2011, 500, 8000, 200, 0.002),
-    "SeeQuiet": (57, 10, 200, 8, 0.002),
-    "SeeNoisy": (88, 20, 300, 10, 0.002),
-    "SeMargin": (20, 5, 60, 3, 0.002),
-    "SeDouble": (20, 0, 100, 4, 0.002),
-    "LmrBase": (87, 0, 200, 8, 0.002),
-    "LmrDiv": (229, 150, 400, 12, 0.002),
-    "LmrHistDiv": (7363, 2000, 30000, 600, 0.002),
-    "AspDelta": (21, 5, 80, 3, 0.002),
-    "BonusMult": (145, 50, 400, 12, 0.002),
-    "BonusBase": (118, 0, 400, 15, 0.002),
-    "BonusMax": (1585, 500, 4000, 120, 0.002),
-    "QsDelta": (210, 50, 500, 15, 0.002),
+    "FutBase": (67, 0, 300, 10, 0.002),
+    "FutMult": (64, 30, 250, 10, 0.002),
+    "HistPrune": (2187, 500, 8000, 200, 0.002),
+    "SeeQuiet": (46, 10, 200, 8, 0.002),
+    "SeeNoisy": (83, 20, 300, 10, 0.002),
+    "SeMargin": (22, 5, 60, 3, 0.002),
+    "SeDouble": (19, 0, 100, 4, 0.002),
+    "LmrBase": (103, 0, 200, 8, 0.002),
+    "LmrDiv": (230, 150, 400, 12, 0.002),
+    "LmrHistDiv": (5454, 2000, 30000, 600, 0.002),
+    "AspDelta": (17, 5, 80, 3, 0.002),
+    "BonusMult": (171, 50, 400, 12, 0.002),
+    "BonusBase": (123, 0, 400, 15, 0.002),
+    "BonusMax": (1604, 500, 4000, 120, 0.002),
+    "QsDelta": (442, 50, 500, 15, 0.002),
     # time management (per mille / percent / moves)
     # depth limits
-    "RfpDepth": (4, 1, 14, 0.75, 0.002),
-    "RazorDepth": (3, 1, 6, 0.75, 0.002),
-    "NmpMinDepth": (2, 1, 6, 0.75, 0.002),
+    "RfpDepth": (2, 1, 14, 0.75, 0.002),
+    "RazorDepth": (4, 1, 6, 0.75, 0.002),
+    "NmpMinDepth": (1, 1, 6, 0.75, 0.002),
     "ProbCutDepth": (4, 3, 10, 0.75, 0.002),
-    "ProbCutReduction": (4, 2, 6, 0.75, 0.002),
+    "ProbCutReduction": (3, 2, 6, 0.75, 0.002),
     "IirDepth": (6, 2, 8, 0.75, 0.002),
     "IirCutDepth": (7, 3, 12, 0.75, 0.002),
     "FutDepth": (8, 4, 14, 0.75, 0.002),
     "HistPruneDepth": (5, 1, 8, 0.75, 0.002),
     "SeeQuietDepth": (8, 4, 14, 0.75, 0.002),
-    "SeeNoisyDepth": (7, 3, 12, 0.75, 0.002),
-    "SeDepth": (8, 4, 12, 0.75, 0.002),
+    "SeeNoisyDepth": (6, 3, 12, 0.75, 0.002),
+    "SeDepth": (6, 4, 12, 0.75, 0.002),
     "SeTtDepthMargin": (3, 1, 6, 0.75, 0.002),
     # search details
-    "AspGrowthPct": (54, 20, 150, 5, 0.002),
-    "LmrDeeperBase": (52, 10, 120, 5, 0.002),
-    "LmrDeeperMult": (9, 0, 30, 1.5, 0.002),
-    "CorrWeightMax": (17, 4, 64, 2, 0.002),
-    "CorrPawnWeight": (129, 32, 256, 12, 0.002),
-    "CorrNonPawnWeight": (133, 32, 256, 12, 0.002),
-    "CorrContWeight": (51, 0, 192, 8, 0.002),
-    "MalusMult": (161, 50, 400, 12, 0.002),
-    "MalusBase": (96, 0, 400, 15, 0.002),
-    "MalusMax": (1751, 500, 4000, 120, 0.002),
+    "AspGrowthPct": (57, 20, 150, 5, 0.002),
+    "LmrDeeperBase": (54, 10, 120, 5, 0.002),
+    "LmrDeeperMult": (11, 0, 30, 1.5, 0.002),
+    "CorrWeightMax": (15, 4, 64, 2, 0.002),
+    "CorrPawnWeight": (121, 32, 256, 12, 0.002),
+    "CorrNonPawnWeight": (150, 32, 256, 12, 0.002),
+    "CorrContWeight": (63, 0, 192, 8, 0.002),
+    "MalusMult": (180, 50, 400, 12, 0.002),
+    "MalusBase": (74, 0, 400, 15, 0.002),
+    "MalusMax": (1983, 500, 4000, 120, 0.002),
     # quiescence pruning (on since 2026-12-02)
-    "QsFutility": (161, 50, 500, 20, 0.002),
+    "QsFutility": (52, 50, 500, 20, 0.002),
     "QsMoveCount": (3, 1, 8, 0.75, 0.002),
     # LMR adjustments (1/1024 ply), added after the 2026-12-02 tune started
-    "LmrNonPvW": (1024, 0, 3072, 100, 0.002),
-    "LmrImprovingW": (1024, 0, 3072, 100, 0.002),
-    "LmrGivesCheckW": (1024, 0, 3072, 100, 0.002),
-    "LmrInCheckW": (1024, 0, 3072, 100, 0.002),
-    "LmrKillerW": (1024, 0, 3072, 100, 0.002),
+    "LmrNonPvW": (1129, 0, 3072, 100, 0.002),
+    "LmrImprovingW": (1193, 0, 3072, 100, 0.002),
+    "LmrGivesCheckW": (971, 0, 3072, 100, 0.002),
+    "LmrInCheckW": (1076, 0, 3072, 100, 0.002),
+    "LmrKillerW": (1112, 0, 3072, 100, 0.002),
 }
 A_FRAC, ALPHA, GAMMA = 0.1, 0.602, 0.101
 
