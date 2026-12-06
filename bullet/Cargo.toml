@@ -1,0 +1,24 @@
+[package]
+name = "ironrook-bullet"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license-file = "../LICENSE"
+description = "Trains IronRook nets with the bullet trainer (GPU: Apple Metal, CUDA or ROCm)"
+
+# Its own workspace: not part of the engine's build.
+[workspace]
+
+[dependencies]
+bullet_lib = { git = "https://github.com/jw1912/bullet", rev = "d8a6bee2654fa47c2ac826a5562d72287d703016" }
+bullet-trainer = { git = "https://github.com/jw1912/bullet", rev = "d8a6bee2654fa47c2ac826a5562d72287d703016" }
+bulletformat = "1.8.0"
+memmap2 = "0.9"
+
+[features]
+cuda = ["bullet_lib/cuda", "bullet-trainer/cuda"]
+rocm = ["bullet_lib/rocm", "bullet-trainer/rocm"]
+metal = ["bullet_lib/metal", "bullet-trainer/metal"]
+
+[profile.release]
+opt-level = 3

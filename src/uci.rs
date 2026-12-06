@@ -36,8 +36,6 @@ pub struct Engine {
     contempt_max: i32,
     multipv: usize,
     show_wdl: bool,
-    /// The UCI Ponder option (only used by Stockfish-style time management).
-    ponder_option: bool,
     /// Our own opening book (UCI option BookFile).
     book: Option<Arc<crate::book::Book>>,
 }
@@ -66,7 +64,6 @@ impl Engine {
             contempt_max: 30,
             multipv: 1,
             show_wdl: false,
-            ponder_option: false,
             book: None,
         }
     }
@@ -125,14 +122,11 @@ impl Engine {
         if contempt != 0 && self.pos.fullmove <= 1 {
             println!("info string contempt {contempt} cp (rating advantage {adv:?})");
         }
-        let game_ply = 2 * (self.pos.fullmove.max(1) as u32 - 1) + (self.pos.stm == crate::types::BLACK) as u32;
         let mut limits = Limits {
             move_overhead: self.move_overhead,
             contempt,
             multipv: self.multipv,
             show_wdl: self.show_wdl,
-            game_ply,
-            ponder_option: self.ponder_option,
             ..Default::default()
         };
         let num = |i: usize| args.get(i + 1).and_then(|s| s.parse::<i64>().ok()).map(|v| v.max(0) as u64);
@@ -141,8 +135,6 @@ impl Engine {
             match a {
                 "wtime" if white => limits.time = num(i),
                 "btime" if !white => limits.time = num(i),
-                "wtime" => limits.opp_time = num(i),
-                "btime" => limits.opp_time = num(i),
                 "winc" if white => limits.inc = num(i).unwrap_or(0),
                 "binc" if !white => limits.inc = num(i).unwrap_or(0),
                 "movestogo" => limits.movestogo = num(i).filter(|&v| v > 0),
@@ -228,9 +220,9 @@ impl Engine {
                     self.move_overhead = v;
                 }
             }
-            // Pondering is driven by `go ponder`; the option tells Stockfish-style
-            // time management to plan 25% more (time is gained on the opponent's clock).
-            "ponder" => self.ponder_option = value.trim().eq_ignore_ascii_case("true"),
+            // Pondering is driven by `go ponder` / `ponderhit`; the option only
+            // tells the GUI it may ponder.
+            "ponder" => {}
             "uci_showwdl" => self.show_wdl = value.trim().eq_ignore_ascii_case("true"),
             "multipv" => {
                 if let Ok(v) = value.parse::<usize>() {

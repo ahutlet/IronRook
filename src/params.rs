@@ -46,12 +46,6 @@ params! {
     // +9.4 [+0.5, +18.2] after 2038 games (non-regression passed), on.
     NodeTm = "NodeTimeManagement", 1, 0, 1;
     TmLag = "TimeLagPerMove", 0, 0, 1;
-    // Stockfish's time management (timeman.cpp + iterative_deepening, Dec 2026):
-    // a 50-move horizon, a share that grows with the game ply, less time when
-    // behind on the clock, +25% with Ponder, and per depth falling eval x
-    // best-move stability x instability x an effort factor that only cuts.
-    // Replaces the time plan above and the per-depth factors below (testing).
-    TmSf = "TmStockfish", 0, 0, 1;
     // Tcheran 11.0: the hard limit is a share of the whole clock
     // (TmHardClockPct, 50%) instead of a multiple of the planned time
     // (+22 STC / +12 LTC there). Ours: +10.8 [+3.6, +18.1] after 2054 games
@@ -157,7 +151,9 @@ params! {
     TmHardMaxPct = "TmHardMaxPct", 40, 20, 70;
     TmHardClockPct = "TmHardClockPct", 50, 20, 80;
     TmMtgInc = "TmMovesToGoInc", 20, 10, 50;
-    TmMtgNoInc = "TmMovesToGo", 40, 20, 60;
+    // Without increment, plan over 30 moves to go (was 40): +13.2 [+4.9, +21.6]
+    // at 30+0 (a scaled 5+0, the Dec 10 match), 1706 games; 50 lost 15.3.
+    TmMtgNoInc = "TmMovesToGo", 30, 20, 60;
     TmIncPct = "TmIncPct", 75, 40, 100;
     // Pruning and extension depths.
     RfpDepth = "RfpDepth", 2, 1, 14;

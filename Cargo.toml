@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.97"
 description = "IronRook: an alpha-beta chess engine aimed at full strength"
-license = "MIT"
+license-file = "LICENSE"
 publish = false
 
 [dependencies]

@@ -95,4 +95,4 @@ Training on its GPU: ~650,000 positions/s.
 
 ## License
 
-MIT, see [LICENSE](LICENSE).
+Proprietary, all rights reserved: see [LICENSE](LICENSE).
