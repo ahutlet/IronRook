@@ -119,3 +119,89 @@ fn impossible_positions_are_rejected() {
     assert!(Position::from_fen("8/8/3k4/8/8/8/8/4K2Q w - - 0 1").is_ok());
     assert!(Position::from_fen("8/8/8/3k4/8/8/8/4K2Q b - - 0 1").is_ok());
 }
+
+/// The en-passant square is part of the key only when a legal capture onto it
+/// exists, after a double push and in FEN import alike, so every route to a
+/// position gives one key (review 2026-12-07).
+#[test]
+fn en_passant_is_hashed_only_when_legal() {
+    ironrook::attacks::init();
+    let after = |fen: &str, mv: &str| {
+        let mut p = Position::from_fen(fen).unwrap();
+        p.make(p.parse_uci_move(mv).unwrap());
+        p
+    };
+    let key = |fen: &str| Position::from_fen(fen).unwrap().hash;
+    // Re8 pins the e5 pawn to Ke1: exd6 is illegal.
+    let p = after("k3r3/3p4/8/4P3/8/8/8/4K3 b - - 0 1", "d7d5");
+    assert_eq!(p.hash, key("k3r3/8/8/3pP3/8/8/8/4K3 w - - 0 2"));
+    assert_eq!(p.hash, key("k3r3/8/8/3pP3/8/8/8/4K3 w - d6 0 2"));
+    assert_eq!(p.to_fen(), "k3r3/8/8/3pP3/8/8/8/4K3 w - - 0 2");
+    // Rank pin: bxc6 would take both pawns off the fifth rank, exposing Ka5 to Rh5.
+    let p = after("7k/2p5/8/KP5r/8/8/8/8 b - - 0 1", "c7c5");
+    assert_eq!(p.hash, key("7k/8/8/KPp4r/8/8/8/8 w - - 0 2"));
+    // No pin: the capture is legal and the square counts.
+    let p = after("k7/3p4/8/4P3/8/8/8/4K3 b - - 0 1", "d7d5");
+    assert_ne!(p.hash, key("k7/8/8/3pP3/8/8/8/4K3 w - - 0 2"));
+    assert_eq!(p.hash, key("k7/8/8/3pP3/8/8/8/4K3 w - d6 0 2"));
+    assert_eq!(p.to_fen(), "k7/8/8/3pP3/8/8/8/4K3 w - d6 0 2");
+}
+
+/// A null move passes the turn without touching the fifty-move clock.
+#[test]
+fn null_move_keeps_the_clock() {
+    ironrook::attacks::init();
+    let mut p = Position::from_fen("4k3/8/8/8/8/8/8/R3K3 w - - 17 30").unwrap();
+    let before = p.clone();
+    p.make_null();
+    assert_eq!(p.halfmove, 17);
+    assert_ne!(p.hash, before.hash);
+}
+
+/// `is_legal` accepts exactly `generate_all`'s moves: every 16-bit code in
+/// every position of a small tree from each perft position (pins, checks,
+/// castling, en passant and promotions all occur there).
+#[test]
+fn is_legal_matches_the_generator() {
+    use ironrook::movegen::is_legal;
+    use ironrook::types::Move;
+    fn walk(pos: &Position, depth: u32, seen: &mut u64) {
+        let mut all = MoveList::new();
+        generate_all(pos, &mut all);
+        let mut legal = vec![false; 1 << 16];
+        for m in all.iter() {
+            legal[m.0 as usize] = true;
+        }
+        for code in 1..=u16::MAX {
+            assert_eq!(is_legal(pos, Move(code)), legal[code as usize], "{} move {:?}", pos.to_fen(), Move(code));
+        }
+        *seen += 1;
+        if depth > 0 {
+            for m in all.iter() {
+                let mut c = pos.clone();
+                c.make(m);
+                walk(&c, depth - 1, seen);
+            }
+        }
+    }
+    let mut seen = 0;
+    for (fen, _) in CASES {
+        walk(&Position::from_fen(fen).unwrap(), 1, &mut seen);
+    }
+    for fen in [
+        "k3r3/3p4/8/4P3/8/8/8/4K3 b - - 0 1",
+        "7k/2p5/8/KP5r/8/8/8/8 b - - 0 1",
+        "4k3/8/8/2pP4/8/8/8/4K3 w - c6 0 2",
+        "r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1",
+        "r3k2r/8/8/8/8/8/8/R3K2R b KQkq - 0 1",
+        "4k3/1P6/8/8/8/8/6p1/4K2R w K - 0 1",
+        "4k3/8/8/8/1b6/8/3P4/4K3 w - - 0 1",
+        "4k3/4r3/8/8/8/2b5/3B4/2Q1K3 w - - 0 1",
+        "4k3/4r3/8/8/8/8/4R3/4K3 w - - 0 1",
+        "3qk3/8/8/1B6/8/8/8/4K3 b - - 0 1",
+    ] {
+        walk(&Position::from_fen(fen).unwrap(), 2, &mut seen);
+    }
+    eprintln!("is_legal: {seen} positions x 65535 codes");
+    assert!(seen > 1000, "{seen} positions");
+}

@@ -124,6 +124,9 @@ fn attacked_by(pos: &Position, color: usize) -> u64 {
 const CORR_SIZE: usize = 16_384;
 const CORR_GRAIN: i32 = 256;
 const CORR_MAX: i32 = CORR_GRAIN * 96;
+/// CorrSf tables: entries per side to move, and the entry limit.
+const CSF_SIZE: usize = 65_536;
+const CSF_LIMIT: i32 = 1024;
 
 pub struct Shared {
     pub tt: TT,
@@ -477,6 +480,12 @@ pub struct Searcher {
     corr_np: Vec<i32>,
     /// Correction by the last two moves [piece-square before last][last piece-square], flat.
     corr_cont: Vec<i32>,
+    /// CorrSf tables: [stm][pawn key], [stm][minor key], [stm][colour][that colour's
+    /// non-pawn key], [earlier piece-square][last piece-square]; entries +-CSF_LIMIT.
+    csf_pawn: Vec<i16>,
+    csf_minor: Vec<i16>,
+    csf_np: Vec<i16>,
+    csf_cont: Vec<i16>,
     killers: [[Move; 2]; MAX_PLY + 2],
     evals: [i32; MAX_PLY + 2],
     /// The net's raw eval at each ply's node (-INF in check), for `NullEvalReuse`.
@@ -486,6 +495,9 @@ pub struct Searcher {
     reductions: [i32; MAX_PLY + 2],
     /// piece * 64 + to of the move that led to each ply (NO_KEY after a null move / at the root).
     cont_key: [usize; MAX_PLY + 2],
+    /// Plies since the last null move at each ply (u16::MAX: none since the
+    /// root): repetitions are only looked for after it, as in Stockfish.
+    plies_from_null: [u16; MAX_PLY + 2],
     /// The move a singular-extension search leaves out at each ply.
     excluded: [Move; MAX_PLY + 2],
     pv: Box<[[Move; MAX_PLY + 1]; MAX_PLY + 1]>,
@@ -504,6 +516,8 @@ pub struct Searcher {
     hard_ms: u64,
     node_limit: u64,
     root_depth: i32,
+    /// Null moves are off below this ply during a null-move verification search.
+    nmp_min_ply: usize,
     stopped: bool,
     pondering: bool,
     contempt: i32,
@@ -625,8 +639,42 @@ pub fn see(pos: &Position, m: Move, threshold: i32) -> bool {
     let rooks = pos.pieces[ROOK] | pos.pieces[QUEEN];
     let mut attackers = pos.attackers_to(to, occ) & occ;
     let mut color = pos.stm ^ 1;
+    // Absolute pins: a pinned piece cannot recapture while its pinner is on
+    // the board, unless the capture stays on the pin line (review 2026-12-07:
+    // in 4k3/4n3/8/3p4/2B5/8/8/4R1K1 w Bxd5 was scored as losing a bishop,
+    // though Ne7xd5 is illegal). Found only when the exchange gets this far.
+    let mut pins: [[(u8, u8); 8]; 2] = [[(0, 0); 8]; 2];
+    let mut n_pins = [0usize; 2];
+    let mut pins_known = false;
     loop {
-        let mine = attackers & pos.colors[color];
+        let mut mine = attackers & pos.colors[color];
+        if mine == 0 {
+            break;
+        }
+        if !pins_known {
+            pins_known = true;
+            let start = pos.occ();
+            for c in [WHITE, BLACK] {
+                let k = pos.king_sq(c);
+                let mut snipers = ((rook_attacks(k, 0) & (pos.pieces[ROOK] | pos.pieces[QUEEN]))
+                    | (bishop_attacks(k, 0) & (pos.pieces[BISHOP] | pos.pieces[QUEEN])))
+                    & pos.colors[c ^ 1];
+                while snipers != 0 && n_pins[c] < 8 {
+                    let s = pop_lsb(&mut snipers);
+                    let b = between(k, s) & start;
+                    if b.count_ones() == 1 && b & pos.colors[c] != 0 {
+                        pins[c][n_pins[c]] = (lsb(b) as u8, s as u8);
+                        n_pins[c] += 1;
+                    }
+                }
+            }
+        }
+        for &(p, s) in &pins[color][..n_pins[color]] {
+            let (p, s) = (p as usize, s as usize);
+            if mine & bb(p) != 0 && occ & bb(s) != 0 && (between(pos.king_sq(color), s) | bb(s)) & bb(to) == 0 {
+                mine &= !bb(p);
+            }
+        }
         if mine == 0 {
             break;
         }
@@ -826,11 +874,16 @@ impl Searcher {
             corr: vec![0; 2 * CORR_SIZE],
             corr_np: vec![0; 4 * CORR_SIZE],
             corr_cont: vec![0; PIECE_SQ * PIECE_SQ],
+            csf_pawn: vec![0; 2 * CSF_SIZE],
+            csf_minor: vec![0; 2 * CSF_SIZE],
+            csf_np: vec![0; 4 * CSF_SIZE],
+            csf_cont: vec![0; PIECE_SQ * PIECE_SQ],
             killers: [[Move::NULL; 2]; MAX_PLY + 2],
             evals: [0; MAX_PLY + 2],
             raw_evals: [0; MAX_PLY + 2],
             reductions: [0; MAX_PLY + 2],
             cont_key: [NO_KEY; MAX_PLY + 2],
+            plies_from_null: [u16::MAX; MAX_PLY + 2],
             excluded: [Move::NULL; MAX_PLY + 2],
             pv: Box::new([[Move::NULL; MAX_PLY + 1]; MAX_PLY + 1]),
             pv_len: [0; MAX_PLY + 1],
@@ -845,6 +898,7 @@ impl Searcher {
             hard_ms: u64::MAX,
             node_limit: u64::MAX,
             root_depth: 0,
+            nmp_min_ply: 0,
             stopped: false,
             pondering: false,
             contempt: 0,
@@ -864,6 +918,10 @@ impl Searcher {
         self.corr.iter_mut().for_each(|v| *v = 0);
         self.corr_np.iter_mut().for_each(|v| *v = 0);
         self.corr_cont.iter_mut().for_each(|v| *v = 0);
+        self.csf_pawn.iter_mut().for_each(|v| *v = 0);
+        self.csf_minor.iter_mut().for_each(|v| *v = 0);
+        self.csf_np.iter_mut().for_each(|v| *v = 0);
+        self.csf_cont.iter_mut().for_each(|v| *v = 0);
         self.killers = [[Move::NULL; 2]; MAX_PLY + 2];
     }
 
@@ -996,8 +1054,11 @@ impl Searcher {
         self.lmr_table[depth.clamp(1, 63) as usize][searched.clamp(1, 63)]
     }
 
-    fn is_repetition(&self, pos: &Position) -> bool {
-        repetition(&self.hashes, self.root_index, pos.hash, pos.halfmove as usize, get(P::RepThreefold) != 0)
+    /// Positions before a null move do not count: the pass is not a move
+    /// (review 2026-12-07; the null child itself is the earliest that does).
+    fn is_repetition(&self, pos: &Position, ply: usize) -> bool {
+        let window = (pos.halfmove as usize).min(self.plies_from_null[ply] as usize);
+        repetition(&self.hashes, self.root_index, pos.hash, window, get(P::RepThreefold) != 0)
     }
 
     /// Searches `pos`; `game` holds the hashes of the positions played before it.
@@ -1022,6 +1083,7 @@ impl Searcher {
         self.killers = [[Move::NULL; 2]; MAX_PLY + 2];
         self.excluded = [Move::NULL; MAX_PLY + 2];
         self.cont_key[0] = NO_KEY;
+        self.plies_from_null[0] = u16::MAX;
         self.net = crate::nnue::current();
         self.hm_key = self.net.as_ref().is_some_and(|n| n.x.hm);
         if let Some(net) = &self.net {
@@ -1263,10 +1325,72 @@ impl Searcher {
         (k1 != NO_KEY && k2 != NO_KEY).then(|| k1 * PIECE_SQ + k2)
     }
 
+    /// CorrSf indices: pawn, minor, white non-pawn, black non-pawn.
+    #[inline]
+    fn csf_indices(pos: &Position) -> [usize; 4] {
+        let m = CSF_SIZE - 1;
+        let s = pos.stm;
+        [
+            s * CSF_SIZE + (pos.pawn_hash as usize & m),
+            s * CSF_SIZE + (pos.minor_hash as usize & m),
+            (s * 2 + WHITE) * CSF_SIZE + (pos.np_hash[WHITE] as usize & m),
+            (s * 2 + BLACK) * CSF_SIZE + (pos.np_hash[BLACK] as usize & m),
+        ]
+    }
+
+    /// Index into `csf_cont` for the last move paired with the move `back` plies
+    /// before it (1: the move before; 3: four plies back), if both were real moves.
+    #[inline]
+    fn csf_cont_index(&self, ply: usize, back: usize) -> Option<usize> {
+        if ply <= back {
+            return None;
+        }
+        let (k1, k2) = (self.cont_key[ply - back], self.cont_key[ply]);
+        (k1 != NO_KEY && k2 != NO_KEY).then(|| k1 * PIECE_SQ + k2)
+    }
+
+    /// The CorrSf correction in eval units.
+    #[inline]
+    fn csf_value(&self, pos: &Position, ply: usize) -> i32 {
+        let [p, mi, nw, nb] = Self::csf_indices(pos);
+        let cont = self.csf_cont_index(ply, 1).map_or(0, |i| self.csf_cont[i] as i32)
+            + self.csf_cont_index(ply, 3).map_or(0, |i| self.csf_cont[i] as i32);
+        (get(P::CorrSfPawn) * self.csf_pawn[p] as i32
+            + get(P::CorrSfMinor) * self.csf_minor[mi] as i32
+            + get(P::CorrSfNp) * (self.csf_np[nw] as i32 + self.csf_np[nb] as i32)
+            + get(P::CorrSfCont) * cont)
+            / 131_072
+    }
+
+    /// CorrSf update after a search of this node: `has_best` when a move raised alpha.
+    fn update_csf(&mut self, pos: &Position, diff: i32, depth: i32, ply: usize, has_best: bool) {
+        let mult = if has_best { get(P::CorrSfBonus) } else { get(P::CorrSfBonusLow) };
+        let b = (diff * depth * mult / 128).clamp(-CSF_LIMIT / 4, CSF_LIMIT / 4) * get(P::CorrSfScale) / 1024;
+        // Gravity: moves toward +-CSF_LIMIT more slowly the closer it already is.
+        let g = |e: &mut i16, bonus: i32| {
+            let bonus = bonus.clamp(-CSF_LIMIT, CSF_LIMIT);
+            let v = *e as i32;
+            *e = (v + bonus - v * bonus.abs() / CSF_LIMIT) as i16;
+        };
+        let [p, mi, nw, nb] = Self::csf_indices(pos);
+        g(&mut self.csf_pawn[p], b);
+        g(&mut self.csf_minor[mi], b * get(P::CorrSfUpMinor) / 128);
+        g(&mut self.csf_np[nw], b * get(P::CorrSfUpNp) / 128);
+        g(&mut self.csf_np[nb], b * get(P::CorrSfUpNp) / 128);
+        if let Some(i) = self.csf_cont_index(ply, 1) {
+            g(&mut self.csf_cont[i], b * get(P::CorrSfUpCont) / 128);
+        }
+        if let Some(i) = self.csf_cont_index(ply, 3) {
+            g(&mut self.csf_cont[i], b * get(P::CorrSfUpCont4) / 128);
+        }
+    }
+
     #[inline]
     fn corrected(&self, pos: &Position, raw: i32, ply: usize) -> i32 {
         let pawn = self.corr[Self::corr_index(pos)];
-        let v = if get(P::CorrNonPawn) != 0 {
+        let v = if get(P::CorrSf) != 0 {
+            raw + self.csf_value(pos, ply)
+        } else if get(P::CorrNonPawn) != 0 {
             let np = (self.corr_np[Self::np_index(pos, WHITE)] + self.corr_np[Self::np_index(pos, BLACK)]) / 2;
             // The last-two-moves table counts half as much as the others.
             let cont = self.cont_corr_index(ply).map_or(0, |i| self.corr_cont[i])
@@ -1333,6 +1457,7 @@ impl Searcher {
             }
         }
         self.cont_key[ply] = if m.is_null() { NO_KEY } else { pos.board[m.from()] as usize * 64 + m.to() };
+        self.plies_from_null[ply] = if m.is_null() { 0 } else { self.plies_from_null[ply - 1].saturating_add(1) };
     }
 
     fn update_pv(&mut self, ply: usize, m: Move) {
@@ -1500,7 +1625,7 @@ impl Searcher {
             if pos.halfmove >= 100 {
                 return self.fifty_move_score(pos, ply);
             }
-            if pos.insufficient_material() || self.is_repetition(pos) {
+            if pos.insufficient_material() || self.is_repetition(pos, ply) {
                 return self.draw_score(pos);
             }
             if get(P::Cuckoo) != 0 {
@@ -1636,7 +1761,25 @@ impl Searcher {
 
         if !pv_node && !in_check && excluded.is_null() {
             // Reverse futility: far enough above beta that nothing needs searching.
-            if depth <= get(P::RfpDepth) && eval.abs() < MATE_BOUND && eval - get(P::RfpMargin) * (depth - improving as i32) >= beta {
+            if get(P::RfpSf) != 0 {
+                let tt_capture = !tt_move.is_null() && tt_move.is_noisy();
+                if !tt_pv
+                    && depth < get(P::RfpSfDepth)
+                    && eval >= beta
+                    && (tt_move.is_null() || tt_capture)
+                    && beta > -MATE_BOUND
+                    && eval < MATE_BOUND
+                {
+                    let opp_worsening = ply >= 1 && self.evals[ply - 1] != -INF && static_eval > -self.evals[ply - 1];
+                    let mult = (get(P::RfpSfBase) + get(P::RfpSfSlope) * depth).min(get(P::RfpSfCap)) - get(P::RfpSfNoTt) * tt.is_none() as i32;
+                    let margin_sf = mult * depth
+                        - (get(P::RfpSfImp) * improving as i32 + get(P::RfpSfOw) * opp_worsening as i32) * mult / 1024;
+                    let margin = margin_sf * get(P::SfScale) / 1024 + get(P::RfpSfCorr) * (static_eval - raw_eval).abs() / 1024;
+                    if eval - margin >= beta {
+                        return (get(P::RfpSfBlend) * beta + (1024 - get(P::RfpSfBlend)) * eval) / 1024;
+                    }
+                }
+            } else if depth <= get(P::RfpDepth) && eval.abs() < MATE_BOUND && eval - get(P::RfpMargin) * (depth - improving as i32) >= beta {
                 return (eval + beta) / 2;
             }
             // Razoring: hopelessly below alpha at low depth, so let quiescence decide.
@@ -1646,8 +1789,49 @@ impl Searcher {
                     return v;
                 }
             }
+            // Null move, Stockfish-shaped: cut nodes only, static eval well
+            // above beta at low depth, bigger reductions, verified when deep.
+            if get(P::NmpSf) != 0
+                && do_null
+                && cut_node
+                && ply >= self.nmp_min_ply
+                && beta > -MATE_BOUND
+                && beta >= -get(P::SfScale) * 2000 / 1024
+                && static_eval >= beta + (get(P::NmpSfBase) - get(P::NmpSfDepthW) * depth - get(P::NmpSfImp) * improving as i32) * get(P::SfScale) / 1024
+                && pos.has_non_pawn_material(pos.stm)
+            {
+                let eval_div = (get(P::NmpSfEvalDiv) * get(P::SfScale) / 1024).max(1);
+                let r = get(P::NmpSfR) + depth / get(P::NmpSfRDiv) + ((static_eval - beta) / eval_div).max(0);
+                let mut child = pos.clone();
+                child.make_null();
+                shared.tt.prefetch(tt_key(&child, self.hm_key));
+                self.push_move(pos, &child, Move::NULL, ply + 1);
+                self.hashes.push(pos.hash);
+                let score = -self.negamax(&child, depth - r, ply + 1, -beta, -beta + 1, false, false, shared);
+                self.hashes.pop();
+                if self.stopped {
+                    return 0;
+                }
+                if score >= beta && score < MATE_BOUND {
+                    if self.nmp_min_ply != 0 || depth < get(P::NmpSfVerify) {
+                        return score;
+                    }
+                    // Verify at high depth: the same node, shallower, with null
+                    // moves off for most of the verification's own depth.
+                    self.nmp_min_ply = ply + (3 * (depth - r).max(0) / 4) as usize;
+                    let v = self.negamax(pos, depth - r, ply, beta - 1, beta, false, false, shared);
+                    self.nmp_min_ply = 0;
+                    if self.stopped {
+                        return 0;
+                    }
+                    if v >= beta {
+                        return score;
+                    }
+                }
+            }
             // Null move: if passing still beats beta, a real move will too.
-            if do_null
+            if get(P::NmpSf) == 0
+                && do_null
                 && (cut_node || get(P::NmpCutOnly) == 0)
                 && depth >= get(P::NmpDepth)
                 && eval >= beta && static_eval >= beta && pos.has_non_pawn_material(pos.stm) {
@@ -1713,22 +1897,32 @@ impl Searcher {
         }
 
         let mut list = MoveList::new();
-        generate_all(pos, &mut list);
-        if list.is_empty() {
-            return if in_check { -MATE + ply as i32 } else { self.draw_score(pos) };
+        // A legal hash move is searched before the list and the opponent's
+        // attack map are built: it often cuts off on its own (19% of full
+        // lists in the 2026-12-07 review's count). Same tree as building first.
+        let mut lazy = !root && !tt_move.is_null() && get(P::HashFirst) != 0 && is_legal(pos, tt_move);
+        let mut threats_known = !lazy;
+        if lazy {
+            list.push(tt_move);
+        } else {
+            generate_all(pos, &mut list);
+            if list.is_empty() {
+                return if in_check { -MATE + ply as i32 } else { self.draw_score(pos) };
+            }
+            self.threat_bb[ply] = if get(P::ThreatHist) != 0 { attacked_by(pos, pos.stm ^ 1) } else { 0 };
         }
-        self.threat_bb[ply] = if get(P::ThreatHist) != 0 { attacked_by(pos, pos.stm ^ 1) } else { 0 };
         // The hash move goes first, and is tried before the rest are scored:
         // it often cuts off on its own. (Same order as scoring everything.)
         let mut scores = [0i32; MAX_MOVES];
-        let tt_idx = if tt_move.is_null() { None } else { list.iter().position(|m| m == tt_move) };
-        let tt_first = match tt_idx {
-            Some(j) => {
-                list.swap(0, j);
-                true
-            }
-            None => false,
-        };
+        let tt_idx = if tt_move.is_null() || lazy { None } else { list.iter().position(|m| m == tt_move) };
+        let tt_first = lazy
+            || match tt_idx {
+                Some(j) => {
+                    list.swap(0, j);
+                    true
+                }
+                None => false,
+            };
         // Moves still to pick that rank above the quiets (good captures,
         // promotions, killers): once none is left, the quiets get scored.
         let mut above_left = 0usize;
@@ -1757,6 +1951,18 @@ impl Searcher {
         let mut check_info = None;
 
         for i in 0..MAX_MOVES {
+            if lazy && i == 1 {
+                // The hash move did not cut off: build the rest, hash move first.
+                lazy = false;
+                list.truncate(0);
+                generate_all(pos, &mut list);
+                let j = list.iter().position(|m| m == tt_move).expect("a legal hash move is generated");
+                list.swap(0, j);
+                if !threats_known {
+                    self.threat_bb[ply] = if get(P::ThreatHist) != 0 { attacked_by(pos, pos.stm ^ 1) } else { 0 };
+                    threats_known = true;
+                }
+            }
             if i >= list.len() {
                 break;
             }
@@ -1932,6 +2138,10 @@ impl Searcher {
                     if score >= beta {
                         let bonus = stat_bonus(depth);
                         let malus = stat_malus(depth);
+                        if !threats_known {
+                            // The hash move cut off before the list was built.
+                            self.threat_bb[ply] = if get(P::ThreatHist) != 0 { attacked_by(pos, pos.stm ^ 1) } else { 0 };
+                        }
                         if is_quiet {
                             if self.killers[ply][0] != m {
                                 self.killers[ply][1] = self.killers[ply][0];
@@ -1979,7 +2189,19 @@ impl Searcher {
             } else {
                 BOUND_UPPER
             };
-            if !in_check
+            if get(P::CorrSf) != 0 {
+                // Stockfish's rule: not after a capture; only when the error
+                // points the same way as the result (above the static eval
+                // with a best move, below it without one).
+                let has_best = !best_move.is_null();
+                if !in_check
+                    && !(has_best && best_move.is_capture())
+                    && best_score.abs() < MATE_BOUND
+                    && (best_score > static_eval) == has_best
+                {
+                    self.update_csf(pos, best_score - static_eval, depth, ply, has_best);
+                }
+            } else if !in_check
                 && (best_move.is_null() || !best_move.is_noisy())
                 && best_score.abs() < MATE_BOUND
                 && !(bound == BOUND_LOWER && best_score <= static_eval)
@@ -2004,6 +2226,11 @@ impl Searcher {
         }
         if pos.halfmove >= 100 {
             return self.fifty_move_score(pos, ply);
+        }
+        // Dead draws by material, as in the main search: a capture into K+minor
+        // v K scored +49 cp at depth 1 (review 2026-12-07, 8/8/8/8/7B/8/r1k5/K7 w).
+        if pos.insufficient_material() {
+            return self.draw_score(pos);
         }
         self.seldepth = self.seldepth.max(ply);
         let in_check = pos.in_check();
@@ -2255,6 +2482,44 @@ mod tests {
         assert_eq!(r.score, 0);
     }
 
+    /// A position that only returns across a null move is not a repetition:
+    /// Ke1-d1 Kh8-g8 Kd1-d2 (null) Kd2-e1 Kg8-h8 rebuilds the start position.
+    #[test]
+    fn repetition_does_not_reach_past_a_null_move() {
+        crate::attacks::init();
+        let start = Position::from_fen("7k/8/8/8/8/8/8/4K3 w - - 20 40").unwrap();
+        let mut s = Searcher::default();
+        s.hashes = vec![0x1234_5678]; // a position before the search's root
+        s.root_index = 0;
+        let mut p = start.clone();
+        for (ply, mv) in ["e1d1", "h8g8", "d1d2", "null", "d2e1", "g8h8"].iter().enumerate() {
+            s.hashes.push(p.hash);
+            if *mv == "null" {
+                p.make_null();
+            } else {
+                p.make(p.parse_uci_move(mv).unwrap());
+            }
+            s.plies_from_null[ply + 1] = if *mv == "null" { 0 } else { s.plies_from_null[ply].saturating_add(1) };
+        }
+        assert_eq!(p.hash, start.hash, "same pieces, same side to move");
+        assert_eq!(s.plies_from_null[6], 2);
+        assert!(!s.is_repetition(&p, 6));
+        // Without the null-move bound the same scan finds it.
+        s.plies_from_null[6] = u16::MAX;
+        assert!(s.is_repetition(&p, 6));
+    }
+
+    /// The only legal move captures into K+B v K: a draw at every depth,
+    /// including when quiescence reaches it (it scored +49 cp at depth 1).
+    #[test]
+    fn capture_into_dead_draw_is_a_draw() {
+        for depth in 1..=3 {
+            let r = best("8/8/8/8/7B/8/r1k5/K7 w - - 0 1", depth);
+            assert_eq!(r.best.to_uci(), "a1a2");
+            assert_eq!(r.score, 0, "depth {depth}");
+        }
+    }
+
     #[test]
     fn deep_search_is_stable() {
         // Exercises singular extensions, multi-cut and correction history.
@@ -2294,5 +2559,26 @@ mod tests {
         let pos = Position::from_fen("4k3/8/8/8/3p4/8/8/4K2Q w - - 0 1").unwrap();
         let m = pos.parse_uci_move("h1e4").unwrap();
         assert!(see(&pos, m, 0));
+        // The only recapture is by a pinned knight (Re1 pins Ne7 to Ke8): Bxd5 wins a pawn.
+        let pos = Position::from_fen("4k3/4n3/8/3p4/2B5/8/8/4R1K1 w - - 0 1").unwrap();
+        let m = pos.parse_uci_move("c4d5").unwrap();
+        assert!(see(&pos, m, 0));
+        assert!(see(&pos, m, 100));
+        // Without the rook the knight is free to recapture: the bishop is lost for a pawn.
+        let pos = Position::from_fen("4k3/4n3/8/3p4/2B5/8/8/6K1 w - - 0 1").unwrap();
+        let m = pos.parse_uci_move("c4d5").unwrap();
+        assert!(!see(&pos, m, 0));
+        // A pinned piece may still capture along its pin line: Re1 pins Re6 to
+        // Ke8, and Qe4 (between them) is taken: Qe4 Rxe4 Rxe4 loses the queen
+        // for a rook. Excluding the pinned rook would call the queen safe.
+        let pos = Position::from_fen("4k3/8/4r3/8/7Q/8/8/4R2K w - - 0 1").unwrap();
+        let m = pos.parse_uci_move("h4e4").unwrap();
+        assert!(!see(&pos, m, 0), "Qe4 Rxe4: the pinned rook captures along its pin line");
+        assert!(see(&pos, m, -400));
+        // Off the line it cannot: Bxc8 would leave the a8-g2 line, and the king
+        // on a8 does not reach c8, so the rook is safe there.
+        let pos = Position::from_fen("k7/1b6/8/8/8/8/6Q1/K1R5 w - - 0 1").unwrap();
+        let m = pos.parse_uci_move("c1c8").unwrap();
+        assert!(see(&pos, m, 0), "Rc8: the pinned bishop cannot take off its pin line");
     }
 }

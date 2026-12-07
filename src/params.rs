@@ -45,6 +45,44 @@ params! {
     // when the picker reaches them (+2% nodes/s; quiets then see fresher history):
     // +11.3 [+3.9, +18.7] at 8+0.08 after 1666 games (H1), on.
     StagedQuiets = "StagedQuiets", 1, 0, 1;
+    // The hash move is checked for legality on its own and searched before
+    // the move list and the opponent's attack map are built (same tree).
+    HashFirst = "HashFirst", 1, 0, 1;
+    // Stockfish-shaped shallow pruning, switched on together or apart for a
+    // factorial test (2026-12-07: our null moves did reverse futility's job at
+    // shallow depth, costing evaluations; RFP stopped at depth 2 with 118 cp a
+    // ply). Stockfish 19's numbers in its own units, scaled to our centipawns
+    // by SfScale/1024: on 400 G1 validation positions our BG1-1024s eval was
+    // 0.70 x Stockfish 19's internal NNUE units (median; 1.1 within 200
+    // units of equality, 0.59 beyond 500), so about 2x its displayed
+    // centipawns. SPSA retunes them.
+    // RfpSf: depth < RfpSfDepth, not a PV-table node, no quiet hash move;
+    // margin min(base + slope d, cap) d, less without a table hit, less when
+    // improving or the opponent worsened, more with a large correction;
+    // returns a blend of beta and eval.
+    RfpSf = "RfpSf", 0, 0, 1;
+    // NmpSf: cut nodes only, static eval at least beta + base - w d - imp
+    // (no minimum depth), R = NmpSfR + d / NmpSfRDepthDiv + (se - beta) /
+    // NmpSfEvalDiv uncapped, verification search from NmpSfVerifyDepth with
+    // null moves off for the next 3/4 of its depth.
+    NmpSf = "NmpSf", 0, 0, 1;
+    SfScale = "SfScale", 713, 300, 1200;
+    RfpSfDepth = "RfpSfDepth", 19, 3, 30;
+    RfpSfBase = "RfpSfBase", 45, 10, 120;
+    RfpSfSlope = "RfpSfSlope", 4, 0, 12;
+    RfpSfCap = "RfpSfCap", 85, 30, 200;
+    RfpSfNoTt = "RfpSfNoTt", 20, 0, 60;
+    RfpSfImp = "RfpSfImproving", 2789, 0, 5000;
+    RfpSfOw = "RfpSfOppWorse", 335, 0, 2000;
+    RfpSfCorr = "RfpSfCorr", 676, 0, 2000;
+    RfpSfBlend = "RfpSfBlend", 661, 0, 1024;
+    NmpSfBase = "NmpSfBase", 365, 0, 1000;
+    NmpSfDepthW = "NmpSfDepthW", 13, 0, 40;
+    NmpSfImp = "NmpSfImproving", 47, 0, 200;
+    NmpSfR = "NmpSfR", 7, 3, 10;
+    NmpSfRDiv = "NmpSfRDepthDiv", 3, 2, 6;
+    NmpSfEvalDiv = "NmpSfEvalDiv", 256, 100, 800;
+    NmpSfVerify = "NmpSfVerifyDepth", 16, 6, 40;
     // Store an eval-only hash entry right after evaluating a node that had none,
     // so nodes that cut off before their own store (stand-pat, RFP, razoring, null
     // move) are not evaluated again on the next visit (Stockfish does this):
@@ -196,6 +234,27 @@ params! {
     MalusMult = "MalusMult", 170, 50, 400;
     MalusBase = "MalusBase", 73, 0, 400;
     MalusMax = "MalusMax", 1957, 500, 4000;
+    // CorrSf: Stockfish-shaped correction history instead of ours (2026-12-07:
+    // switching Stockfish's off triples its wrong RFP cuts; ours barely
+    // matters). Entries +-1024 with a gravity update; the bonus grows with
+    // depth: (best - static eval) * depth * CorrSfBonus / 128 (CorrSfBonusLow
+    // when no move raised alpha), clamped +-256, times CorrSfScale / 1024.
+    // Tables: pawn, minor pieces (knights + bishops), each side's non-pawn
+    // pieces, and the last move paired with the move before it and with the
+    // move 4 plies back; each updated with its CorrSfUp* / 128 share of the
+    // bonus. Correction = sum of weight * entry / 131072.
+    CorrSf = "CorrSf", 0, 0, 1;
+    CorrSfPawn = "CorrSfPawn", 15341, 0, 40000;
+    CorrSfMinor = "CorrSfMinor", 10569, 0, 40000;
+    CorrSfNp = "CorrSfNonPawn", 12906, 0, 40000;
+    CorrSfCont = "CorrSfCont", 8761, 0, 40000;
+    CorrSfBonus = "CorrSfBonus", 12, 2, 40;
+    CorrSfBonusLow = "CorrSfBonusLow", 18, 2, 40;
+    CorrSfScale = "CorrSfScale", 1061, 256, 4096;
+    CorrSfUpMinor = "CorrSfUpMinor", 150, 0, 400;
+    CorrSfUpNp = "CorrSfUpNonPawn", 186, 0, 400;
+    CorrSfUpCont = "CorrSfUpCont", 130, 0, 400;
+    CorrSfUpCont4 = "CorrSfUpCont4", 70, 0, 400;
 }
 
 #[inline(always)]

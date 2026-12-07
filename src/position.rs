@@ -91,6 +91,8 @@ pub struct Position {
     pub pawn_hash: u64,
     /// Zobrist keys of each side's pieces other than pawns (for correction history).
     pub np_hash: [u64; 2],
+    /// Zobrist key of the knights and bishops of both sides (for correction history).
+    pub minor_hash: u64,
     /// Enemy pieces giving check to the side to move.
     pub checkers: u64,
     /// The side to move's pieces pinned to its own king.
@@ -127,6 +129,7 @@ impl Position {
             hash: 0,
             pawn_hash: 0,
             np_hash: [0; 2],
+            minor_hash: 0,
             checkers: 0,
             pinned: 0,
         }
@@ -202,9 +205,10 @@ impl Position {
         if ep != "-" {
             let sq = parse_square(ep).ok_or(format!("bad ep square '{ep}'"))?;
             let us = pos.stm;
+            // Recorded (and hashed) only when a legal capture exists, as after
+            // a double push; checked once the pieces and side are known below.
             if PAWN_ATTACKS[us ^ 1][sq] & pos.pieces_of(us, PAWN) != 0 {
                 pos.ep = sq as u8;
-                pos.hash ^= ZOBRIST.ep[file_of(sq)];
             }
         }
         pos.halfmove = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
@@ -224,6 +228,13 @@ impl Position {
         // in a game, and the search assumes it can't.
         if pos.attacked_by(pos.king_sq(pos.stm ^ 1), pos.stm, pos.occ()) {
             return Err("the side not to move is in check".into());
+        }
+        if pos.ep != NO_SQ {
+            if pos.ep_capture_legal(pos.ep as usize) {
+                pos.hash ^= ZOBRIST.ep[file_of(pos.ep as usize)];
+            } else {
+                pos.ep = NO_SQ;
+            }
         }
         pos.update_check_info();
         Ok(pos)
@@ -320,6 +331,9 @@ impl Position {
             self.pawn_hash ^= ZOBRIST.piece[p as usize][sq];
         } else {
             self.np_hash[piece_color(p)] ^= ZOBRIST.piece[p as usize][sq];
+            if piece_type(p) == KNIGHT || piece_type(p) == BISHOP {
+                self.minor_hash ^= ZOBRIST.piece[p as usize][sq];
+            }
         }
     }
 
@@ -335,6 +349,9 @@ impl Position {
             self.pawn_hash ^= ZOBRIST.piece[p as usize][sq];
         } else {
             self.np_hash[piece_color(p)] ^= ZOBRIST.piece[p as usize][sq];
+            if piece_type(p) == KNIGHT || piece_type(p) == BISHOP {
+                self.minor_hash ^= ZOBRIST.piece[p as usize][sq];
+            }
         }
         p
     }
@@ -388,6 +405,7 @@ impl Position {
         let us = self.stm;
         let them = us ^ 1;
         let p = self.board[from];
+        let mut ep_candidate = NO_SQ as usize;
 
         self.hash ^= ZOBRIST.side;
         if self.ep != NO_SQ {
@@ -410,8 +428,7 @@ impl Position {
             if flag == Move::DOUBLE_PUSH {
                 let ep = (from + to) / 2;
                 if PAWN_ATTACKS[us][ep] & self.pieces_of(them, PAWN) != 0 {
-                    self.ep = ep as u8;
-                    self.hash ^= ZOBRIST.ep[file_of(ep)];
+                    ep_candidate = ep;
                 }
             }
         } else if flag == Move::KING_CASTLE {
@@ -431,17 +448,42 @@ impl Position {
             self.fullmove += 1;
         }
         self.stm = them;
+        if ep_candidate != NO_SQ as usize && self.ep_capture_legal(ep_candidate) {
+            self.ep = ep_candidate as u8;
+            self.hash ^= ZOBRIST.ep[file_of(ep_candidate)];
+        }
         self.update_check_info();
     }
 
-    /// Passes the move (null-move pruning). Never call while in check.
+    /// Whether the side to move has a legal en-passant capture onto `ep`.
+    /// The square is hashed only then, so a double push next to a pinned (or
+    /// otherwise unable) pawn gives the same key as any other route to the
+    /// position (review 2026-12-07: k3r3/3p4/8/4P3/8/8/8/4K3 b, d7d5).
+    fn ep_capture_legal(&self, ep: usize) -> bool {
+        let us = self.stm;
+        let them = us ^ 1;
+        let cap = ep ^ 8;
+        let k = self.king_sq(us);
+        let mut froms = PAWN_ATTACKS[them][ep] & self.pieces_of(us, PAWN);
+        while froms != 0 {
+            let from = pop_lsb(&mut froms);
+            let occ = (self.occ() ^ bb(from) ^ bb(cap)) | bb(ep);
+            let attackers = self.attackers_to(k, occ) & self.colors[them] & !bb(cap);
+            if attackers == 0 {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Passes the move (null-move pruning). Never call while in check. The
+    /// fifty-move clock is left alone, as in Stockfish: a pass is not a move.
     pub fn make_null(&mut self) {
         self.hash ^= ZOBRIST.side;
         if self.ep != NO_SQ {
             self.hash ^= ZOBRIST.ep[file_of(self.ep as usize)];
             self.ep = NO_SQ;
         }
-        self.halfmove += 1;
         self.stm ^= 1;
         self.update_check_info();
     }

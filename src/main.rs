@@ -3,7 +3,12 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
         Some("bench") => {
+            // bench [depth] [Name=value ...]: search parameters for A/B timing.
             let depth = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(ironrook::bench::DEPTH);
+            for a in args.iter().skip(2).filter(|a| a.contains('=')) {
+                let (k, v) = a.split_once('=').unwrap();
+                assert!(ironrook::params::set(k, v.parse().expect("integer value")), "unknown parameter {k}");
+            }
             ironrook::bench::run(depth);
         }
         Some("datagen") => match ironrook::datagen::Config::from_args(&args[2..]) {
