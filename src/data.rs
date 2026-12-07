@@ -82,6 +82,11 @@ impl Record {
         out
     }
 
+    /// The position (castling and en passant are not stored).
+    pub fn position(&self) -> Position {
+        Position::from_pieces(&self.squares(), self.stm as usize, self.halfmove as u16)
+    }
+
     /// The position as FEN (castling and en passant are not stored).
     pub fn fen(&self) -> String {
         let mut board = [NO_PIECE; 64];

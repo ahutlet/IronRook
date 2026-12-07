@@ -229,6 +229,24 @@ impl Position {
         Ok(pos)
     }
 
+    /// A position from its pieces, side to move and fifty-move counter (no
+    /// castling or en passant), as training records store it. Each side
+    /// needs exactly one king.
+    pub fn from_pieces(squares: &[(usize, u8)], stm: usize, halfmove: u16) -> Position {
+        let mut pos = Position::empty();
+        for &(sq, p) in squares {
+            pos.put(sq, p);
+        }
+        pos.stm = stm;
+        pos.halfmove = halfmove;
+        if stm == BLACK {
+            pos.hash ^= ZOBRIST.side;
+        }
+        assert!((pos.pieces[KING] & pos.colors[WHITE]).count_ones() == 1 && (pos.pieces[KING] & pos.colors[BLACK]).count_ones() == 1, "each side needs exactly one king");
+        pos.update_check_info();
+        pos
+    }
+
     pub fn to_fen(&self) -> String {
         let mut s = String::new();
         for r in (0..8).rev() {

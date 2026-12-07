@@ -189,9 +189,30 @@ def export(path, ft_w, ft_b, out_w, out_b, inputs=PLAIN):
     return qw, qb, qo, qob
 
 
-def export_layered(path, ft_w, ft_b, l1_w, l1_b, l2_w, l2_b, l3_w, l3_b, inputs=PLAIN, ft8=False):
-    """Version 4 (see src/nnue.rs), or version 5 with 8-bit feature weights
-    (ft8: train with them clipped to +-127/QA, bullet ft8=1). Shapes:
+# Version 5 flag bits (src/nnue.rs): 8-bit feature weights, then the extra
+# input sets, whose 8-bit rows follow the feature bias in this order.
+V5_FT8, V5_THREATS, V5_PAIRS, V5_HM, V5_L1S = 1, 2, 4, 8, 16
+X_ROWS = {V5_THREATS: 59808, V5_PAIRS: 96 * 95 // 2, V5_HM: 10}
+
+
+def x_flags_rows(flags):
+    return sum(X_ROWS[f] for f in X_ROWS if flags & f)
+
+
+def x_flags(sets):
+    """'threats,pairs,hm' -> (version 5 flag bits, number of extra rows)."""
+    names = {"threats": V5_THREATS, "pairs": V5_PAIRS, "hm": V5_HM}
+    flags = sum(f for n, f in names.items() if n in sets.split(","))
+    return flags, sum(X_ROWS[f] for f in X_ROWS if flags & f)
+
+
+def export_layered(path, ft_w, ft_b, l1_w, l1_b, l2_w, l2_b, l3_w, l3_b, inputs=PLAIN, ft8=False, x_w=None, xflags=0, l1s=True):
+    """Version 5 (see src/nnue.rs; version 4 with l1s=False and nothing
+    else): optional 8-bit feature weights (ft8: train with them clipped to
+    +-127/QA, bullet ft8=1), extra inputs (x_w [x rows][H], 8-bit, xflags:
+    the sets) and a weight scale per L1 output (l1s: 127 / its largest
+    weight; else 64 for all). Returns the quantised tuple (qw, qb, q1, l1_b,
+    l2_w, l2_b, l3_w, l3_b, L1 multipliers) int_eval_layered takes. Shapes:
     ft_w [inputs.size][H], ft_b [H], l1_w [B][L1][H] (side to move's
     pairwise half first), l1_b [B][L1], l2_w [B][L2][L1], l2_b [B][L2],
     l3_w [B][L2], l3_b [B]."""
@@ -202,19 +223,40 @@ def export_layered(path, ft_w, ft_b, l1_w, l1_b, l2_w, l2_b, l3_w, l3_b, inputs=
         if over:
             print(f"export: {over} feature weights outside +-127 clamped (train with ft8=1)")
         qw = np.clip(qw, -127, 127).astype("i1")
-    q1 = np.clip(np.round(np.asarray(l1_w, dtype=np.float64) * QL1), -128, 127).astype("i1")
+    w1 = np.asarray(l1_w, dtype=np.float64)
+    if l1s:
+        top = np.abs(w1).max(axis=2)
+        sc = np.where(top > 0, 127 / np.maximum(top, 1e-30), QL1)  # [B][L1]
+        q1 = np.clip(np.round(w1 * sc[:, :, None]), -127, 127).astype("i1")
+        mult = (512.0 / (QA * QA * sc)).astype("<f4")
+    else:
+        q1 = np.clip(np.round(w1 * QL1), -128, 127).astype("i1")
+        mult = np.full(q1.shape[:2], L1_SCALE, dtype="<f4")
     f = lambda a: np.ascontiguousarray(np.asarray(a, dtype="<f4"))
-    q = (qw, qb, q1, f(l1_b), f(l2_w), f(l2_b), f(l3_w), f(l3_b))
+    q = (qw, qb, q1, f(l1_b), f(l2_w), f(l2_b), f(l3_w), f(l3_b), mult)
     hidden, buckets = qw.shape[1], q[7].shape[0]
     assert qw.shape[0] == inputs.size and q1.shape == (buckets, L1, hidden)
+    qx = None
+    if xflags:
+        qx = np.round(np.asarray(x_w, dtype=np.float64) * QA)
+        over = int((np.abs(qx) > 127).sum())
+        if over:
+            print(f"export: {over} extra-input weights outside +-127 clamped")
+        qx = np.clip(qx, -127, 127).astype("i1")
+        assert qx.shape == (x_flags_rows(xflags), hidden), qx.shape
+    flags = (V5_FT8 if ft8 else 0) | xflags | (V5_L1S if l1s else 0)
     with open(path + ".tmp", "wb") as fh:
-        fh.write(b"HDXN" + struct.pack("<IIIII", 5 if ft8 else 4, hidden, buckets, int(inputs.mirror), inputs.k))
+        fh.write(b"HDXN" + struct.pack("<IIIII", 5 if flags else 4, hidden, buckets, int(inputs.mirror), inputs.k))
         fh.write(inputs.layout.astype(np.uint8).tobytes())
         fh.write(struct.pack("<II", L1, L2))
-        if ft8:
-            fh.write(struct.pack("<II", 1, 0))  # flags: 8-bit feature weights
-        for a in q:
+        if flags:
+            fh.write(struct.pack("<II", flags, 0))
+        for i, a in enumerate(q[:8]):
             fh.write(np.ascontiguousarray(a).tobytes())
+            if i == 1 and qx is not None:
+                fh.write(np.ascontiguousarray(qx).tobytes())
+            if i == 3 and l1s:
+                fh.write(np.ascontiguousarray(mult).tobytes())
     os.replace(path + ".tmp", path)
     return q
 
@@ -229,11 +271,11 @@ def load_layered(path):
     mirror = bool(flags & 1)
     inputs = next((i for i in INPUT_SETS.values() if i.mirror == mirror and np.array_equal(i.layout, layout)), None) or Inputs("file", mirror, layout)
     at = 96
-    ft8 = False
+    ft8, xrows, l1s = False, 0, False
     if version == 5:
         flags = struct.unpack("<I", b[96:100])[0]
-        assert flags & ~1 == 0, f"unsupported flags {flags:#x}"
-        ft8, at = bool(flags & 1), 104
+        assert flags & ~(V5_FT8 | V5_THREATS | V5_PAIRS | V5_HM | V5_L1S) == 0, f"unsupported flags {flags:#x}"
+        ft8, xrows, l1s, at = bool(flags & V5_FT8), x_flags_rows(flags), bool(flags & V5_L1S), 104
     def take(dtype, n):
         nonlocal at
         a = np.frombuffer(b, dtype=dtype, count=n, offset=at)
@@ -241,34 +283,38 @@ def load_layered(path):
         return a
     qw = take("i1" if ft8 else "<i2", inputs.size * hidden).reshape(inputs.size, hidden)
     qb = take("<i2", hidden)
+    take("i1", xrows * hidden)  # extra inputs' rows (not evaluated here)
     q1 = take("i1", buckets * L1 * hidden).reshape(buckets, L1, hidden)
     l1_b = take("<f4", buckets * L1).reshape(buckets, L1)
+    mult = take("<f4", buckets * L1).reshape(buckets, L1) if l1s else np.full((buckets, L1), L1_SCALE, dtype="<f4")
     l2_w = take("<f4", buckets * L2 * L1).reshape(buckets, L2, L1)
     l2_b = take("<f4", buckets * L2).reshape(buckets, L2)
     l3_w = take("<f4", buckets * L2).reshape(buckets, L2)
     l3_b = take("<f4", buckets)
     assert at == len(b)
-    return inputs, (qw, qb, q1, l1_b, l2_w, l2_b, l3_w, l3_b)
+    return inputs, (qw, qb, q1, l1_b, l2_w, l2_b, l3_w, l3_b, mult)
 
 
 def int_eval_layered(q, batch, inputs=PLAIN):
-    """The engine's version 4 evaluation, bit for bit (f32, sums in the
+    """The engine's version 4/5 evaluation, bit for bit (f32, sums in the
     engine's order, no fused multiply-add). Changed 2026-12-03: the output
-    sum is a tree; check files written before then need rewriting
+    sum is a tree; 2026-12-07: pairwise products rounded, L1 multipliers per
+    output. Check files written before a change need rewriting
     (train/recheck.py)."""
     qw, qb = (np.asarray(x, dtype=np.int64) for x in q[:2])
     q1 = np.asarray(q[2], dtype=np.int64)
-    l1_b, l2_w, l2_b, l3_w, l3_b = q[3:]
+    l1_b, l2_w, l2_b, l3_w, l3_b = q[3:8]
+    mult = q[8] if len(q) > 8 else np.full(l1_b.shape, L1_SCALE, dtype=np.float32)
     hidden, half, n = qw.shape[1], qw.shape[1] // 2, len(batch)
     rows, f_us, f_them = features(batch, inputs)
     acc_us, acc_them = np.tile(qb, (n, 1)), np.tile(qb, (n, 1))
     np.add.at(acc_us, rows, qw[f_us])
     np.add.at(acc_them, rows, qw[f_them])
-    pair = lambda a: (np.clip(a[:, :half], 0, QA) * np.clip(a[:, half:], 0, QA)) >> 9
+    pair = lambda a: (np.clip(a[:, :half], 0, QA) * np.clip(a[:, half:], 0, QA) + 256) >> 9
     s = np.concatenate([pair(acc_us), pair(acc_them)], axis=1)  # [n][H]
     b = buckets(batch, len(l3_b))
     z1 = np.einsum("ni,nji->nj", s, q1[b])  # exact integers
-    c1 = np.clip(z1.astype(np.float32) * L1_SCALE + l1_b[b], np.float32(0), np.float32(1))
+    c1 = np.clip(z1.astype(np.float32) * mult[b] + l1_b[b], np.float32(0), np.float32(1))
     h1 = c1 * c1
     t = np.empty((n, L2), dtype=np.float32)
     for k in range(L2):
@@ -313,7 +359,7 @@ def int_eval(q, batch, inputs=PLAIN):
 
 def write_check(path, q, batch, inputs=PLAIN):
     """`fen;eval` lines for `ironrook checknet`."""
-    evals = int_eval_layered(q, batch, inputs) if len(q) == 8 else int_eval(q, batch, inputs)
+    evals = int_eval_layered(q, batch, inputs) if len(q) >= 8 else int_eval(q, batch, inputs)
     with open(path, "w") as f:
         for rec, e in zip(batch, evals):
             f.write(f"{fen(rec)};{int(e)}\n")

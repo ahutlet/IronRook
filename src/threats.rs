@@ -102,6 +102,9 @@ pub struct Tables {
     base: [[[u16; 2]; 16]; 16],
     /// hi * (hi - 1) / 2: pawn-pair rows before those whose larger end is hi.
     tri: [u16; 128],
+    /// [colour * 64 + square]: a pawn's number among the 96 pawn places
+    /// (48 squares on ranks 2-7 per colour); garbage elsewhere, but < 128.
+    pawn_sq: [u8; 128],
     /// Squares that pair with a pawn on each square (same and adjacent files,
     /// ranks 2-7, not the square itself).
     pub pair_mask: [u64; 64],
@@ -146,7 +149,8 @@ fn build() -> Tables {
         *m = files & !(rank_bb(0) | rank_bb(7)) & !bb(s);
     }
     let tri = std::array::from_fn(|h| (h * h.saturating_sub(1) / 2) as u16);
-    Tables { sq_base, empty, base, tri, pair_mask }
+    let pawn_sq = std::array::from_fn(|i| ((48 * (i >> 6) + (i & 63)).wrapping_sub(8) & 127) as u8);
+    Tables { sq_base, empty, base, tri, pawn_sq, pair_mask }
 }
 
 pub static TABLES: LazyLock<Tables> = LazyLock::new(build);
@@ -178,8 +182,8 @@ impl Layout {
     #[inline(always)]
     pub fn row(&self, t: &Tables, rec: u32, persp: usize, flip: u8) -> u16 {
         let s = (rec & 63) as usize ^ flip as usize;
-        let to = ((rec >> 6) & 63) as usize ^ flip as usize;
-        let a = ((rec >> 12) & 15) as usize ^ persp;
+        let to = ((rec >> 10) & 63) as usize ^ flip as usize;
+        let a = ((rec >> 6) & 15) as usize ^ persp;
         let v = ((rec >> 16) & 15) as usize ^ persp;
         if rec & PAIR != 0 {
             if !self.pairs {
@@ -210,36 +214,22 @@ impl Layout {
     pub fn rows_of(
         &self,
         t: &Tables,
-        recs: &[u32],
+        recs: &Records,
         persp: usize,
         flip: u8,
         add: &mut [u16; ROW_LIST],
         sub: &mut [u16; ROW_LIST],
         mut seen: impl FnMut(u32),
     ) -> (usize, usize) {
-        assert!(recs.len() <= MAX_RECORDS);
         let lim = self.rows as u32;
-        let pair_base = self.pair_base as u32;
         // Orientation is an xor on the fields: both squares, both colours.
-        let x = flip as u32 * 0x41 | persp as u32 * 0x11000;
+        let x = flip as u32 * FLIP_BITS | persp as u32 * SWAP_BITS;
         let (mut na, mut ns) = (0usize, 0usize);
-        for &r0 in recs {
-            let r = r0 ^ x;
-            let s = (r & 63) as usize;
-            let to = ((r >> 6) & 63) as usize;
-            let a = ((r >> 12) & 15) as usize;
-            let v = ((r >> 16) & 15) as usize;
-            let threat = t.base[a][v][(s < to) as usize] as u32
-                + t.sq_base[a][s] as u32
-                + (t.empty[a][s] & ((1u64 << to) - 1)).count_ones();
-            let ia = (48 * (a & 1) + s).wrapping_sub(8) & 127;
-            let ib = (48 * (v & 1) + to).wrapping_sub(8) & 127;
-            let pair = pair_base + t.tri[ia.max(ib)] as u32 + ia.min(ib) as u32;
-            let m = 0u32.wrapping_sub((r >> 21) & 1);
-            let row = (pair & m) | (threat & !m);
+        let mut put = |row: u32, r: u32| {
             let ok = row < lim;
             let plus = r & ADD != 0;
-            // SAFETY: na, ns <= the records seen so far < MAX_RECORDS < ROW_LIST.
+            // SAFETY: na, ns <= the records seen so far <= MAX_RECORDS < ROW_LIST
+            // (Records never holds more than MAX_RECORDS).
             unsafe {
                 *add.get_unchecked_mut(na) = row as u16;
                 *sub.get_unchecked_mut(ns) = row as u16;
@@ -247,6 +237,26 @@ impl Layout {
             na += (ok & plus) as usize;
             ns += (ok & !plus) as usize;
             seen(if ok { row } else { 0 });
+        };
+        let (base, sq_base, empty) = (t.base.as_flattened().as_flattened(), t.sq_base.as_flattened(), t.empty.as_flattened());
+        for &r0 in recs.threats() {
+            let r = r0 ^ x;
+            let i = (r & 0x3ff) as usize; // attacker * 64 + from
+            let to = (r >> 10) & 63;
+            let lt = ((r & 63) < to) as usize;
+            // NONE bases push the sum past every row.
+            let row = base[((r >> 21) & 0x1fe) as usize | lt] as u32
+                + sq_base[i] as u32
+                + (empty[i] & ((1u64 << to) - 1)).count_ones();
+            put(row, r);
+        }
+        let pair_base = self.pair_base as u32;
+        for &r0 in recs.pairs() {
+            let r = r0 ^ x;
+            // Pawns (pieces 0, 1): colour * 64 + square in 7 bits.
+            let ia = t.pawn_sq[(r & 0x7f) as usize] as usize;
+            let ib = t.pawn_sq[((r >> 10) & 0x7f) as usize] as usize;
+            put(pair_base + t.tri[ia.max(ib)] as u32 + ia.min(ib) as u32, r);
         }
         (na, ns)
     }
@@ -302,12 +312,26 @@ pub fn hm_bucket(halfmove: u16) -> u8 {
     (halfmove / 10).min(HM_BUCKETS as u16 - 1) as u8
 }
 
+// A record, laid out so the decoder's table indices are bit fields:
+//   bits 0-5 from square, 6-9 attacker piece (so 0-9 = attacker * 64 + from),
+//   10-15 to square, 16-19 victim piece, 20 ADD, 21 PAIR,
+//   22-29 attacker * 16 + victim again (the base table's index).
+// Orientation: the squares xor the flip; the other side's view xors every
+// piece's colour bit (bit 0 of each piece field).
 const ADD: u32 = 1 << 20;
 const PAIR: u32 = 1 << 21;
+const FLIP_BITS: u32 = 1 | 1 << 10;
+const SWAP_BITS: u32 = 1 << 6 | 1 << 16 | 1 << 22 | 1 << 26;
 
 #[inline(always)]
 fn record(a: u8, s: usize, to: usize, v: u8, add: bool, pair: bool) -> u32 {
-    s as u32 | (to as u32) << 6 | (a as u32) << 12 | (v as u32) << 16 | if add { ADD } else { 0 } | if pair { PAIR } else { 0 }
+    s as u32
+        | (a as u32) << 6
+        | (to as u32) << 10
+        | (v as u32) << 16
+        | if add { ADD } else { 0 }
+        | if pair { PAIR } else { 0 }
+        | ((a as u32) << 4 | v as u32) << 22
 }
 
 /// Whether a record adds its row (else removes it).
@@ -328,23 +352,25 @@ fn attacks(p: u8, s: usize, occ: u64) -> u64 {
     }
 }
 
-/// A move's changes as raw records.
+/// A move's changes as raw records: threats from the front of one array,
+/// pawn pairs from its back (decoded by separate loops).
 #[derive(Clone, Copy)]
 pub struct Records {
     rec: [u32; MAX_RECORDS],
     n: usize,
+    p: usize,
 }
 
 impl Default for Records {
     fn default() -> Self {
-        Records { rec: [0; MAX_RECORDS], n: 0 }
+        Records { rec: [0; MAX_RECORDS], n: 0, p: 0 }
     }
 }
 
 impl Records {
     #[inline(always)]
     fn push(&mut self, r: u32) {
-        if self.n < MAX_RECORDS {
+        if self.n + self.p < MAX_RECORDS {
             self.rec[self.n] = r;
             self.n += 1;
         } else {
@@ -352,38 +378,61 @@ impl Records {
         }
     }
 
+    #[inline(always)]
+    fn push_pair(&mut self, r: u32) {
+        if self.n + self.p < MAX_RECORDS {
+            self.p += 1;
+            self.rec[MAX_RECORDS - self.p] = r;
+        } else {
+            debug_assert!(false, "threat record overflow");
+        }
+    }
+
     pub fn len(&self) -> usize {
-        self.n
+        self.n + self.p
     }
 
     pub fn is_empty(&self) -> bool {
-        self.n == 0
+        self.len() == 0
     }
 
-    pub fn as_slice(&self) -> &[u32] {
+    /// Threat records, in the order made.
+    pub fn threats(&self) -> &[u32] {
         &self.rec[..self.n]
+    }
+
+    /// Pawn-pair records (reverse order made; pairs are independent of threats).
+    pub fn pairs(&self) -> &[u32] {
+        &self.rec[MAX_RECORDS - self.p..]
     }
 
     pub fn clear(&mut self) {
         self.n = 0;
+        self.p = 0;
     }
 
     /// What `m` changes in `pos` (nothing for a null move). Never truncates
     /// in legal chess (asserted in debug builds).
     pub fn of_move(&mut self, pos: &Position, m: Move, threats: bool, pairs: bool) {
-        self.n = 0;
+        self.of_saved(&Before::new(pos, m), threats, pairs);
+    }
+
+    /// `of_move` from a saved copy of the board.
+    pub fn of_saved(&mut self, before: &Before, threats: bool, pairs: bool) {
+        self.clear();
+        let m = before.m;
         if m.is_null() || !(threats || pairs) {
             return;
         }
-        let mut b = Scratch { pieces: pos.pieces, colors: pos.colors, board: pos.board, threats, pairs };
+        let mut b = Scratch { pieces: before.pieces, colors: before.colors, board: before.board, threats, pairs };
         let (from, to, flag) = (m.from(), m.to(), m.flag());
-        let p = pos.board[from];
+        let p = before.board[from];
         if m.is_capture() {
             let cap = if flag == Move::EP { to ^ 8 } else { to };
             b.remove(cap, self);
         }
         b.remove(from, self);
-        let placed = if m.is_promo() { make_piece(pos.stm, m.promo_piece()) } else { p };
+        let placed = if m.is_promo() { make_piece(before.stm as usize, m.promo_piece()) } else { p };
         b.put(to, placed, self);
         if flag == Move::KING_CASTLE {
             let r = b.remove(to + 1, self);
@@ -392,6 +441,30 @@ impl Records {
             let r = b.remove(to - 2, self);
             b.put(to + 1, r, self);
         }
+    }
+}
+
+/// What a move's records need of the position before it, saved when the
+/// move is made so the records can be built later, only if needed.
+#[derive(Clone, Copy)]
+pub struct Before {
+    pieces: [u64; 6],
+    colors: [u64; 2],
+    board: [u8; 64],
+    stm: u8,
+    m: Move,
+}
+
+impl Default for Before {
+    fn default() -> Self {
+        Before { pieces: [0; 6], colors: [0; 2], board: [NO_PIECE; 64], stm: 0, m: Move::NULL }
+    }
+}
+
+impl Before {
+    #[inline(always)]
+    pub fn new(pos: &Position, m: Move) -> Before {
+        Before { pieces: pos.pieces, colors: pos.colors, board: pos.board, stm: pos.stm as u8, m }
     }
 }
 
@@ -433,7 +506,7 @@ impl Scratch {
             let mut partners = TABLES.pair_mask[s] & self.pieces[PAWN];
             while partners != 0 {
                 let to = pop_lsb(&mut partners);
-                out.push(record(p, s, to, self.board[to], add, true));
+                out.push_pair(record(p, s, to, self.board[to], add, true));
             }
         }
         if !self.threats {
@@ -527,7 +600,23 @@ mod tests {
                 for persp in [WHITE, BLACK] {
                     for flip in [56 * persp as u8, 56 * persp as u8 ^ 7] {
                         let mut rows = sorted_active(l, pos, persp, flip);
-                        for &r in recs.as_slice() {
+                        // The fast decoder gives the same rows.
+                        let (mut fa, mut fs) = ([0u16; ROW_LIST], [0u16; ROW_LIST]);
+                        let (na, ns) = l.rows_of(t, &recs, persp, flip, &mut fa, &mut fs, |_| ());
+                        let (mut sa, mut ss) = (fa[..na].to_vec(), fs[..ns].to_vec());
+                        let (mut ea, mut es) = (Vec::new(), Vec::new());
+                        for &r in recs.threats().iter().chain(recs.pairs()) {
+                            let row = l.row(t, r, persp, flip);
+                            if row != NONE {
+                                if is_add(r) { ea.push(row) } else { es.push(row) }
+                            }
+                        }
+                        sa.sort_unstable();
+                        ss.sort_unstable();
+                        ea.sort_unstable();
+                        es.sort_unstable();
+                        assert_eq!((sa, ss), (ea, es), "fast rows differ: {} then {:?}", pos.to_fen(), m);
+                        for &r in recs.threats().iter().chain(recs.pairs()) {
                             let row = l.row(t, r, persp, flip);
                             if row == NONE {
                                 continue;

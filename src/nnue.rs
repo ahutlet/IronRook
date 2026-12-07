@@ -29,7 +29,7 @@
 //! f32, L2 weights [buckets][L2][L1] f32, L2 biases [buckets][L2] f32,
 //! output weights [buckets][L2] f32, output biases [buckets] f32. Each
 //! perspective's accumulator (side to move first) is clamped to 0..QA and
-//! multiplied pairwise, a[i]·a[i + H/2] >> 9 (0..127), giving H/2 bytes each; L1 sums
+//! multiplied pairwise, (a[i]·a[i + H/2] + 256) >> 9 (0..127), giving H/2 bytes each; L1 sums
 //! those times its weights in integers, then everything is f32 (summed in
 //! order, no fused multiply-add, so the trainer's numpy check matches
 //! exactly), with SCReLU (clamp to 0..1, squared) after L1 and L2;
@@ -161,6 +161,9 @@ pub struct Layers {
     /// weights for 8 outputs.
     pub l1_blocks: Aligned<i8>,
     pub l1_b: Vec<f32>,
+    /// [buckets][L1]: what each L1 output's integer sum is multiplied by
+    /// (L1_SCALE unless the net gives its own scale per output, V5_L1S).
+    pub l1_s: Vec<f32>,
     /// [buckets][L2][L1]
     pub l2_w: Vec<f32>,
     /// The same, transposed ([buckets][L1][L2]): the L2 loop then runs over
@@ -227,6 +230,17 @@ pub struct RowGroup<'a> {
     pub sub: &'a [u16],
 }
 
+/// Rows of a 16-bit weight table (the piece-square inputs of versions 1-4)
+/// to add and subtract.
+#[derive(Clone, Copy)]
+pub struct Rows16<'a> {
+    pub w: &'a [i16],
+    pub add: &'a [u16],
+    pub sub: &'a [u16],
+}
+
+const NO_ROWS16: Rows16 = Rows16 { w: &[], add: &[], sub: &[] };
+
 /// `x_rows` over one table after checking every row lies inside it.
 ///
 /// # Safety
@@ -234,22 +248,26 @@ pub struct RowGroup<'a> {
 #[inline(always)]
 unsafe fn rows8<const H: usize>(w: &[i8], src: *const i16, dst: *mut i16, add: &[u16], sub: &[u16]) {
     // SAFETY: passed on.
-    unsafe { rows8_groups::<H>(&[RowGroup { w, add, sub }], src, dst) }
+    unsafe { rows8_groups::<H>(NO_ROWS16, &[RowGroup { w, add, sub }], src, dst) }
 }
 
-/// `dst = src + every group's added rows - its removed rows`, rows checked.
+/// `dst = src + every group's added rows - its removed rows` (16-bit rows
+/// first, then the 8-bit groups), rows checked.
 ///
 /// # Safety
 /// src and dst must hold H lanes (they may be the same buffer).
 #[inline(always)]
-pub unsafe fn rows8_groups<const H: usize>(groups: &[RowGroup], src: *const i16, dst: *mut i16) {
+pub unsafe fn rows8_groups<const H: usize>(p16: Rows16, groups: &[RowGroup], src: *const i16, dst: *mut i16) {
+    for &r in p16.add.iter().chain(p16.sub) {
+        assert!((r as usize + 1) * H <= p16.w.len());
+    }
     for g in groups {
         for &r in g.add.iter().chain(g.sub) {
             assert!((r as usize + 1) * H <= g.w.len());
         }
     }
     // SAFETY: rows checked above; lanes by the caller.
-    unsafe { x_rows::<H>(groups, src, dst) }
+    unsafe { x_rows::<H>(p16, groups, src, dst) }
 }
 
 /// `dst = src + the added rows - the removed rows` of every group (8-bit rows
@@ -261,7 +279,7 @@ pub unsafe fn rows8_groups<const H: usize>(groups: &[RowGroup], src: *const i16,
 /// Every row must lie inside its table; src and dst hold H lanes.
 #[cfg(all(target_arch = "x86_64", target_feature = "avx512bw"))]
 #[inline(always)]
-unsafe fn x_rows<const H: usize>(groups: &[RowGroup], src: *const i16, dst: *mut i16) {
+unsafe fn x_rows<const H: usize>(p16: Rows16, groups: &[RowGroup], src: *const i16, dst: *mut i16) {
     use std::arch::x86_64::*;
     const K: usize = 8;
     unsafe {
@@ -269,6 +287,18 @@ unsafe fn x_rows<const H: usize>(groups: &[RowGroup], src: *const i16, dst: *mut
             let mut r = [_mm512_setzero_si512(); K];
             for (k, v) in r.iter_mut().enumerate() {
                 *v = _mm512_loadu_si512(src.add(c + 32 * k) as *const _);
+            }
+            for &a in p16.add {
+                let p = p16.w.as_ptr().add(a as usize * H + c);
+                for (k, v) in r.iter_mut().enumerate() {
+                    *v = _mm512_add_epi16(*v, _mm512_loadu_si512(p.add(32 * k) as *const _));
+                }
+            }
+            for &s in p16.sub {
+                let p = p16.w.as_ptr().add(s as usize * H + c);
+                for (k, v) in r.iter_mut().enumerate() {
+                    *v = _mm512_sub_epi16(*v, _mm512_loadu_si512(p.add(32 * k) as *const _));
+                }
             }
             for g in groups {
                 let w = g.w.as_ptr();
@@ -295,7 +325,7 @@ unsafe fn x_rows<const H: usize>(groups: &[RowGroup], src: *const i16, dst: *mut
 /// AVX2: 8 ymm (128 lanes) per tile.
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2", not(target_feature = "avx512bw")))]
 #[inline(always)]
-unsafe fn x_rows<const H: usize>(groups: &[RowGroup], src: *const i16, dst: *mut i16) {
+unsafe fn x_rows<const H: usize>(p16: Rows16, groups: &[RowGroup], src: *const i16, dst: *mut i16) {
     use std::arch::x86_64::*;
     const K: usize = 8;
     unsafe {
@@ -303,6 +333,18 @@ unsafe fn x_rows<const H: usize>(groups: &[RowGroup], src: *const i16, dst: *mut
             let mut r = [_mm256_setzero_si256(); K];
             for (k, v) in r.iter_mut().enumerate() {
                 *v = _mm256_loadu_si256(src.add(c + 16 * k) as *const __m256i);
+            }
+            for &a in p16.add {
+                let p = p16.w.as_ptr().add(a as usize * H + c);
+                for (k, v) in r.iter_mut().enumerate() {
+                    *v = _mm256_add_epi16(*v, _mm256_loadu_si256(p.add(16 * k) as *const __m256i));
+                }
+            }
+            for &s in p16.sub {
+                let p = p16.w.as_ptr().add(s as usize * H + c);
+                for (k, v) in r.iter_mut().enumerate() {
+                    *v = _mm256_sub_epi16(*v, _mm256_loadu_si256(p.add(16 * k) as *const __m256i));
+                }
             }
             for g in groups {
                 let w = g.w.as_ptr();
@@ -330,7 +372,7 @@ unsafe fn x_rows<const H: usize>(groups: &[RowGroup], src: *const i16, dst: *mut
 /// 8 lanes in one instruction.
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
-unsafe fn x_rows<const H: usize>(groups: &[RowGroup], src: *const i16, dst: *mut i16) {
+unsafe fn x_rows<const H: usize>(p16: Rows16, groups: &[RowGroup], src: *const i16, dst: *mut i16) {
     use std::arch::aarch64::*;
     const K: usize = 16;
     unsafe {
@@ -338,6 +380,18 @@ unsafe fn x_rows<const H: usize>(groups: &[RowGroup], src: *const i16, dst: *mut
             let mut r = [vdupq_n_s16(0); K];
             for (k, v) in r.iter_mut().enumerate() {
                 *v = vld1q_s16(src.add(c + 8 * k));
+            }
+            for &a in p16.add {
+                let p = p16.w.as_ptr().add(a as usize * H + c);
+                for (k, v) in r.iter_mut().enumerate() {
+                    *v = vaddq_s16(*v, vld1q_s16(p.add(8 * k)));
+                }
+            }
+            for &s in p16.sub {
+                let p = p16.w.as_ptr().add(s as usize * H + c);
+                for (k, v) in r.iter_mut().enumerate() {
+                    *v = vsubq_s16(*v, vld1q_s16(p.add(8 * k)));
+                }
             }
             for g in groups {
                 let w = g.w.as_ptr();
@@ -368,13 +422,25 @@ unsafe fn x_rows<const H: usize>(groups: &[RowGroup], src: *const i16, dst: *mut
 /// Portable: tiles of 128 lanes.
 #[cfg(not(any(all(target_arch = "x86_64", target_feature = "avx2"), target_arch = "aarch64")))]
 #[inline(always)]
-unsafe fn x_rows<const H: usize>(groups: &[RowGroup], src: *const i16, dst: *mut i16) {
+unsafe fn x_rows<const H: usize>(p16: Rows16, groups: &[RowGroup], src: *const i16, dst: *mut i16) {
     const T: usize = 128;
     unsafe {
         for c in (0..H).step_by(T) {
             let mut t = [0i16; T];
             for (i, v) in t.iter_mut().enumerate() {
                 *v = *src.add(c + i);
+            }
+            for &a in p16.add {
+                let p = p16.w.as_ptr().add(a as usize * H + c);
+                for (i, v) in t.iter_mut().enumerate() {
+                    *v = v.wrapping_add(*p.add(i));
+                }
+            }
+            for &s in p16.sub {
+                let p = p16.w.as_ptr().add(s as usize * H + c);
+                for (i, v) in t.iter_mut().enumerate() {
+                    *v = v.wrapping_sub(*p.add(i));
+                }
             }
             for g in groups {
                 let w = g.w.as_ptr();
@@ -410,6 +476,30 @@ impl Default for XAcc {
     fn default() -> Self {
         XAcc { v: [[0; MAX_HIDDEN]; 2] }
     }
+}
+
+/// How `persp` sees the board with its king on `king_sq`, for king buckets
+/// `layout` (by the king's square from its own side), mirrored or not.
+#[inline]
+pub fn orient_with(layout: &[u8; 64], mirror: bool, king_sq: usize, persp: usize) -> Orient {
+    let vflip = if persp == BLACK { 56 } else { 0 };
+    let k = king_sq ^ vflip;
+    let mirrored = mirror && file_of(k) >= 4;
+    Orient { base: layout[k] as u32 * INPUTS as u32, flip: (vflip ^ if mirrored { 7 } else { 0 }) as u8 }
+}
+
+/// A position's inputs from `persp`'s view, exactly as the engine computes
+/// them (for trainers): the piece-square feature numbers (king buckets
+/// `layout`, mirrored or not) into `psq`, and the extra inputs' rows (`x`)
+/// into `rows`. A net's feature table has one row per number.
+pub fn inputs_of(pos: &Position, layout: &[u8; 64], mirror: bool, x: &crate::threats::Layout, persp: usize, psq: &mut Vec<u32>, rows: &mut Vec<u16>) {
+    let o = orient_with(layout, mirror, pos.king_sq(persp), persp);
+    let mut occ = pos.occ();
+    while occ != 0 {
+        let sq = pop_lsb(&mut occ);
+        psq.push(feature(o, persp, pos.board[sq], sq) as u32);
+    }
+    x.active(pos, persp, o.flip, rows);
 }
 
 #[inline(always)]
@@ -458,6 +548,11 @@ const V5_FT8: u32 = 1;
 const V5_THREATS: u32 = 2;
 const V5_PAIRS: u32 = 4;
 const V5_HM: u32 = 8;
+/// Each L1 output has its own weight scale (weights = round(w · s), at most
+/// 127 in size): [buckets][L1] f32 multipliers 512 / (255² · s) follow L1's
+/// bias. Weights are mostly far below 1, where one scale of 64 left most of
+/// them a step or two (18 cp mean error vs the float net; 7 cp per output).
+const V5_L1S: u32 = 16;
 
 impl Network {
     pub fn from_bytes(b: &[u8]) -> Result<Box<Network>, String> {
@@ -499,14 +594,15 @@ impl Network {
                 return Err(format!("unsupported layer sizes {} and {} (supported: {L1}, {L2})", word(88), word(92)));
             }
             let flags = if version == 5 { word(96) } else { 0 };
-            if flags & !(V5_FT8 | V5_THREATS | V5_PAIRS | V5_HM) != 0 {
+            if flags & !(V5_FT8 | V5_THREATS | V5_PAIRS | V5_HM | V5_L1S) != 0 {
                 return Err(format!("unsupported network features (flags {flags:#x})"));
             }
             let ft8 = flags & V5_FT8 != 0;
             let x = crate::threats::Layout::new(flags & V5_THREATS != 0, flags & V5_PAIRS != 0, flags & V5_HM != 0);
             let ft0 = if ft8 { inputs * hidden + 2 * hidden } else { 2 * (inputs * hidden + hidden) };
             let ft = ft0 + x.rows * hidden;
-            let want = header + ft + buckets * L1 * hidden + 4 * buckets * (L1 + L2 * L1 + L2 + L2 + 1);
+            let l1s = flags & V5_L1S != 0;
+            let want = header + ft + buckets * L1 * hidden + 4 * buckets * (L1 + L2 * L1 + L2 + L2 + 1) + if l1s { 4 * buckets * L1 } else { 0 };
             if b.len() != want {
                 return Err(format!("network file is {} bytes, expected {want}", b.len()));
             }
@@ -529,6 +625,10 @@ impl Network {
                 v
             };
             let l1_b = f32s(buckets * L1);
+            let l1_s = if l1s { f32s(buckets * L1) } else { vec![L1_SCALE; buckets * L1] };
+            if !l1_s.iter().all(|s| s.is_finite() && *s > 0.0) {
+                return Err("bad L1 scales".into());
+            }
             let l2_w = f32s(buckets * L2 * L1);
             let l2_b = f32s(buckets * L2);
             let l3_w = f32s(buckets * L2);
@@ -542,7 +642,7 @@ impl Network {
                     }
                 }
             }
-            let layers = Some(Box::new(Layers { l1_w, l1_blocks: l1_blocks.into(), l1_b, l2_w, l2_wt, l2_b, l3_w, l3_b, sparse: false }));
+            let layers = Some(Box::new(Layers { l1_w, l1_blocks: l1_blocks.into(), l1_b, l1_s, l2_w, l2_wt, l2_b, l3_w, l3_b, sparse: false }));
             let mut net = Box::new(Network {
                 hidden, buckets, mirror, kbuckets, layout, ft_w: ft_w.into(), ft_w8: ft_w8.into(), x, x_w: x_w.into(), ft_b, out_w: Vec::new(), out_b: Vec::new(), layers,
                 id: next_net_id(),
@@ -583,7 +683,7 @@ impl Network {
                         let i = 4 * q + k;
                         let x = v[i].clamp(0, QA as i16) as i32;
                         let y = v[i + h / 2].clamp(0, QA as i16) as i32;
-                        (x * y) >> 9 != 0
+                        (x * y + 256) >> 9 != 0
                     });
                     on += nz as usize;
                     all += 1;
@@ -614,10 +714,7 @@ impl Network {
     /// How `persp` sees the board with its king on `king_sq`.
     #[inline]
     pub fn orient(&self, king_sq: usize, persp: usize) -> Orient {
-        let vflip = if persp == BLACK { 56 } else { 0 };
-        let k = king_sq ^ vflip;
-        let mirrored = self.mirror && file_of(k) >= 4;
-        Orient { base: self.layout[k] as u32 * INPUTS as u32, flip: (vflip ^ if mirrored { 7 } else { 0 }) as u8 }
+        orient_with(&self.layout, self.mirror, king_sq, persp)
     }
 
     /// Whether `m` moves the side to move's king into another king bucket
@@ -876,6 +973,54 @@ impl Network {
     fn x_update_h<const H: usize>(&self, src: &[i16; MAX_HIDDEN], dst: &mut [i16; MAX_HIDDEN], add: &[u16], sub: &[u16]) {
         // SAFETY: the accumulators hold MAX_HIDDEN >= H lanes.
         unsafe { rows8::<H>(&self.x_w, src.as_ptr(), dst.as_mut_ptr(), add, sub) }
+    }
+
+    /// Combined accumulators (piece-square and extra inputs summed in one):
+    /// `dst = src + piece-square rows (this net's 8- or 16-bit table) + extra-input
+    /// rows`, all in one pass over the lanes. `dst` may be `src`.
+    ///
+    /// # Safety
+    /// `src` and `dst` must each hold MAX_HIDDEN lanes.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn combined_update(&self, src: *const i16, dst: *mut i16, psq_add: &[u16], psq_sub: &[u16], x_add: &[u16], x_sub: &[u16]) {
+        // SAFETY: lanes by the caller; rows checked by rows8_groups.
+        unsafe {
+            match self.hidden {
+                256 => self.combined_h::<256>(src, dst, psq_add, psq_sub, x_add, x_sub),
+                512 => self.combined_h::<512>(src, dst, psq_add, psq_sub, x_add, x_sub),
+                768 => self.combined_h::<768>(src, dst, psq_add, psq_sub, x_add, x_sub),
+                _ => self.combined_h::<1024>(src, dst, psq_add, psq_sub, x_add, x_sub),
+            }
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn combined_h<const H: usize>(&self, src: *const i16, dst: *mut i16, psq_add: &[u16], psq_sub: &[u16], x_add: &[u16], x_sub: &[u16]) {
+        let x = RowGroup { w: &self.x_w, add: x_add, sub: x_sub };
+        // SAFETY: passed on.
+        unsafe {
+            if self.ft_w8.is_empty() {
+                rows8_groups::<H>(Rows16 { w: &self.ft_w, add: psq_add, sub: psq_sub }, &[x], src, dst)
+            } else {
+                rows8_groups::<H>(NO_ROWS16, &[RowGroup { w: &self.ft_w8, add: psq_add, sub: psq_sub }, x], src, dst)
+            }
+        }
+    }
+
+    /// Perspective `persp`'s combined accumulator for `pos` from scratch: the
+    /// piece-square part through `cache`, then every active extra input.
+    pub fn refresh_combined(&self, pos: &Position, cache: &mut RefreshCache, acc: &mut Accumulator, persp: usize) {
+        self.refresh_cached_sides(pos, cache, acc, &[persp]);
+        let mut rows = Vec::with_capacity(160);
+        self.x.active(pos, persp, acc.orient[persp].flip, &mut rows);
+        let v = acc.v[persp].as_mut_ptr();
+        // SAFETY: the accumulator holds MAX_HIDDEN lanes; in place is allowed.
+        unsafe { self.combined_update(v, v, &[], &[], &rows, &[]) }
+    }
+
+    /// The evaluation from a combined accumulator (extra inputs included).
+    pub fn evaluate_combined(&self, acc: &Accumulator, pos: &Position) -> i32 {
+        self.evaluate_core(acc, None, pos)
     }
 
     /// 8-bit piece-square rows applied with the same register tiles.
@@ -1335,7 +1480,7 @@ fn l1_sparse(s: &[u8], blocks: &[i8], nz: &[u16]) -> [i32; L1] {
 
 /// ARM: the pairwise products and L1 in one pass, 16 inputs at a time, so the
 /// products (arithmetic) overlap L1's weight loads. Per 16: x = clamp(a, 0,
-/// 255) << 6 (a saturating shift, then a cap) and y = min(b, 255); `sqdmulh` gives (2·x·y) >> 16 = (a·b) >> 9
+/// 255) << 6 (a saturating shift, then a cap) and y = min(b, 255); `sqrdmulh` gives (2·x·y + 2^15) >> 16 = (a·b + 256) >> 9
 /// (a negative y gives a negative product, which the unsigned narrowing
 /// saturates to 0, as clamping y would). Exact; same sums as `l1_sums`.
 #[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
@@ -1362,7 +1507,7 @@ fn l1_fused_neon<const H: usize, const X: bool>(acc: &Accumulator, xa: *const XA
                 let x1 = vreinterpretq_s16_u16(vminq_u16(vqshluq_n_s16::<6>(ld(16 * g + 8)), cap));
                 let y0 = vminq_s16(ld(half + 16 * g), top);
                 let y1 = vminq_s16(ld(half + 16 * g + 8), top);
-                let p = vqmovun_high_s16(vqmovun_s16(vqdmulhq_s16(x0, y0)), vqdmulhq_s16(x1, y1));
+                let p = vqmovun_high_s16(vqmovun_s16(vqrdmulhq_s16(x0, y0)), vqrdmulhq_s16(x1, y1));
                 let x = vreinterpretq_s8_u8(p);
                 let w = blocks.as_ptr().add((k * half + 16 * g) * L1);
                 let w0 = vld1q_s8_x4(w);
@@ -1396,9 +1541,10 @@ fn l1_fused_neon<const H: usize, const X: bool>(acc: &Accumulator, xa: *const XA
 }
 
 /// The pairwise products of both perspectives (side to move first), AVX2:
-/// x = clamp(a, 0, 255) << 7, y = min(b, 255); the signed high product is
-/// (x·y) >> 16 = (a·b) >> 9, and a negative y gives a negative product that
-/// the unsigned packing saturates to 0, as clamping y would. Exact.
+/// x = clamp(a, 0, 255) << 6, y = min(b, 255); the rounded high product is
+/// (x·y + 2^14) >> 15 = (a·b + 256) >> 9, and a negative y gives a product
+/// of at most 0 that the unsigned packing saturates to 0, as clamping y
+/// would. Exact.
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
 #[inline(always)]
 fn pairwise<const H: usize, const X: bool>(acc: &Accumulator, xa: *const XAcc, stm: usize, s: &mut [u8; H]) {
@@ -1418,11 +1564,11 @@ fn pairwise<const H: usize, const X: bool>(acc: &Accumulator, xa: *const XAcc, s
                     let a = _mm256_loadu_si256(v.add(i) as *const __m256i);
                     if X { _mm256_add_epi16(a, _mm256_loadu_si256(xv.add(i) as *const __m256i)) } else { a }
                 };
-                let x0 = _mm256_slli_epi16::<7>(_mm256_min_epi16(_mm256_max_epi16(ld(32 * g), zero), top));
-                let x1 = _mm256_slli_epi16::<7>(_mm256_min_epi16(_mm256_max_epi16(ld(32 * g + 16), zero), top));
+                let x0 = _mm256_slli_epi16::<6>(_mm256_min_epi16(_mm256_max_epi16(ld(32 * g), zero), top));
+                let x1 = _mm256_slli_epi16::<6>(_mm256_min_epi16(_mm256_max_epi16(ld(32 * g + 16), zero), top));
                 let y0 = _mm256_min_epi16(ld(half + 32 * g), top);
                 let y1 = _mm256_min_epi16(ld(half + 32 * g + 16), top);
-                let p = _mm256_packus_epi16(_mm256_mulhi_epi16(x0, y0), _mm256_mulhi_epi16(x1, y1));
+                let p = _mm256_packus_epi16(_mm256_mulhrs_epi16(x0, y0), _mm256_mulhrs_epi16(x1, y1));
                 // packus works per 128-bit lane: restore the element order.
                 let p = _mm256_permute4x64_epi64::<0b11_01_10_00>(p);
                 _mm256_storeu_si256(s.as_mut_ptr().add(k * half + 32 * g) as *mut __m256i, p);
@@ -1431,8 +1577,8 @@ fn pairwise<const H: usize, const X: bool>(acc: &Accumulator, xa: *const XAcc, s
     }
 }
 
-/// The pairwise products of both perspectives (side to move first), in
-/// 16-bit lanes: 255 · 255 < 65536, so the unsigned product is exact.
+/// The pairwise products of both perspectives (side to move first), rounded,
+/// in 16-bit lanes: 255 · 255 + 256 < 65536, so the unsigned sum is exact.
 #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
 #[inline(always)]
 fn pairwise<const H: usize, const X: bool>(acc: &Accumulator, xa: *const XAcc, stm: usize, s: &mut [u8; H]) {
@@ -1446,7 +1592,7 @@ fn pairwise<const H: usize, const X: bool>(acc: &Accumulator, xa: *const XAcc, s
         for i in 0..half {
             let x = ld(i).clamp(0, QA as i16) as u16;
             let y = ld(i + half).clamp(0, QA as i16) as u16;
-            out[i] = (x.wrapping_mul(y) >> 9) as u8;
+            out[i] = ((x * y + 256) >> 9) as u8;
         }
     }
 }
@@ -1459,6 +1605,7 @@ fn pairwise<const H: usize, const X: bool>(acc: &Accumulator, xa: *const XAcc, s
 fn layered_tail(l: &Layers, z: &[i32; L1], b: usize) -> i32 {
     use std::arch::aarch64::*;
     let l1b: &[f32; L1] = l.l1_b[b * L1..(b + 1) * L1].try_into().unwrap();
+    let l1s: &[f32; L1] = l.l1_s[b * L1..(b + 1) * L1].try_into().unwrap();
     let l2b: &[f32; L2] = l.l2_b[b * L2..(b + 1) * L2].try_into().unwrap();
     let l2wt: &[f32; L1 * L2] = l.l2_wt[b * L1 * L2..(b + 1) * L1 * L2].try_into().unwrap();
     let l3w: &[f32; L2] = l.l3_w[b * L2..(b + 1) * L2].try_into().unwrap();
@@ -1469,7 +1616,7 @@ fn layered_tail(l: &Layers, z: &[i32; L1], b: usize) -> i32 {
         let mut h1 = [0f32; L1];
         for v in 0..L1 / 4 {
             let zf = vcvtq_f32_s32(vld1q_s32(z.as_ptr().add(4 * v)));
-            let c = vaddq_f32(vmulq_n_f32(zf, L1_SCALE), vld1q_f32(l1b.as_ptr().add(4 * v)));
+            let c = vaddq_f32(vmulq_f32(zf, vld1q_f32(l1s.as_ptr().add(4 * v))), vld1q_f32(l1b.as_ptr().add(4 * v)));
             let c = vminq_f32(vmaxq_f32(c, f0), f1);
             vst1q_f32(h1.as_mut_ptr().add(4 * v), vmulq_f32(c, c));
         }
@@ -1506,6 +1653,7 @@ fn layered_tail(l: &Layers, z: &[i32; L1], b: usize) -> i32 {
 fn layered_tail(l: &Layers, z: &[i32; L1], b: usize) -> i32 {
     use std::arch::x86_64::*;
     let l1b: &[f32; L1] = l.l1_b[b * L1..(b + 1) * L1].try_into().unwrap();
+    let l1s: &[f32; L1] = l.l1_s[b * L1..(b + 1) * L1].try_into().unwrap();
     let l2b: &[f32; L2] = l.l2_b[b * L2..(b + 1) * L2].try_into().unwrap();
     let l2wt: &[f32; L1 * L2] = l.l2_wt[b * L1 * L2..(b + 1) * L1 * L2].try_into().unwrap();
     let l3w: &[f32; L2] = l.l3_w[b * L2..(b + 1) * L2].try_into().unwrap();
@@ -1513,11 +1661,10 @@ fn layered_tail(l: &Layers, z: &[i32; L1], b: usize) -> i32 {
     // above (L1 = 16, L2 = 32).
     unsafe {
         let (f0, f1) = (_mm256_setzero_ps(), _mm256_set1_ps(1.0));
-        let scale = _mm256_set1_ps(L1_SCALE);
         let mut h1 = [0f32; L1];
         for v in 0..L1 / 8 {
             let zf = _mm256_cvtepi32_ps(_mm256_loadu_si256(z.as_ptr().add(8 * v) as *const __m256i));
-            let c = _mm256_add_ps(_mm256_mul_ps(zf, scale), _mm256_loadu_ps(l1b.as_ptr().add(8 * v)));
+            let c = _mm256_add_ps(_mm256_mul_ps(zf, _mm256_loadu_ps(l1s.as_ptr().add(8 * v))), _mm256_loadu_ps(l1b.as_ptr().add(8 * v)));
             let c = _mm256_min_ps(_mm256_max_ps(c, f0), f1);
             _mm256_storeu_ps(h1.as_mut_ptr().add(8 * v), _mm256_mul_ps(c, c));
         }
@@ -1552,7 +1699,7 @@ fn layered_tail(l: &Layers, z: &[i32; L1], b: usize) -> i32 {
 fn layered_tail(l: &Layers, z: &[i32; L1], b: usize) -> i32 {
     let mut h1 = [0f32; L1];
     for (j, h) in h1.iter_mut().enumerate() {
-        let c = (z[j] as f32 * L1_SCALE + l.l1_b[b * L1 + j]).clamp(0.0, 1.0);
+        let c = (z[j] as f32 * l.l1_s[b * L1 + j] + l.l1_b[b * L1 + j]).clamp(0.0, 1.0);
         *h = c * c;
     }
     // L2 over all 32 outputs at once (vector lanes); each output still sums

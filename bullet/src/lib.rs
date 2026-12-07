@@ -1,0 +1,105 @@
+//! Shared by the trainers: random sampling over our 32-byte `.bin` records.
+use std::{path::PathBuf, sync::Arc};
+
+use bullet_trainer::reader::DataReader;
+
+/// Bytes per record (src/data.rs `pack`).
+pub const RECORD: usize = 32;
+
+pub struct Rng(pub u64);
+impl Rng {
+    pub fn next(&mut self) -> u64 {
+        // splitmix64
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+}
+
+/// Random sampling over memory-mapped .bin files (no shuffled copy needed):
+/// a buffer is filled with blocks of consecutive records from random places,
+/// shuffled, and handed out; repeated until the trainer stops.
+/// `convert` turns one record into what the trainer reads.
+#[derive(Clone)]
+pub struct RecordReader<T> {
+    pub files: Arc<Vec<PathBuf>>,
+    pub seed: u64,
+    pub threads: usize,
+    pub convert: fn(&[u8]) -> T,
+}
+
+const BLOCK: u64 = 1024; // records read together (32 KB)
+const BUFFER: usize = 1 << 24; // 16M records (512 MB) shuffled together
+
+impl<T: Copy + Default + Send + Sync + 'static> DataReader<T> for RecordReader<T> {
+    fn read_chunks<F: FnMut(&[T]) -> bool>(&self, _skip_count: usize, mut f: F) {
+        let maps: Vec<memmap2::Mmap> = self
+            .files
+            .iter()
+            .map(|p| unsafe { memmap2::Mmap::map(&std::fs::File::open(p).expect("open data")).expect("mmap data") })
+            .collect();
+        let counts: Vec<u64> = maps.iter().map(|m| (m.len() / RECORD) as u64).collect();
+        let mut starts = vec![0u64];
+        for c in &counts {
+            starts.push(starts.last().unwrap() + c);
+        }
+        let total = *starts.last().unwrap();
+        assert!(total > BLOCK, "no data");
+        let mut buf = vec![T::default(); BUFFER];
+        let mut round = 0u64;
+        loop {
+            round += 1;
+            let part = BUFFER.div_ceil(self.threads);
+            std::thread::scope(|s| {
+                for (t, out) in buf.chunks_mut(part).enumerate() {
+                    let (maps, counts, starts) = (&maps, &counts, &starts);
+                    let mut rng = Rng(self.seed ^ (round << 20) ^ (t as u64) << 8);
+                    s.spawn(move || {
+                        let mut k = 0;
+                        while k < out.len() {
+                            let g = rng.next() % total;
+                            let i = starts.partition_point(|&x| x <= g) - 1;
+                            let first = (g - starts[i]).min(counts[i].saturating_sub(BLOCK));
+                            let last = (first + BLOCK).min(counts[i]);
+                            for r in first..last {
+                                if k == out.len() {
+                                    break;
+                                }
+                                let at = r as usize * RECORD;
+                                out[k] = (self.convert)(&maps[i][at..at + RECORD]);
+                                k += 1;
+                            }
+                        }
+                    });
+                }
+            });
+            let mut rng = Rng(self.seed ^ round.wrapping_mul(0xA24B_AED4_963E_E407));
+            for i in (1..buf.len()).rev() {
+                buf.swap(i, (rng.next() % (i as u64 + 1)) as usize);
+            }
+            for chunk in buf.chunks(1 << 18) {
+                if f(chunk) {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+
+/// The `.bin` files of `data`: a directory (val.bin left out) or a comma-separated list.
+pub fn data_files(data: &str) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = if PathBuf::from(data).is_dir() {
+        std::fs::read_dir(data)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|e| e == "bin") && p.file_name().is_some_and(|n| n != "val.bin"))
+            .collect()
+    } else {
+        data.split(',').map(PathBuf::from).collect()
+    };
+    files.sort();
+    files
+}

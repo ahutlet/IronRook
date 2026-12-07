@@ -15,7 +15,7 @@
 //! of 16384 = 100M positions), lr (0.001), final_lr (0.00001), wdl (0.25),
 //! schedule (exp | cosine), out (runs/bullet), save_rate (10), threads (4),
 //! seed.
-use std::{collections::HashMap, path::PathBuf, sync::Arc};
+use std::{collections::HashMap, sync::Arc};
 
 use bullet_lib::{
     game::{
@@ -33,8 +33,8 @@ use bullet_lib::{
     },
     value::ValueTrainerBuilder,
 };
-use bullet_trainer::reader::DataReader;
 use bulletformat::ChessBoard;
+use ironrook_bullet::{RecordReader, data_files};
 
 const OUTPUT_BUCKETS: usize = 8;
 const L1: usize = 16;
@@ -52,7 +52,6 @@ const BUCKET_LAYOUT: [usize; 32] = [
     14, 14, 15, 15,
 ];
 const INPUT_BUCKETS: usize = get_num_buckets(&BUCKET_LAYOUT);
-const RECORD: usize = 32;
 
 /// One of our 32-byte records (src/data.rs `pack`) as bullet's ChessBoard:
 /// occupancy, piece nibbles (type | colour << 3) in square order, side to
@@ -72,86 +71,6 @@ fn convert(r: &[u8]) -> ChessBoard {
     }
     let score = i16::from_le_bytes([r[26], r[27]]);
     ChessBoard::from_raw(bbs, usize::from(r[24]), score, f32::from(r[28]) / 2.0).expect("bad record")
-}
-
-struct Rng(u64);
-impl Rng {
-    fn next(&mut self) -> u64 {
-        // splitmix64
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    }
-}
-
-/// Random sampling over memory-mapped .bin files (no shuffled copy needed):
-/// a buffer is filled with blocks of consecutive records from random places,
-/// shuffled, and handed out; repeated until the trainer stops.
-#[derive(Clone)]
-struct RecordReader {
-    files: Arc<Vec<PathBuf>>,
-    seed: u64,
-    threads: usize,
-}
-
-const BLOCK: u64 = 1024; // records read together (32 KB)
-const BUFFER: usize = 1 << 24; // 16M records (512 MB) shuffled together
-
-impl DataReader<ChessBoard> for RecordReader {
-    fn read_chunks<F: FnMut(&[ChessBoard]) -> bool>(&self, _skip_count: usize, mut f: F) {
-        let maps: Vec<memmap2::Mmap> = self
-            .files
-            .iter()
-            .map(|p| unsafe { memmap2::Mmap::map(&std::fs::File::open(p).expect("open data")).expect("mmap data") })
-            .collect();
-        let counts: Vec<u64> = maps.iter().map(|m| (m.len() / RECORD) as u64).collect();
-        let mut starts = vec![0u64];
-        for c in &counts {
-            starts.push(starts.last().unwrap() + c);
-        }
-        let total = *starts.last().unwrap();
-        assert!(total > BLOCK, "no data");
-        let mut buf = vec![ChessBoard::default(); BUFFER];
-        let mut round = 0u64;
-        loop {
-            round += 1;
-            let part = BUFFER.div_ceil(self.threads);
-            std::thread::scope(|s| {
-                for (t, out) in buf.chunks_mut(part).enumerate() {
-                    let (maps, counts, starts) = (&maps, &counts, &starts);
-                    let mut rng = Rng(self.seed ^ (round << 20) ^ (t as u64) << 8);
-                    s.spawn(move || {
-                        let mut k = 0;
-                        while k < out.len() {
-                            let g = rng.next() % total;
-                            let i = starts.partition_point(|&x| x <= g) - 1;
-                            let first = (g - starts[i]).min(counts[i].saturating_sub(BLOCK));
-                            let last = (first + BLOCK).min(counts[i]);
-                            for r in first..last {
-                                if k == out.len() {
-                                    break;
-                                }
-                                let at = r as usize * RECORD;
-                                out[k] = convert(&maps[i][at..at + RECORD]);
-                                k += 1;
-                            }
-                        }
-                    });
-                }
-            });
-            let mut rng = Rng(self.seed ^ round.wrapping_mul(0xA24B_AED4_963E_E407));
-            for i in (1..buf.len()).rev() {
-                buf.swap(i, (rng.next() % (i as u64 + 1)) as usize);
-            }
-            for chunk in buf.chunks(1 << 18) {
-                if f(chunk) {
-                    return;
-                }
-            }
-        }
-    }
 }
 
 /// The largest folded feature weight an 8-bit net can hold (127 at QA = 255).
@@ -183,17 +102,7 @@ fn main() {
     let resume = args.get("resume").cloned();
     println!("ft8 {ft8}, resume {resume:?}");
 
-    let data = get("data", "data/g1");
-    let mut files: Vec<PathBuf> = if PathBuf::from(&data).is_dir() {
-        std::fs::read_dir(&data)
-            .unwrap()
-            .map(|e| e.unwrap().path())
-            .filter(|p| p.extension().is_some_and(|e| e == "bin") && p.file_name().is_some_and(|n| n != "val.bin"))
-            .collect()
-    } else {
-        data.split(',').map(PathBuf::from).collect()
-    };
-    files.sort();
+    let files = data_files(&get("data", "data/g1"));
     println!("data: {} files", files.len());
 
     let mut trainer = ValueTrainerBuilder::default()
@@ -261,7 +170,7 @@ fn main() {
 
     let steps = TrainingSteps { batch_size: 16_384, batches_per_superbatch: batches, start_superbatch: 1, end_superbatch: superbatches };
     let settings = LocalSettings { threads, test_set: None, output_directory: &out, batch_queue_size: 64 };
-    let reader = RecordReader { files: Arc::new(files), seed, threads };
+    let reader = RecordReader { files: Arc::new(files), seed, threads, convert };
     let net_id = std::path::Path::new(&out).file_name().unwrap().to_string_lossy().to_string();
     if get("schedule", "exp") == "cosine" {
         let schedule = TrainingSchedule {

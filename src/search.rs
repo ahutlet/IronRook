@@ -10,8 +10,8 @@
 use crate::attacks::*;
 use crate::eval::evaluate;
 use crate::movegen::*;
-use crate::nnue::{Accumulator, Dirty, Network, XAcc};
-use crate::threats::{Records, hm_bucket};
+use crate::nnue::{Accumulator, Dirty, Network, Orient};
+use crate::threats::{Before, Records, hm_bucket};
 use crate::params::{P, get};
 use crate::position::Position;
 use crate::tt::*;
@@ -205,20 +205,32 @@ struct NnueStack {
     dirty: [Dirty; MAX_PLY + 2],
     /// Refreshes after king moves that change bucket or mirror half.
     cache: crate::nnue::RefreshCache,
-    /// Extra inputs (threat nets): each ply's accumulator per perspective,
-    /// computed lazily when that ply evaluates, the square flip it was
-    /// computed for, the move's raw records and the fifty-move bucket.
-    xacc: Vec<XAcc>,
+    /// Nets with extra inputs (threats) keep one combined accumulator per ply
+    /// (`acc`: piece-square and extra inputs summed), computed lazily per
+    /// perspective when a ply evaluates (`xok`), in one pass per ply: the
+    /// piece-square rows of `dirty` in the ply's orientation (`ori`, set at
+    /// each move) and the extra inputs' rows. A null move's ply shares its
+    /// parent's accumulator.
     xok: [[bool; 2]; MAX_PLY + 2],
-    xflip: [[u8; 2]; MAX_PLY + 2],
+    ori: [[Orient; 2]; MAX_PLY + 2],
+    null: [bool; MAX_PLY + 2],
     /// Each ply's move as raw records.
     xrec: Vec<Records>,
+    /// Each ply's move and the board before it; its records are built from
+    /// these on first use (`xrec_ok`), as many moves are never evaluated below.
+    xbefore: Vec<Before>,
+    xrec_ok: [bool; MAX_PLY + 2],
     hm: [u8; MAX_PLY + 2],
-    /// One step's rows: `xadd[..xna]` added, `xsub[..xns]` removed.
+    /// One step's extra-input rows: `xadd[..xna]` added, `xsub[..xns]` removed.
     xadd: [u16; crate::threats::ROW_LIST],
     xsub: [u16; crate::threats::ROW_LIST],
     xna: usize,
     xns: usize,
+    /// And its piece-square rows.
+    padd: [u16; 2],
+    psub: [u16; 2],
+    pna: usize,
+    pns: usize,
 }
 
 /// Records to merge before a from-scratch rebuild is cheaper.
@@ -231,103 +243,149 @@ impl NnueStack {
             ok: [false; MAX_PLY + 2],
             dirty: [Dirty::default(); MAX_PLY + 2],
             cache: crate::nnue::RefreshCache::default(),
-            xacc: vec![XAcc::default(); MAX_PLY + 2],
             xok: [[false; 2]; MAX_PLY + 2],
-            xflip: [[0; 2]; MAX_PLY + 2],
+            ori: [[Orient::default(); 2]; MAX_PLY + 2],
+            null: [false; MAX_PLY + 2],
             xrec: vec![Records::default(); MAX_PLY + 2],
+            xbefore: vec![Before::default(); MAX_PLY + 2],
+            xrec_ok: [false; MAX_PLY + 2],
             hm: [0; MAX_PLY + 2],
             xadd: [0; crate::threats::ROW_LIST],
             xsub: [0; crate::threats::ROW_LIST],
             xna: 0,
             xns: 0,
+            padd: [0; 2],
+            psub: [0; 2],
+            pna: 0,
+            pns: 0,
         }
     }
 
-    /// The extra inputs' accumulator at `ply` (the piece-square ones along the
-    /// path must be up to date): forward from the nearest computed ancestor
-    /// with the same orientation, storing every ply on the way (so siblings
-    /// start from their parent), or from scratch. If the orientation changed
-    /// and changed back in between, the plies between are skipped in one
-    /// merged pass instead.
-    fn ensure_x(&mut self, net: &Network, ply: usize, pos: &Position) {
+    /// The combined accumulator for the position at `ply`, both perspectives:
+    /// returns the ply whose accumulator holds it (a null move's ply uses its
+    /// parent's). Each perspective goes forward from the nearest computed
+    /// ancestor with the same orientation, storing every ply on the way (so
+    /// siblings start from their parent), or is rebuilt (refresh cache plus
+    /// every active extra input) when the orientation changed on the way or
+    /// the walk is long; a rebuild then fills the ancestors backwards.
+    fn ensure_c(&mut self, net: &Network, ply: usize, pos: &Position) -> usize {
+        let mut t = ply;
+        while t > 0 && self.null[t] && self.hm[t] == self.hm[t - 1] {
+            t -= 1;
+        }
         for persp in [WHITE, BLACK] {
-            if self.xok[ply][persp] {
+            if self.xok[t][persp] {
                 continue;
             }
-            let flip = self.acc[ply].orient[persp].flip;
-            let mut k = ply;
+            let o = self.ori[t][persp];
+            let mut k = t;
             let mut n = 0;
             let mut same = true;
             let mut from = None;
             while k > 0 && n <= X_WALK_LIMIT {
-                n += self.xrec[k].len();
+                if !self.null[k] {
+                    n += self.records(net, k).len();
+                }
                 k -= 1;
-                if self.xok[k][persp] && self.xflip[k][persp] == flip {
+                if self.xok[k][persp] && self.ori[k][persp] == o {
                     from = Some(k);
                     break;
                 }
-                same &= self.acc[k].orient[persp].flip == flip;
+                same &= self.ori[k][persp] == o;
             }
             match from {
                 Some(k) if n <= X_WALK_LIMIT && same => {
-                    for j in k + 1..=ply {
-                        self.x_step(net, persp, flip, j);
+                    let mut src = k;
+                    for j in k + 1..=t {
+                        // A null move changes nothing unless the fifty-move bucket.
+                        if self.null[j] && j < t && self.hm[j] == self.hm[src] {
+                            continue;
+                        }
+                        self.c_rows(net, persp, o, src, j, false);
+                        self.c_apply(net, persp, src, j);
+                        src = j;
                     }
                 }
                 _ => {
-                    net.x_refresh(pos, persp, flip, &mut self.xacc[ply].v[persp]);
-                    self.xok[ply][persp] = true;
-                    self.xflip[ply][persp] = flip;
-                    // Fill the ancestors with this orientation backwards (each
-                    // move's records undone), so siblings and cousins start from
-                    // a computed parent instead of rebuilding too.
-                    let mut j = ply;
+                    let (acc, cache) = (&mut self.acc[t], &mut self.cache);
+                    net.refresh_combined(pos, cache, acc, persp);
+                    self.xok[t][persp] = true;
+                    let mut j = t;
                     let mut n = 0;
-                    while j > 1 && self.acc[j - 1].orient[persp].flip == flip && !(self.xok[j - 1][persp] && self.xflip[j - 1][persp] == flip) {
-                        n += self.xrec[j].len();
+                    while j > 1 && !self.null[j] && self.ori[j - 1][persp] == o && !self.xok[j - 1][persp] {
+                        n += self.records(net, j).len();
                         if n > X_WALK_LIMIT {
                             break;
                         }
-                        self.x_back(net, persp, flip, j);
+                        self.c_rows(net, persp, o, j, j - 1, true);
+                        self.c_apply(net, persp, j, j - 1);
                         j -= 1;
                     }
                 }
             }
         }
+        t
     }
 
-    /// Ply j's move as rows for `persp` (orientation `flip`) in `xadd` /
-    /// `xsub` (swapped when `undo`), plus the fifty-move bucket change. Each
-    /// row's first cache line is requested as soon as its number is known.
-    fn x_rows(&mut self, net: &Network, persp: usize, flip: u8, j: usize, undo: bool) {
+    /// Ply j's records, built on first use.
+    #[inline(always)]
+    fn records(&mut self, net: &Network, j: usize) -> &Records {
+        if !self.xrec_ok[j] {
+            self.xrec[j].of_saved(&self.xbefore[j], net.x.threats, net.x.pairs);
+            self.xrec_ok[j] = true;
+        }
+        &self.xrec[j]
+    }
+
+    /// The rows taking `persp`'s accumulator (orientation `o`) from ply `src`
+    /// to ply `dst`: ply `max(src, dst)`'s move (undone when `undo`, i.e. dst
+    /// = src - 1), plus the fifty-move bucket change. Each extra-input row's
+    /// first cache line is requested as soon as its number is known.
+    fn c_rows(&mut self, net: &Network, persp: usize, o: Orient, src: usize, dst: usize, undo: bool) {
+        let j = src.max(dst);
         let t = &*crate::threats::TABLES;
+        let (mut na, mut ns) = (0, 0);
+        if !self.null[j] {
+            let recs = self.records(net, j) as *const Records;
+            let (add, sub) = if undo { (&mut self.xsub, &mut self.xadd) } else { (&mut self.xadd, &mut self.xsub) };
+            // SAFETY: the records live in self.xrec, which nothing below touches.
+            (na, ns) = net.x.rows_of(t, unsafe { &*recs }, persp, o.flip, add, sub, |r| net.prefetch_x_row(r));
+            let d = &self.dirty[j];
+            let (padd, psub) = if undo { (&mut self.psub, &mut self.padd) } else { (&mut self.padd, &mut self.psub) };
+            for k in 0..d.n_add as usize {
+                padd[k] = crate::nnue::feature(o, persp, d.add[k].0, d.add[k].1 as usize) as u16;
+            }
+            for k in 0..d.n_sub as usize {
+                psub[k] = crate::nnue::feature(o, persp, d.sub[k].0, d.sub[k].1 as usize) as u16;
+            }
+            (self.pna, self.pns) = if undo { (d.n_sub as usize, d.n_add as usize) } else { (d.n_add as usize, d.n_sub as usize) };
+        } else {
+            (self.pna, self.pns) = (0, 0);
+        }
+        // In the move's own direction (earlier ply to later), swapped below
+        // when undoing, as the move's rows are.
         let (add, sub) = if undo { (&mut self.xsub, &mut self.xadd) } else { (&mut self.xadd, &mut self.xsub) };
-        let (mut na, mut ns) = net.x.rows_of(t, self.xrec[j].as_slice(), persp, flip, add, sub, |r| net.prefetch_x_row(r));
-        if net.x.hm && self.hm[j] != self.hm[j - 1] {
-            sub[ns] = net.x.hm_row(self.hm[j - 1]);
-            add[na] = net.x.hm_row(self.hm[j]);
+        let (early, late) = (src.min(dst), j);
+        if net.x.hm && self.hm[late] != self.hm[early] {
+            sub[ns] = net.x.hm_row(self.hm[early]);
+            add[na] = net.x.hm_row(self.hm[late]);
             ns += 1;
             na += 1;
         }
         (self.xna, self.xns) = if undo { (ns, na) } else { (na, ns) };
     }
 
-    /// `xacc[j - 1]` from `xacc[j]` by undoing ply j's move.
-    fn x_back(&mut self, net: &Network, persp: usize, flip: u8, j: usize) {
-        self.x_rows(net, persp, flip, j, true);
-        let (lo, hi) = self.xacc.split_at_mut(j);
-        net.x_update(&hi[0].v[persp], &mut lo[j - 1].v[persp], &self.xadd[..self.xna], &self.xsub[..self.xns]);
-        self.xok[j - 1][persp] = true;
-        self.xflip[j - 1][persp] = flip;
-    }
-
-    /// `xacc[j]` from `xacc[j - 1]` and ply j's move.
-    fn x_step(&mut self, net: &Network, persp: usize, flip: u8, j: usize) {
-        self.x_rows(net, persp, flip, j, false);
-        let (lo, hi) = self.xacc.split_at_mut(j);
-        net.x_update(&lo[j - 1].v[persp], &mut hi[0].v[persp], &self.xadd[..self.xna], &self.xsub[..self.xns]);
-        self.xok[j][persp] = true;
-        self.xflip[j][persp] = flip;
+    /// Applies the rows from `c_rows`: `persp`'s accumulator at ply `dst`
+    /// from the one at `src`.
+    fn c_apply(&mut self, net: &Network, persp: usize, src: usize, dst: usize) {
+        let s = self.acc[src].v[persp].as_ptr();
+        let d = self.acc[dst].v[persp].as_mut_ptr();
+        // SAFETY: two different plies' accumulators, MAX_HIDDEN lanes each.
+        unsafe {
+            net.combined_update(s, d, &self.padd[..self.pna], &self.psub[..self.pns], &self.xadd[..self.xna], &self.xsub[..self.xns]);
+        }
+        self.acc[dst].orient[persp] = self.acc[src].orient[persp];
+        self.xok[dst][persp] = true;
     }
 
     fn ensure(&mut self, net: &Network, ply: usize) {
@@ -916,8 +974,10 @@ impl Searcher {
             self.nn.ok[0] = true;
             self.nn.xok[0] = [false; 2];
             self.nn.hm[0] = hm_bucket(pos.halfmove);
+            self.nn.null[0] = false;
             if net.x.any() {
-                self.nn.ensure_x(net, 0, pos);
+                self.nn.ori[0] = [net.orient(pos.king_sq(WHITE), WHITE), net.orient(pos.king_sq(BLACK), BLACK)];
+                self.nn.ensure_c(net, 0, pos);
             }
         }
 
@@ -1104,11 +1164,11 @@ impl Searcher {
     fn raw_eval(&mut self, pos: &Position, ply: usize) -> i32 {
         match &self.net {
             Some(net) => {
-                self.nn.ensure(net, ply);
                 let v = if net.x.any() {
-                    self.nn.ensure_x(net, ply, pos);
-                    net.evaluate_x(&self.nn.acc[ply], &self.nn.xacc[ply], pos)
+                    let t = self.nn.ensure_c(net, ply, pos);
+                    net.evaluate_combined(&self.nn.acc[t], pos)
                 } else {
+                    self.nn.ensure(net, ply);
                     net.evaluate(&self.nn.acc[ply], pos)
                 };
                 v.clamp(-MATE_BOUND + 1, MATE_BOUND - 1)
@@ -1180,7 +1240,23 @@ impl Searcher {
     /// Records the move leading to `ply` (NNUE delta and continuation key).
     #[inline]
     fn push_move(&mut self, pos: &Position, child: &Position, m: Move, ply: usize) {
-        if let Some(net) = &self.net {
+        if let Some(net) = self.net.as_deref().filter(|n| n.x.any()) {
+            // Combined accumulators: only bookkeeping here, the rows come
+            // when (and if) a position below needs evaluating.
+            let nn = &mut *self.nn;
+            nn.null[ply] = m.is_null();
+            nn.ori[ply] = nn.ori[ply - 1];
+            if !m.is_null() {
+                nn.dirty[ply] = Dirty::of_move(pos, m);
+                if net.needs_refresh(pos, m) {
+                    nn.ori[ply][pos.stm] = net.orient(child.king_sq(pos.stm), pos.stm);
+                }
+            }
+            nn.xbefore[ply] = Before::new(pos, m);
+            nn.xrec_ok[ply] = false;
+            nn.xok[ply] = [false; 2];
+            nn.hm[ply] = hm_bucket(child.halfmove);
+        } else if let Some(net) = &self.net {
             if !m.is_null() && net.needs_refresh(pos, m) {
                 // The mover's king changed bucket or mirror half: rebuild only
                 // its side (through the refresh cache) and update the other side
@@ -1197,14 +1273,6 @@ impl Searcher {
                 // Update the accumulator now, not lazily in the child: the work
                 // overlaps the child's hash-entry fetch (+5.6% nodes/s, 2026-12-06).
                 self.nn.ensure(net, ply);
-            }
-        }
-        if let Some(net) = &self.net {
-            if net.x.any() {
-                let nn = &mut *self.nn;
-                nn.xrec[ply].of_move(pos, m, net.x.threats, net.x.pairs);
-                nn.xok[ply] = [false; 2];
-                nn.hm[ply] = hm_bucket(child.halfmove);
             }
         }
         self.cont_key[ply] = if m.is_null() { NO_KEY } else { pos.board[m.from()] as usize * 64 + m.to() };

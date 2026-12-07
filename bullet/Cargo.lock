@@ -197,12 +197,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ironrook"
+version = "0.1.0"
+
+[[package]]
 name = "ironrook-bullet"
 version = "0.1.0"
 dependencies = [
  "bullet-trainer",
  "bullet_lib",
  "bulletformat",
+ "ironrook",
  "memmap2",
 ]
 
