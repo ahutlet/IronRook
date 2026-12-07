@@ -37,8 +37,12 @@ struct Bucket {
     slots: [Slot; SLOTS],
 }
 
+// SAFETY: a bucket is atomics only: all-zero bytes are empty slots.
+unsafe impl crate::mem::Zeroable for Bucket {}
+
 pub struct TT {
-    buckets: Vec<Bucket>,
+    /// On 2 MB pages where the OS allows (crate::mem).
+    buckets: crate::mem::Big<Bucket>,
     age: AtomicU8,
 }
 
@@ -72,13 +76,11 @@ fn unpack(d: u64) -> (TtEntry, u8) {
 impl TT {
     pub fn new(mb: usize) -> TT {
         let n = ((mb.max(1) << 20) / std::mem::size_of::<Bucket>()).max(1);
-        let mut buckets = Vec::with_capacity(n);
-        buckets.resize_with(n, Bucket::default);
-        TT { buckets, age: AtomicU8::new(0) }
+        TT { buckets: crate::mem::Big::zeroed(n), age: AtomicU8::new(0) }
     }
 
     pub fn clear(&self) {
-        for b in &self.buckets {
+        for b in self.buckets.iter() {
             for s in &b.slots {
                 s.key.store(0, Relaxed);
                 s.data.store(0, Relaxed);

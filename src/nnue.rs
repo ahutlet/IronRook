@@ -50,25 +50,38 @@ pub const SCALE: i32 = 400;
 /// weight row starts at a cache-line (and AVX-512 vector) boundary: +4% nodes/s
 /// over a plain `Vec` (code audit, 2026-12-06).
 pub struct Aligned<T> {
-    buf: Vec<T>,
-    start: usize,
+    buf: crate::mem::Big<T>,
 }
 
-impl<T: Copy + Default> From<Vec<T>> for Aligned<T> {
+impl<T: crate::mem::Zeroable + Copy> From<Vec<T>> for Aligned<T> {
     fn from(v: Vec<T>) -> Self {
-        let n = v.len();
-        let mut buf = vec![T::default(); n + 64 / std::mem::size_of::<T>().max(1)];
-        let start = buf.as_ptr().align_offset(64);
-        buf[start..start + n].copy_from_slice(&v);
-        buf.truncate(start + n);
-        Aligned { buf, start }
+        Aligned { buf: crate::mem::Big::from_slice(&v) }
     }
 }
 
 impl<T> std::ops::Deref for Aligned<T> {
     type Target = [T];
     fn deref(&self) -> &[T] {
-        &self.buf[self.start..]
+        &self.buf
+    }
+}
+
+/// A feature-transformer weight: 16-bit (net versions 1-4) or 8-bit (version
+/// 5, as Stockfish's feature transformer since 2026: half the memory traffic
+/// of every accumulator update and refresh).
+pub trait FtW: Copy {
+    fn i(self) -> i16;
+}
+impl FtW for i16 {
+    #[inline(always)]
+    fn i(self) -> i16 {
+        self
+    }
+}
+impl FtW for i8 {
+    #[inline(always)]
+    fn i(self) -> i16 {
+        self as i16
     }
 }
 
@@ -80,8 +93,15 @@ pub struct Network {
     /// Number of king input buckets, and each relative king square's bucket.
     pub kbuckets: usize,
     pub layout: [u8; 64],
-    /// [kbuckets * INPUTS][hidden]
+    /// [kbuckets * INPUTS][hidden], 16-bit (versions 1-4) or 8-bit
+    /// (`ft_w8`, version 5): exactly one of the two is non-empty.
     pub ft_w: Aligned<i16>,
+    pub ft_w8: Aligned<i8>,
+    /// Extra inputs (threats, pawn pairs, fifty-move buckets; version 5
+    /// flag bits 1-3) and their 8-bit rows [x.rows][hidden], summed into
+    /// a separate accumulator (`XAcc`) added before clipping.
+    pub x: crate::threats::Layout,
+    pub x_w: Aligned<i8>,
     pub ft_b: Vec<i16>,
     /// [buckets][2 * hidden], side to move's half first.
     pub out_w: Vec<i16>,
@@ -183,6 +203,215 @@ impl Default for Accumulator {
     }
 }
 
+/// Hint the CPU to load the cache line at `p` (no effect on results).
+#[inline(always)]
+fn prefetch_line(p: *const i8) {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+        _mm_prefetch(p, _MM_HINT_T0);
+    }
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        std::arch::asm!("prfm pldl1keep, [{0}]", in(reg) p, options(nostack, preserves_flags, readonly));
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    let _ = p;
+}
+
+/// Rows of one 8-bit weight table to add and subtract.
+#[derive(Clone, Copy)]
+pub struct RowGroup<'a> {
+    pub w: &'a [i8],
+    pub add: &'a [u16],
+    pub sub: &'a [u16],
+}
+
+/// `x_rows` over one table after checking every row lies inside it.
+///
+/// # Safety
+/// src and dst must hold H lanes (they may be the same buffer).
+#[inline(always)]
+unsafe fn rows8<const H: usize>(w: &[i8], src: *const i16, dst: *mut i16, add: &[u16], sub: &[u16]) {
+    // SAFETY: passed on.
+    unsafe { rows8_groups::<H>(&[RowGroup { w, add, sub }], src, dst) }
+}
+
+/// `dst = src + every group's added rows - its removed rows`, rows checked.
+///
+/// # Safety
+/// src and dst must hold H lanes (they may be the same buffer).
+#[inline(always)]
+pub unsafe fn rows8_groups<const H: usize>(groups: &[RowGroup], src: *const i16, dst: *mut i16) {
+    for g in groups {
+        for &r in g.add.iter().chain(g.sub) {
+            assert!((r as usize + 1) * H <= g.w.len());
+        }
+    }
+    // SAFETY: rows checked above; lanes by the caller.
+    unsafe { x_rows::<H>(groups, src, dst) }
+}
+
+/// `dst = src + the added rows - the removed rows` of every group (8-bit rows
+/// of H lanes), in tiles of lanes kept in registers across all rows.
+/// AVX-512: 8 zmm (256 lanes) per tile, one widening load and one add per
+/// 32 lanes and row.
+///
+/// # Safety
+/// Every row must lie inside its table; src and dst hold H lanes.
+#[cfg(all(target_arch = "x86_64", target_feature = "avx512bw"))]
+#[inline(always)]
+unsafe fn x_rows<const H: usize>(groups: &[RowGroup], src: *const i16, dst: *mut i16) {
+    use std::arch::x86_64::*;
+    const K: usize = 8;
+    unsafe {
+        for c in (0..H).step_by(32 * K) {
+            let mut r = [_mm512_setzero_si512(); K];
+            for (k, v) in r.iter_mut().enumerate() {
+                *v = _mm512_loadu_si512(src.add(c + 32 * k) as *const _);
+            }
+            for g in groups {
+                let w = g.w.as_ptr();
+                for &a in g.add {
+                    let p = w.add(a as usize * H + c);
+                    for (k, v) in r.iter_mut().enumerate() {
+                        *v = _mm512_add_epi16(*v, _mm512_cvtepi8_epi16(_mm256_loadu_si256(p.add(32 * k) as *const __m256i)));
+                    }
+                }
+                for &s in g.sub {
+                    let p = w.add(s as usize * H + c);
+                    for (k, v) in r.iter_mut().enumerate() {
+                        *v = _mm512_sub_epi16(*v, _mm512_cvtepi8_epi16(_mm256_loadu_si256(p.add(32 * k) as *const __m256i)));
+                    }
+                }
+            }
+            for (k, v) in r.iter().enumerate() {
+                _mm512_storeu_si512(dst.add(c + 32 * k) as *mut _, *v);
+            }
+        }
+    }
+}
+
+/// AVX2: 8 ymm (128 lanes) per tile.
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2", not(target_feature = "avx512bw")))]
+#[inline(always)]
+unsafe fn x_rows<const H: usize>(groups: &[RowGroup], src: *const i16, dst: *mut i16) {
+    use std::arch::x86_64::*;
+    const K: usize = 8;
+    unsafe {
+        for c in (0..H).step_by(16 * K) {
+            let mut r = [_mm256_setzero_si256(); K];
+            for (k, v) in r.iter_mut().enumerate() {
+                *v = _mm256_loadu_si256(src.add(c + 16 * k) as *const __m256i);
+            }
+            for g in groups {
+                let w = g.w.as_ptr();
+                for &a in g.add {
+                    let p = w.add(a as usize * H + c);
+                    for (k, v) in r.iter_mut().enumerate() {
+                        *v = _mm256_add_epi16(*v, _mm256_cvtepi8_epi16(_mm_loadu_si128(p.add(16 * k) as *const __m128i)));
+                    }
+                }
+                for &s in g.sub {
+                    let p = w.add(s as usize * H + c);
+                    for (k, v) in r.iter_mut().enumerate() {
+                        *v = _mm256_sub_epi16(*v, _mm256_cvtepi8_epi16(_mm_loadu_si128(p.add(16 * k) as *const __m128i)));
+                    }
+                }
+            }
+            for (k, v) in r.iter().enumerate() {
+                _mm256_storeu_si256(dst.add(c + 16 * k) as *mut __m256i, *v);
+            }
+        }
+    }
+}
+
+/// NEON: 16 q registers (128 lanes) per tile; `vaddw_s8` widens and adds
+/// 8 lanes in one instruction.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn x_rows<const H: usize>(groups: &[RowGroup], src: *const i16, dst: *mut i16) {
+    use std::arch::aarch64::*;
+    const K: usize = 16;
+    unsafe {
+        for c in (0..H).step_by(8 * K) {
+            let mut r = [vdupq_n_s16(0); K];
+            for (k, v) in r.iter_mut().enumerate() {
+                *v = vld1q_s16(src.add(c + 8 * k));
+            }
+            for g in groups {
+                let w = g.w.as_ptr();
+                for &a in g.add {
+                    let p = w.add(a as usize * H + c);
+                    for k in 0..K / 2 {
+                        let b = vld1q_s8(p.add(16 * k));
+                        r[2 * k] = vaddw_s8(r[2 * k], vget_low_s8(b));
+                        r[2 * k + 1] = vaddw_high_s8(r[2 * k + 1], b);
+                    }
+                }
+                for &s in g.sub {
+                    let p = w.add(s as usize * H + c);
+                    for k in 0..K / 2 {
+                        let b = vld1q_s8(p.add(16 * k));
+                        r[2 * k] = vsubw_s8(r[2 * k], vget_low_s8(b));
+                        r[2 * k + 1] = vsubw_high_s8(r[2 * k + 1], b);
+                    }
+                }
+            }
+            for (k, v) in r.iter().enumerate() {
+                vst1q_s16(dst.add(c + 8 * k), *v);
+            }
+        }
+    }
+}
+
+/// Portable: tiles of 128 lanes.
+#[cfg(not(any(all(target_arch = "x86_64", target_feature = "avx2"), target_arch = "aarch64")))]
+#[inline(always)]
+unsafe fn x_rows<const H: usize>(groups: &[RowGroup], src: *const i16, dst: *mut i16) {
+    const T: usize = 128;
+    unsafe {
+        for c in (0..H).step_by(T) {
+            let mut t = [0i16; T];
+            for (i, v) in t.iter_mut().enumerate() {
+                *v = *src.add(c + i);
+            }
+            for g in groups {
+                let w = g.w.as_ptr();
+                for &a in g.add {
+                    let p = w.add(a as usize * H + c);
+                    for (i, v) in t.iter_mut().enumerate() {
+                        *v = v.wrapping_add(*p.add(i) as i16);
+                    }
+                }
+                for &s in g.sub {
+                    let p = w.add(s as usize * H + c);
+                    for (i, v) in t.iter_mut().enumerate() {
+                        *v = v.wrapping_sub(*p.add(i) as i16);
+                    }
+                }
+            }
+            for (i, v) in t.iter().enumerate() {
+                *dst.add(c + i) = *v;
+            }
+        }
+    }
+}
+
+/// Sum of the extra-input rows per perspective (no bias: the piece-square
+/// accumulator holds it).
+#[derive(Clone, Copy)]
+#[repr(C, align(64))]
+pub struct XAcc {
+    pub v: [[i16; MAX_HIDDEN]; 2],
+}
+
+impl Default for XAcc {
+    fn default() -> Self {
+        XAcc { v: [[0; MAX_HIDDEN]; 2] }
+    }
+}
+
 #[inline(always)]
 pub fn feature(o: Orient, persp: usize, piece: u8, sq: usize) -> usize {
     o.base as usize + ((piece_color(piece) != persp) as usize) * 384 + piece_type(piece) * 64 + (sq ^ o.flip as usize)
@@ -195,6 +424,11 @@ pub fn bucket(pieces: u32, buckets: usize) -> usize {
 
 #[inline(always)]
 fn arr<const H: usize>(s: &[i16]) -> &[i16; H] {
+    s[..H].try_into().unwrap()
+}
+
+#[inline(always)]
+fn arrw<const H: usize, W>(s: &[W]) -> &[W; H] {
     s[..H].try_into().unwrap()
 }
 
@@ -218,6 +452,12 @@ fn screlu_dot<const H: usize>(x: &[i16; H], w: &[i16; H]) -> i32 {
 const HEADER: usize = 16;
 const HEADER_V3: usize = HEADER + 8 + 64;
 const HEADER_V4: usize = HEADER_V3 + 8;
+/// Version 5 adds a flags word (bit 0: 8-bit feature weights) and a reserved word.
+const HEADER_V5: usize = HEADER_V4 + 8;
+const V5_FT8: u32 = 1;
+const V5_THREATS: u32 = 2;
+const V5_PAIRS: u32 = 4;
+const V5_HM: u32 = 8;
 
 impl Network {
     pub fn from_bytes(b: &[u8]) -> Result<Box<Network>, String> {
@@ -232,6 +472,7 @@ impl Network {
             2 => (word(12) as usize, HEADER),
             3 if b.len() >= HEADER_V3 => (word(12) as usize, HEADER_V3),
             4 if b.len() >= HEADER_V4 => (word(12) as usize, HEADER_V4),
+            5 if b.len() >= HEADER_V5 => (word(12) as usize, HEADER_V5),
             v => return Err(format!("unsupported network version {v}")),
         };
         let (mut mirror, mut kbuckets, mut layout) = (false, 1, [0u8; 64]);
@@ -253,18 +494,32 @@ impl Network {
             return Err(format!("unsupported bucket count {buckets}"));
         }
         let inputs = kbuckets * INPUTS;
-        if version == 4 {
+        if version == 4 || version == 5 {
             if (word(88) as usize, word(92) as usize) != (L1, L2) {
                 return Err(format!("unsupported layer sizes {} and {} (supported: {L1}, {L2})", word(88), word(92)));
             }
-            let ft = 2 * (inputs * hidden + hidden);
+            let flags = if version == 5 { word(96) } else { 0 };
+            if flags & !(V5_FT8 | V5_THREATS | V5_PAIRS | V5_HM) != 0 {
+                return Err(format!("unsupported network features (flags {flags:#x})"));
+            }
+            let ft8 = flags & V5_FT8 != 0;
+            let x = crate::threats::Layout::new(flags & V5_THREATS != 0, flags & V5_PAIRS != 0, flags & V5_HM != 0);
+            let ft0 = if ft8 { inputs * hidden + 2 * hidden } else { 2 * (inputs * hidden + hidden) };
+            let ft = ft0 + x.rows * hidden;
             let want = header + ft + buckets * L1 * hidden + 4 * buckets * (L1 + L2 * L1 + L2 + L2 + 1);
             if b.len() != want {
                 return Err(format!("network file is {} bytes, expected {want}", b.len()));
             }
-            let mut vals = b[header..header + ft].chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]]));
-            let ft_w = (&mut vals).take(inputs * hidden).collect::<Vec<i16>>();
-            let ft_b = vals.collect::<Vec<i16>>();
+            let (ft_w, ft_w8, ft_b) = if ft8 {
+                let w8 = b[header..header + inputs * hidden].iter().map(|&x| x as i8).collect::<Vec<i8>>();
+                let bias = b[header + inputs * hidden..header + ft0].chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect::<Vec<i16>>();
+                (Vec::new(), w8, bias)
+            } else {
+                let mut vals = b[header..header + ft0].chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]]));
+                let w = (&mut vals).take(inputs * hidden).collect::<Vec<i16>>();
+                (w, Vec::new(), vals.collect::<Vec<i16>>())
+            };
+            let x_w = b[header + ft0..header + ft].iter().map(|&v| v as i8).collect::<Vec<i8>>();
             let mut at = header + ft;
             let l1_w = b[at..at + buckets * L1 * hidden].iter().map(|&x| x as i8).collect::<Vec<i8>>();
             at += buckets * L1 * hidden;
@@ -289,7 +544,7 @@ impl Network {
             }
             let layers = Some(Box::new(Layers { l1_w, l1_blocks: l1_blocks.into(), l1_b, l2_w, l2_wt, l2_b, l3_w, l3_b, sparse: false }));
             let mut net = Box::new(Network {
-                hidden, buckets, mirror, kbuckets, layout, ft_w: ft_w.into(), ft_b, out_w: Vec::new(), out_b: Vec::new(), layers,
+                hidden, buckets, mirror, kbuckets, layout, ft_w: ft_w.into(), ft_w8: ft_w8.into(), x, x_w: x_w.into(), ft_b, out_w: Vec::new(), out_b: Vec::new(), layers,
                 id: next_net_id(),
             });
             let share = net.nonzero_block_share();
@@ -308,7 +563,7 @@ impl Network {
         let ft_b = take(hidden);
         let out_w = take(buckets * 2 * hidden);
         let out_b = take(buckets);
-        Ok(Box::new(Network { hidden, buckets, mirror, kbuckets, layout, ft_w: ft_w.into(), ft_b, out_w, out_b, layers: None, id: next_net_id() }))
+        Ok(Box::new(Network { hidden, buckets, mirror, kbuckets, layout, ft_w: ft_w.into(), ft_w8: Vec::new().into(), x: Default::default(), x_w: Vec::new().into(), ft_b, out_w, out_b, layers: None, id: next_net_id() }))
     }
 
     /// Share of L1's 4-input blocks that are not all zero, over the bench
@@ -378,6 +633,14 @@ impl Network {
 
     /// The accumulator for `pos`, built from scratch.
     pub fn refresh(&self, pos: &Position, acc: &mut Accumulator) {
+        if self.ft_w8.is_empty() {
+            self.refresh_w(&self.ft_w, pos, acc)
+        } else {
+            self.refresh_w(&self.ft_w8, pos, acc)
+        }
+    }
+
+    fn refresh_w<W: FtW>(&self, ft_w: &[W], pos: &Position, acc: &mut Accumulator) {
         let h = self.hidden;
         for persp in [WHITE, BLACK] {
             let o = self.orient(pos.king_sq(persp), persp);
@@ -387,9 +650,9 @@ impl Network {
             while occ != 0 {
                 let sq = pop_lsb(&mut occ);
                 let f = feature(o, persp, pos.board[sq], sq);
-                let row = &self.ft_w[f * h..(f + 1) * h];
+                let row = &ft_w[f * h..(f + 1) * h];
                 for (a, w) in acc.v[persp][..h].iter_mut().zip(row) {
-                    *a = a.wrapping_add(*w);
+                    *a = a.wrapping_add(w.i());
                 }
             }
         }
@@ -404,6 +667,14 @@ impl Network {
     /// changed bucket needs only its own side rebuilt; the other side is
     /// updated by `apply_sides`).
     pub fn refresh_cached_sides(&self, pos: &Position, cache: &mut RefreshCache, acc: &mut Accumulator, persps: &[usize]) {
+        if self.ft_w8.is_empty() {
+            self.refresh_cached_w(&self.ft_w, pos, cache, acc, persps)
+        } else {
+            self.refresh_cached_w(&self.ft_w8, pos, cache, acc, persps)
+        }
+    }
+
+    fn refresh_cached_w<W: FtW>(&self, ft_w: &[W], pos: &Position, cache: &mut RefreshCache, acc: &mut Accumulator, persps: &[usize]) {
         let per_persp = self.kbuckets * 2;
         if cache.net_id != self.id || cache.entries.len() != 2 * per_persp {
             cache.net_id = self.id;
@@ -420,21 +691,54 @@ impl Network {
                 e.pieces = [0; 12];
                 e.valid = true;
             }
+            if !self.ft_w8.is_empty() {
+                // 8-bit rows: all changes in one tiled pass.
+                let (mut add, mut sub) = ([0u16; 32], [0u16; 32]);
+                let (mut na, mut ns) = (0, 0);
+                for p in 0..12u8 {
+                    let now = pos.pieces[piece_type(p)] & pos.colors[piece_color(p)];
+                    let old = e.pieces[p as usize];
+                    let mut gone = old & !now;
+                    while gone != 0 {
+                        sub[ns] = feature(o, persp, p, pop_lsb(&mut gone)) as u16;
+                        ns += 1;
+                    }
+                    let mut came = now & !old;
+                    while came != 0 {
+                        add[na] = feature(o, persp, p, pop_lsb(&mut came)) as u16;
+                        na += 1;
+                    }
+                    e.pieces[p as usize] = now;
+                }
+                let v = e.v.as_mut_ptr();
+                // SAFETY: the entry holds `hidden` lanes; in place is allowed.
+                unsafe {
+                    match h {
+                        256 => rows8::<256>(&self.ft_w8, v, v, &add[..na], &sub[..ns]),
+                        512 => rows8::<512>(&self.ft_w8, v, v, &add[..na], &sub[..ns]),
+                        768 => rows8::<768>(&self.ft_w8, v, v, &add[..na], &sub[..ns]),
+                        _ => rows8::<1024>(&self.ft_w8, v, v, &add[..na], &sub[..ns]),
+                    }
+                }
+                acc.v[persp][..h].copy_from_slice(&e.v);
+                acc.orient[persp] = o;
+                continue;
+            }
             for p in 0..12u8 {
                 let now = pos.pieces[piece_type(p)] & pos.colors[piece_color(p)];
                 let old = e.pieces[p as usize];
                 let mut gone = old & !now;
                 while gone != 0 {
                     let f = feature(o, persp, p, pop_lsb(&mut gone));
-                    for (a, w) in e.v.iter_mut().zip(&self.ft_w[f * h..(f + 1) * h]) {
-                        *a = a.wrapping_sub(*w);
+                    for (a, w) in e.v.iter_mut().zip(&ft_w[f * h..(f + 1) * h]) {
+                        *a = a.wrapping_sub(w.i());
                     }
                 }
                 let mut came = now & !old;
                 while came != 0 {
                     let f = feature(o, persp, p, pop_lsb(&mut came));
-                    for (a, w) in e.v.iter_mut().zip(&self.ft_w[f * h..(f + 1) * h]) {
-                        *a = a.wrapping_add(*w);
+                    for (a, w) in e.v.iter_mut().zip(&ft_w[f * h..(f + 1) * h]) {
+                        *a = a.wrapping_add(w.i());
                     }
                 }
                 e.pieces[p as usize] = now;
@@ -453,16 +757,25 @@ impl Network {
     /// `apply` for the perspectives in `persps` only.
     #[inline]
     pub fn apply_sides(&self, parent: &Accumulator, d: &Dirty, child: &mut Accumulator, persps: &[usize]) {
-        match self.hidden {
-            256 => self.apply_h::<256>(parent, d, child, persps),
-            512 => self.apply_h::<512>(parent, d, child, persps),
-            768 => self.apply_h::<768>(parent, d, child, persps),
-            _ => self.apply_h::<1024>(parent, d, child, persps),
+        if self.ft_w8.is_empty() {
+            self.apply_w(&self.ft_w, parent, d, child, persps)
+        } else {
+            self.apply8(parent, d, child, persps)
         }
     }
 
     #[inline(always)]
-    fn apply_h<const H: usize>(&self, parent: &Accumulator, d: &Dirty, child: &mut Accumulator, persps: &[usize]) {
+    fn apply_w<W: FtW>(&self, ft_w: &[W], parent: &Accumulator, d: &Dirty, child: &mut Accumulator, persps: &[usize]) {
+        match self.hidden {
+            256 => self.apply_h::<256, W>(ft_w, parent, d, child, persps),
+            512 => self.apply_h::<512, W>(ft_w, parent, d, child, persps),
+            768 => self.apply_h::<768, W>(ft_w, parent, d, child, persps),
+            _ => self.apply_h::<1024, W>(ft_w, parent, d, child, persps),
+        }
+    }
+
+    #[inline(always)]
+    fn apply_h<const H: usize, W: FtW>(&self, ft_w: &[W], parent: &Accumulator, d: &Dirty, child: &mut Accumulator, persps: &[usize]) {
         for &persp in persps {
             child.orient[persp] = parent.orient[persp];
             let o = parent.orient[persp];
@@ -470,25 +783,25 @@ impl Network {
             let dst = arr_mut::<H>(&mut child.v[persp]);
             let row = |(p, sq): (u8, u8)| {
                 let f = feature(o, persp, p, sq as usize);
-                arr::<H>(&self.ft_w[f * H..])
+                arrw::<H, W>(&ft_w[f * H..])
             };
             match (d.n_add, d.n_sub) {
                 (1, 1) => {
                     let (a, s) = (row(d.add[0]), row(d.sub[0]));
                     for i in 0..H {
-                        dst[i] = src[i].wrapping_add(a[i]).wrapping_sub(s[i]);
+                        dst[i] = src[i].wrapping_add(a[i].i()).wrapping_sub(s[i].i());
                     }
                 }
                 (1, 2) => {
                     let (a, s1, s2) = (row(d.add[0]), row(d.sub[0]), row(d.sub[1]));
                     for i in 0..H {
-                        dst[i] = src[i].wrapping_add(a[i]).wrapping_sub(s1[i]).wrapping_sub(s2[i]);
+                        dst[i] = src[i].wrapping_add(a[i].i()).wrapping_sub(s1[i].i()).wrapping_sub(s2[i].i());
                     }
                 }
                 (2, 2) => {
                     let (a1, a2, s1, s2) = (row(d.add[0]), row(d.add[1]), row(d.sub[0]), row(d.sub[1]));
                     for i in 0..H {
-                        dst[i] = src[i].wrapping_add(a1[i]).wrapping_add(a2[i]).wrapping_sub(s1[i]).wrapping_sub(s2[i]);
+                        dst[i] = src[i].wrapping_add(a1[i].i()).wrapping_add(a2[i].i()).wrapping_sub(s1[i].i()).wrapping_sub(s2[i].i());
                     }
                 }
                 _ => {
@@ -496,13 +809,13 @@ impl Network {
                     for k in 0..d.n_add as usize {
                         let a = row(d.add[k]);
                         for i in 0..H {
-                            dst[i] = dst[i].wrapping_add(a[i]);
+                            dst[i] = dst[i].wrapping_add(a[i].i());
                         }
                     }
                     for k in 0..d.n_sub as usize {
                         let s = row(d.sub[k]);
                         for i in 0..H {
-                            dst[i] = dst[i].wrapping_sub(s[i]);
+                            dst[i] = dst[i].wrapping_sub(s[i].i());
                         }
                     }
                 }
@@ -512,14 +825,99 @@ impl Network {
 
     /// Evaluation in centipawns for the side to move.
     #[inline]
+    /// The evaluation of `pos` from its piece-square accumulator; a net with
+    /// extra inputs gets them from scratch (the search keeps them updated and
+    /// calls `evaluate_x`).
     pub fn evaluate(&self, acc: &Accumulator, pos: &Position) -> i32 {
+        if !self.x.any() {
+            return self.evaluate_core(acc, None, pos);
+        }
+        let mut x = Box::new(XAcc::default());
+        for persp in [WHITE, BLACK] {
+            self.x_refresh(pos, persp, acc.orient[persp].flip, &mut x.v[persp]);
+        }
+        self.evaluate_x(acc, &x, pos)
+    }
+
+    /// `evaluate` with the extra inputs' accumulator given.
+    /// The two accumulators are added lane by lane (wrapping, in 16 bits)
+    /// as the pairwise stage loads them.
+    pub fn evaluate_x(&self, acc: &Accumulator, x: &XAcc, pos: &Position) -> i32 {
+        self.evaluate_core(acc, Some(x), pos)
+    }
+
+    /// Start loading an extra-input row's first cache line.
+    #[inline(always)]
+    pub fn prefetch_x_row(&self, row: u32) {
+        // A hint only: any address is harmless, so no bounds check.
+        prefetch_line(self.x_w.as_ptr().wrapping_add(row as usize * self.hidden));
+    }
+
+    /// The extra inputs' sum for one perspective (square flip `flip`), from scratch.
+    pub fn x_refresh(&self, pos: &Position, persp: usize, flip: u8, dst: &mut [i16; MAX_HIDDEN]) {
+        let mut rows = Vec::with_capacity(160);
+        self.x.active(pos, persp, flip, &mut rows);
+        let zero = [0i16; MAX_HIDDEN];
+        self.x_update(&zero, dst, &rows, &[]);
+    }
+
+    /// `dst = src + the added rows - the removed rows` over the first `hidden`
+    /// lanes, in register-sized tiles (each lane read and written once).
+    pub fn x_update(&self, src: &[i16; MAX_HIDDEN], dst: &mut [i16; MAX_HIDDEN], add: &[u16], sub: &[u16]) {
+        match self.hidden {
+            256 => self.x_update_h::<256>(src, dst, add, sub),
+            512 => self.x_update_h::<512>(src, dst, add, sub),
+            768 => self.x_update_h::<768>(src, dst, add, sub),
+            _ => self.x_update_h::<1024>(src, dst, add, sub),
+        }
+    }
+
+    #[inline(always)]
+    fn x_update_h<const H: usize>(&self, src: &[i16; MAX_HIDDEN], dst: &mut [i16; MAX_HIDDEN], add: &[u16], sub: &[u16]) {
+        // SAFETY: the accumulators hold MAX_HIDDEN >= H lanes.
+        unsafe { rows8::<H>(&self.x_w, src.as_ptr(), dst.as_mut_ptr(), add, sub) }
+    }
+
+    /// 8-bit piece-square rows applied with the same register tiles.
+    #[inline(always)]
+    fn apply8(&self, parent: &Accumulator, d: &Dirty, child: &mut Accumulator, persps: &[usize]) {
+        for &persp in persps {
+            let o = parent.orient[persp];
+            child.orient[persp] = o;
+            let mut add = [0u16; 2];
+            let mut sub = [0u16; 2];
+            for k in 0..d.n_add as usize {
+                add[k] = feature(o, persp, d.add[k].0, d.add[k].1 as usize) as u16;
+            }
+            for k in 0..d.n_sub as usize {
+                sub[k] = feature(o, persp, d.sub[k].0, d.sub[k].1 as usize) as u16;
+            }
+            let (add, sub) = (&add[..d.n_add as usize], &sub[..d.n_sub as usize]);
+            let (src, dst) = (parent.v[persp].as_ptr(), child.v[persp].as_mut_ptr());
+            // SAFETY: both accumulators hold MAX_HIDDEN lanes.
+            unsafe {
+                match self.hidden {
+                    256 => rows8::<256>(&self.ft_w8, src, dst, add, sub),
+                    512 => rows8::<512>(&self.ft_w8, src, dst, add, sub),
+                    768 => rows8::<768>(&self.ft_w8, src, dst, add, sub),
+                    _ => rows8::<1024>(&self.ft_w8, src, dst, add, sub),
+                }
+            }
+        }
+    }
+
+    fn evaluate_core(&self, acc: &Accumulator, x: Option<&XAcc>, pos: &Position) -> i32 {
         let b = bucket(pos.occ().count_ones(), self.buckets);
         if let Some(l) = &self.layers {
-            return match self.hidden {
-                256 => eval_layered::<256>(l, acc, pos.stm, b),
-                512 => eval_layered::<512>(l, acc, pos.stm, b),
-                768 => eval_layered::<768>(l, acc, pos.stm, b),
-                _ => eval_layered::<1024>(l, acc, pos.stm, b),
+            return match (x, self.hidden) {
+                (None, 256) => eval_layered::<256, false>(l, acc, std::ptr::null(), pos.stm, b),
+                (None, 512) => eval_layered::<512, false>(l, acc, std::ptr::null(), pos.stm, b),
+                (None, 768) => eval_layered::<768, false>(l, acc, std::ptr::null(), pos.stm, b),
+                (None, _) => eval_layered::<1024, false>(l, acc, std::ptr::null(), pos.stm, b),
+                (Some(x), 256) => eval_layered::<256, true>(l, acc, x, pos.stm, b),
+                (Some(x), 512) => eval_layered::<512, true>(l, acc, x, pos.stm, b),
+                (Some(x), 768) => eval_layered::<768, true>(l, acc, x, pos.stm, b),
+                (Some(x), _) => eval_layered::<1024, true>(l, acc, x, pos.stm, b),
             };
         }
         match self.hidden {
@@ -717,24 +1115,25 @@ fn l1_sums(s: &[u8], blocks: &[i8], h: usize) -> [i32; L1] {
 
 /// Version 4's evaluation (see the module comment).
 #[inline(always)]
-fn eval_layered<const H: usize>(l: &Layers, acc: &Accumulator, stm: usize, b: usize) -> i32 {
+/// `X`: add the extra inputs' accumulator `x` (else `x` is null and unused).
+fn eval_layered<const H: usize, const X: bool>(l: &Layers, acc: &Accumulator, x: *const XAcc, stm: usize, b: usize) -> i32 {
     let blocks = &l.l1_blocks[b * H * L1..(b + 1) * H * L1];
     // Exact integer sums: the order does not matter, so dense and sparse agree.
     let z = if l.sparse {
         let mut s = [0u8; H];
-        pairwise::<H>(acc, stm, &mut s);
+        pairwise::<H, X>(acc, x, stm, &mut s);
         let mut nz = [0u16; NZ_LEN];
         let n = find_nnz(&s, &mut nz);
         l1_sparse(&s, blocks, &nz[..n])
     } else {
         #[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
         {
-            l1_fused_neon::<H>(acc, stm, blocks)
+            l1_fused_neon::<H, X>(acc, x, stm, blocks)
         }
         #[cfg(not(all(target_arch = "aarch64", target_feature = "dotprod")))]
         {
             let mut s = [0u8; H];
-            pairwise::<H>(acc, stm, &mut s);
+            pairwise::<H, X>(acc, x, stm, &mut s);
             l1_sums(&s, blocks, H)
         }
     };
@@ -941,7 +1340,7 @@ fn l1_sparse(s: &[u8], blocks: &[i8], nz: &[u16]) -> [i32; L1] {
 /// saturates to 0, as clamping y would). Exact; same sums as `l1_sums`.
 #[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
 #[inline(always)]
-fn l1_fused_neon<const H: usize>(acc: &Accumulator, stm: usize, blocks: &[i8]) -> [i32; L1] {
+fn l1_fused_neon<const H: usize, const X: bool>(acc: &Accumulator, xa: *const XAcc, stm: usize, blocks: &[i8]) -> [i32; L1] {
     use std::arch::aarch64::*;
     let half = H / 2;
     let mut z = [0i32; L1];
@@ -955,12 +1354,14 @@ fn l1_fused_neon<const H: usize>(acc: &Accumulator, stm: usize, blocks: &[i8]) -
         let mut a = [vdupq_n_s32(0); 16];
         for (k, persp) in [stm, stm ^ 1].into_iter().enumerate() {
             let v = acc.v[persp].as_ptr();
+            let xv = if X { (*xa).v[persp].as_ptr() } else { v };
+            let ld = |i: usize| if X { vaddq_s16(vld1q_s16(v.add(i)), vld1q_s16(xv.add(i))) } else { vld1q_s16(v.add(i)) };
             for g in 0..half / 16 {
                 // Saturating unsigned shift: negative -> 0, then cap at 255 << 6.
-                let x0 = vreinterpretq_s16_u16(vminq_u16(vqshluq_n_s16::<6>(vld1q_s16(v.add(16 * g))), cap));
-                let x1 = vreinterpretq_s16_u16(vminq_u16(vqshluq_n_s16::<6>(vld1q_s16(v.add(16 * g + 8))), cap));
-                let y0 = vminq_s16(vld1q_s16(v.add(half + 16 * g)), top);
-                let y1 = vminq_s16(vld1q_s16(v.add(half + 16 * g + 8)), top);
+                let x0 = vreinterpretq_s16_u16(vminq_u16(vqshluq_n_s16::<6>(ld(16 * g)), cap));
+                let x1 = vreinterpretq_s16_u16(vminq_u16(vqshluq_n_s16::<6>(ld(16 * g + 8)), cap));
+                let y0 = vminq_s16(ld(half + 16 * g), top);
+                let y1 = vminq_s16(ld(half + 16 * g + 8), top);
                 let p = vqmovun_high_s16(vqmovun_s16(vqdmulhq_s16(x0, y0)), vqdmulhq_s16(x1, y1));
                 let x = vreinterpretq_s8_u8(p);
                 let w = blocks.as_ptr().add((k * half + 16 * g) * L1);
@@ -1000,7 +1401,7 @@ fn l1_fused_neon<const H: usize>(acc: &Accumulator, stm: usize, blocks: &[i8]) -
 /// the unsigned packing saturates to 0, as clamping y would. Exact.
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
 #[inline(always)]
-fn pairwise<const H: usize>(acc: &Accumulator, stm: usize, s: &mut [u8; H]) {
+fn pairwise<const H: usize, const X: bool>(acc: &Accumulator, xa: *const XAcc, stm: usize, s: &mut [u8; H]) {
     use std::arch::x86_64::*;
     let half = H / 2;
     assert!(half % 32 == 0);
@@ -1011,8 +1412,12 @@ fn pairwise<const H: usize>(acc: &Accumulator, stm: usize, s: &mut [u8; H]) {
         let top = _mm256_set1_epi16(QA as i16);
         for (k, persp) in [stm, stm ^ 1].into_iter().enumerate() {
             let v = acc.v[persp].as_ptr();
+            let xv = if X { (*xa).v[persp].as_ptr() } else { v };
             for g in 0..half / 32 {
-                let ld = |i: usize| _mm256_loadu_si256(v.add(i) as *const __m256i);
+                let ld = |i: usize| {
+                    let a = _mm256_loadu_si256(v.add(i) as *const __m256i);
+                    if X { _mm256_add_epi16(a, _mm256_loadu_si256(xv.add(i) as *const __m256i)) } else { a }
+                };
                 let x0 = _mm256_slli_epi16::<7>(_mm256_min_epi16(_mm256_max_epi16(ld(32 * g), zero), top));
                 let x1 = _mm256_slli_epi16::<7>(_mm256_min_epi16(_mm256_max_epi16(ld(32 * g + 16), zero), top));
                 let y0 = _mm256_min_epi16(ld(half + 32 * g), top);
@@ -1030,14 +1435,17 @@ fn pairwise<const H: usize>(acc: &Accumulator, stm: usize, s: &mut [u8; H]) {
 /// 16-bit lanes: 255 · 255 < 65536, so the unsigned product is exact.
 #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
 #[inline(always)]
-fn pairwise<const H: usize>(acc: &Accumulator, stm: usize, s: &mut [u8; H]) {
+fn pairwise<const H: usize, const X: bool>(acc: &Accumulator, xa: *const XAcc, stm: usize, s: &mut [u8; H]) {
     let half = H / 2;
     for (k, persp) in [stm, stm ^ 1].into_iter().enumerate() {
         let v = arr::<H>(&acc.v[persp]);
+        // SAFETY: `xa` is a valid XAcc whenever X is set.
+        let xv = if X { arr::<H>(unsafe { &(*xa).v[persp] }) } else { v };
+        let ld = |i: usize| if X { v[i].wrapping_add(xv[i]) } else { v[i] };
         let out = &mut s[k * half..(k + 1) * half];
         for i in 0..half {
-            let x = v[i].clamp(0, QA as i16) as u16;
-            let y = v[i + half].clamp(0, QA as i16) as u16;
+            let x = ld(i).clamp(0, QA as i16) as u16;
+            let y = ld(i + half).clamp(0, QA as i16) as u16;
             out[i] = (x.wrapping_mul(y) >> 9) as u8;
         }
     }
@@ -1297,12 +1705,23 @@ mod tests {
             kbuckets,
             layout,
             ft_w: v(kbuckets * INPUTS * hidden).into(),
+            ft_w8: Vec::new().into(),
+            x: Default::default(),
+            x_w: Vec::new().into(),
             ft_b: v(hidden),
             out_w: v(buckets * 2 * hidden),
             out_b: v(buckets),
             layers: None,
             id: next_net_id(),
         })
+    }
+
+    /// The same net with its feature weights in 8 bits (version 5).
+    fn to_8bit(mut net: Box<Network>) -> Box<Network> {
+        let w8 = net.ft_w.iter().map(|&w| w.clamp(-127, 127) as i8).collect::<Vec<i8>>();
+        net.ft_w8 = w8.into();
+        net.ft_w = Vec::new().into();
+        net
     }
 
     /// Incremental updates must equal a fresh refresh after every move.
@@ -1343,6 +1762,8 @@ mod tests {
             random_net_with(7, 256, 8, true, 1, [0; 64]),
             random_net_with(8, 256, 8, true, 4, test_layout()),
             random_net_with(9, 512, 1, false, 4, test_layout()),
+            to_8bit(random_net_with(10, 1024, 8, true, 4, test_layout())),
+            to_8bit(random_net(11, 256, 8)),
         ];
         for net in &nets {
             let mut cache = RefreshCache::default();
@@ -1443,7 +1864,7 @@ pub fn evalbench(net_path: &str, check_path: &str) {
         let mut all = Vec::new();
         for (pos, acc) in &items {
             let mut s = [0u8; H];
-            pairwise::<H>(acc, pos.stm, &mut s);
+            pairwise::<H, false>(acc, std::ptr::null(), pos.stm, &mut s);
             for p in 0..H / 2 {
                 freq[p] += (s[p] != 0) as usize + (s[H / 2 + p] != 0) as usize;
             }
@@ -1500,7 +1921,7 @@ pub fn evalbench(net_path: &str, check_path: &str) {
     let mut ss = vec![[0u8; H]; n];
     let pw = time(&mut || {
         for ((pos, acc), s) in items.iter().zip(ss.iter_mut()) {
-            pairwise::<H>(black_box(acc), pos.stm, s);
+            pairwise::<H, false>(black_box(acc), std::ptr::null(), pos.stm, s);
             black_box(&*s);
         }
     });

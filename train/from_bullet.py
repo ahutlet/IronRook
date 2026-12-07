@@ -105,6 +105,7 @@ def main():
     ap.add_argument("--val-n", type=int, default=50_000)
     ap.add_argument("--wdl", type=float, default=0.25)
     ap.add_argument("--raw", help="bullet's log, for its `raw <fen> <value>` lines")
+    ap.add_argument("--ft8", action="store_true", help="write version 5 with 8-bit feature weights (train with bullet ft8=1)")
     args = ap.parse_args()
     inputs = ironrook.INPUT_SETS["kb16"]
     H, w = read_checkpoint(args.checkpoint, inputs)
@@ -124,7 +125,7 @@ def main():
     loss = float(np.mean((p - ironrook.targets(val, args.wdl)) ** 2))
     print(f"float val loss {loss:.6f} on {len(val)} records (wdl {args.wdl})")
 
-    q = ironrook.export_layered(args.out, *w, inputs)
+    q = ironrook.export_layered(args.out, *w, inputs, ft8=args.ft8)
     ironrook.write_check(args.out + ".check", q, np.asarray(ironrook.load(args.val)[:2000]), inputs)
     print(f"wrote {args.out} and {args.out}.check (run: ironrook checknet {args.out} {args.out}.check)")
 

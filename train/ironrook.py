@@ -189,21 +189,30 @@ def export(path, ft_w, ft_b, out_w, out_b, inputs=PLAIN):
     return qw, qb, qo, qob
 
 
-def export_layered(path, ft_w, ft_b, l1_w, l1_b, l2_w, l2_b, l3_w, l3_b, inputs=PLAIN):
-    """Version 4 (see src/nnue.rs). Shapes: ft_w [inputs.size][H], ft_b [H],
-    l1_w [B][L1][H] (side to move's pairwise half first), l1_b [B][L1],
-    l2_w [B][L2][L1], l2_b [B][L2], l3_w [B][L2], l3_b [B]."""
+def export_layered(path, ft_w, ft_b, l1_w, l1_b, l2_w, l2_b, l3_w, l3_b, inputs=PLAIN, ft8=False):
+    """Version 4 (see src/nnue.rs), or version 5 with 8-bit feature weights
+    (ft8: train with them clipped to +-127/QA, bullet ft8=1). Shapes:
+    ft_w [inputs.size][H], ft_b [H], l1_w [B][L1][H] (side to move's
+    pairwise half first), l1_b [B][L1], l2_w [B][L2][L1], l2_b [B][L2],
+    l3_w [B][L2], l3_b [B]."""
     qi16 = lambda a, sc: np.clip(np.round(np.asarray(a, dtype=np.float64) * sc), -32768, 32767).astype("<i2")
     qw, qb = qi16(ft_w, QA), qi16(ft_b, QA)
+    if ft8:
+        over = int((np.abs(qw.astype(np.int32)) > 127).sum())
+        if over:
+            print(f"export: {over} feature weights outside +-127 clamped (train with ft8=1)")
+        qw = np.clip(qw, -127, 127).astype("i1")
     q1 = np.clip(np.round(np.asarray(l1_w, dtype=np.float64) * QL1), -128, 127).astype("i1")
     f = lambda a: np.ascontiguousarray(np.asarray(a, dtype="<f4"))
     q = (qw, qb, q1, f(l1_b), f(l2_w), f(l2_b), f(l3_w), f(l3_b))
     hidden, buckets = qw.shape[1], q[7].shape[0]
     assert qw.shape[0] == inputs.size and q1.shape == (buckets, L1, hidden)
     with open(path + ".tmp", "wb") as fh:
-        fh.write(b"HDXN" + struct.pack("<IIIII", 4, hidden, buckets, int(inputs.mirror), inputs.k))
+        fh.write(b"HDXN" + struct.pack("<IIIII", 5 if ft8 else 4, hidden, buckets, int(inputs.mirror), inputs.k))
         fh.write(inputs.layout.astype(np.uint8).tobytes())
         fh.write(struct.pack("<II", L1, L2))
+        if ft8:
+            fh.write(struct.pack("<II", 1, 0))  # flags: 8-bit feature weights
         for a in q:
             fh.write(np.ascontiguousarray(a).tobytes())
     os.replace(path + ".tmp", path)
@@ -211,20 +220,26 @@ def export_layered(path, ft_w, ft_b, l1_w, l1_b, l2_w, l2_b, l3_w, l3_b, inputs=
 
 
 def load_layered(path):
-    """A version 4 file -> (inputs, the quantised tuple export_layered returns)."""
+    """A version 4 or 5 file -> (inputs, the quantised tuple export_layered returns)."""
     b = open(path, "rb").read()
-    assert b[:4] == b"HDXN" and struct.unpack("<I", b[4:8])[0] == 4, "not a layered (version 4) net"
+    version = struct.unpack("<I", b[4:8])[0]
+    assert b[:4] == b"HDXN" and version in (4, 5), "not a layered (version 4/5) net"
     hidden, buckets, flags, k = struct.unpack("<IIII", b[8:24])
     layout = np.frombuffer(b[24:88], dtype=np.uint8).astype(np.int64)
     mirror = bool(flags & 1)
     inputs = next((i for i in INPUT_SETS.values() if i.mirror == mirror and np.array_equal(i.layout, layout)), None) or Inputs("file", mirror, layout)
     at = 96
+    ft8 = False
+    if version == 5:
+        flags = struct.unpack("<I", b[96:100])[0]
+        assert flags & ~1 == 0, f"unsupported flags {flags:#x}"
+        ft8, at = bool(flags & 1), 104
     def take(dtype, n):
         nonlocal at
         a = np.frombuffer(b, dtype=dtype, count=n, offset=at)
         at += a.nbytes
         return a
-    qw = take("<i2", inputs.size * hidden).reshape(inputs.size, hidden)
+    qw = take("i1" if ft8 else "<i2", inputs.size * hidden).reshape(inputs.size, hidden)
     qb = take("<i2", hidden)
     q1 = take("i1", buckets * L1 * hidden).reshape(buckets, L1, hidden)
     l1_b = take("<f4", buckets * L1).reshape(buckets, L1)

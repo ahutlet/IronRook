@@ -154,6 +154,9 @@ impl DataReader<ChessBoard> for RecordReader {
     }
 }
 
+/// The largest folded feature weight an 8-bit net can hold (127 at QA = 255).
+const FT8_MAX: f32 = 127.0 / 255.0;
+
 fn main() {
     let args: HashMap<String, String> = std::env::args()
         .skip(1)
@@ -170,6 +173,15 @@ fn main() {
     let threads: usize = get("threads", "4").parse().unwrap();
     let seed: u64 = get("seed", "1").parse().unwrap();
     let batches: usize = get("batches", "6104").parse().unwrap();
+    // ft8=1: the engine keeps the feature weights in 8 bits (net version 5,
+    // as Stockfish): the folded weight (bucket + factoriser) is clamped to
+    // +-127/255 in the forward pass (gradient passed through), so training
+    // sees exactly the net the engine runs.
+    let ft8 = get("ft8", "0") == "1";
+    // resume=<checkpoint dir>: start from that checkpoint's weights and
+    // optimiser state (fine-tuning), with this run's schedule.
+    let resume = args.get("resume").cloned();
+    println!("ft8 {ft8}, resume {resume:?}");
 
     let data = get("data", "data/g1");
     let mut files: Vec<PathBuf> = if PathBuf::from(&data).is_dir() {
@@ -194,9 +206,10 @@ fn main() {
         // l1 [B][16][H], l1 bias [B][16], l2 [B][32][16], l2 bias [B][32],
         // l3 [B][32], l3 bias [B].
         .save_format(&[
-            SavedFormat::id("l0w").transform(|store, weights| {
+            SavedFormat::id("l0w").transform(move |store, weights| {
                 let factoriser = store.get("l0f").values.f32().repeat(INPUT_BUCKETS);
-                weights.into_iter().zip(factoriser).map(|(a, b)| a + b).collect()
+                let lim = if ft8 { FT8_MAX } else { f32::MAX };
+                weights.into_iter().zip(factoriser).map(|(a, b)| (a + b).clamp(-lim, lim)).collect()
             }),
             SavedFormat::id("l0b"),
             SavedFormat::id("l1w").transpose(),
@@ -212,6 +225,9 @@ fn main() {
             let mut l0 = builder.new_affine("l0", 768 * INPUT_BUCKETS, hidden);
             l0.init_with_effective_input_size(32);
             l0.weights = l0.weights + l0f.repeat(INPUT_BUCKETS);
+            if ft8 {
+                l0.weights = l0.weights.clip_pass_through_grad(-FT8_MAX, FT8_MAX);
+            }
 
             let l1 = builder.new_affine("l1", hidden, OUTPUT_BUCKETS * L1);
             let l2 = builder.new_affine("l2", L1, OUTPUT_BUCKETS * L2);
@@ -236,6 +252,11 @@ fn main() {
     let free = AdamWParams { max_weight: 1e4, min_weight: -1e4, ..Default::default() };
     for w in ["l1b", "l2w", "l2b", "l3w", "l3b"] {
         trainer.optimiser.set_params_for_weight(w, free);
+    }
+
+    if let Some(dir) = &resume {
+        trainer.load_from_checkpoint(dir);
+        println!("resumed from {dir}");
     }
 
     let steps = TrainingSteps { batch_size: 16_384, batches_per_superbatch: batches, start_superbatch: 1, end_superbatch: superbatches };
