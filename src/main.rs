@@ -20,6 +20,11 @@ fn main() {
             );
             std::process::exit(if ok { 0 } else { 1 });
         }
+        Some("xcheck") => {
+            let a = |i: usize| args.get(i).expect("xcheck <checkpoint dir> <net> <val records> [n]").as_str();
+            let n = args.get(5).map_or(2000, |v| v.parse().expect("n"));
+            std::process::exit(if ironrook::datagen::xcheck(a(2), a(3), a(4), n) { 0 } else { 1 });
+        }
         Some("unpack") => ironrook::datagen::unpack_file(
             args.get(2).expect("unpack <games file> <records file>"),
             args.get(3).expect("unpack <games file> <records file>"),

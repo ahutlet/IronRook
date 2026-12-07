@@ -199,6 +199,57 @@ fn lmr_formula(depth: i32, searched: usize) -> i32 {
 
 /// Accumulators along the current search path, updated lazily: a ply's is
 /// only computed (from its parent's) when something there needs an eval.
+/// Evaluations checked by `verify_combined` (feature `verify-acc`).
+#[cfg(feature = "verify-acc")]
+pub static VERIFIED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Feature `verify-acc`: the search's combined accumulator must equal a full
+/// rebuild (piece-square refresh plus every active extra input) lane for lane.
+#[cfg(feature = "verify-acc")]
+fn verify_combined(net: &Network, acc: &crate::nnue::Accumulator, pos: &Position) {
+    let mut fresh = crate::nnue::Accumulator::default();
+    net.refresh(pos, &mut fresh);
+    for persp in [WHITE, BLACK] {
+        let mut rows = Vec::new();
+        net.x.active(pos, persp, fresh.orient[persp].flip, &mut rows);
+        let v = fresh.v[persp].as_mut_ptr();
+        // SAFETY: the accumulator holds MAX_HIDDEN lanes; in place is allowed.
+        unsafe { net.combined_update(v, v, &[], &[], &rows, &[]) }
+        let h = net.hidden;
+        if let Some(i) = (0..h).find(|&i| fresh.v[persp][i] != acc.v[persp][i]) {
+            panic!(
+                "combined accumulator differs from a full rebuild: {} (perspective {persp}, lane {i}: search {}, rebuild {})",
+                pos.to_fen(), acc.v[persp][i], fresh.v[persp][i]
+            );
+        }
+    }
+    VERIFIED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Keys mixed into the hash-table key by fifty-move bucket (0: none), for
+/// nets that read the bucket: the same board with a different clock then has
+/// a different evaluation (2026-12-07 review: clock 0 and 99 shared a key,
+/// so a stored evaluation was reused for the other bucket).
+const HM_KEYS: [u64; crate::threats::HM_BUCKETS] = [
+    0,
+    0x9d39_247e_3377_6d41,
+    0x2af7_3980_05aa_a5c7,
+    0x44db_0150_2462_3547,
+    0x9c15_f73e_62a7_6ae2,
+    0x7583_4465_489c_0c89,
+    0x3290_ac3a_203b_ba1f,
+    0x0fbb_ad1f_6104_2279,
+    0xe83a_908f_f2fb_60ca,
+    0x0d7e_765d_58a6_de11,
+];
+
+/// The hash-table key: the position's key, plus its fifty-move bucket when
+/// the net reads it (`hm`). Repetition detection keeps using `pos.hash`.
+#[inline(always)]
+fn tt_key(pos: &Position, hm: bool) -> u64 {
+    if hm { pos.hash ^ HM_KEYS[hm_bucket(pos.halfmove) as usize] } else { pos.hash }
+}
+
 struct NnueStack {
     acc: Vec<Accumulator>,
     ok: [bool; MAX_PLY + 2],
@@ -403,6 +454,8 @@ impl NnueStack {
 
 pub struct Searcher {
     net: Option<Arc<Network>>,
+    /// The net reads the fifty-move bucket: its bucket is part of the hash-table key.
+    hm_key: bool,
     /// `lmr_formula` for every (depth, moves searched) below 64, per search.
     lmr_table: Box<[[i32; 64]; 64]>,
     nn: Box<NnueStack>,
@@ -762,6 +815,7 @@ impl Searcher {
     pub fn new() -> Searcher {
         Searcher {
             net: None,
+            hm_key: false,
             lmr_table: Box::new([[0; 64]; 64]),
             nn: Box::new(NnueStack::new()),
             history: Box::new([[[[[0; 64]; 64]; 2]; 2]; 2]),
@@ -969,6 +1023,7 @@ impl Searcher {
         self.excluded = [Move::NULL; MAX_PLY + 2];
         self.cont_key[0] = NO_KEY;
         self.net = crate::nnue::current();
+        self.hm_key = self.net.as_ref().is_some_and(|n| n.x.hm);
         if let Some(net) = &self.net {
             net.refresh(pos, &mut self.nn.acc[0]);
             self.nn.ok[0] = true;
@@ -1166,6 +1221,8 @@ impl Searcher {
             Some(net) => {
                 let v = if net.x.any() {
                     let t = self.nn.ensure_c(net, ply, pos);
+                    #[cfg(feature = "verify-acc")]
+                    verify_combined(net, &self.nn.acc[t], pos);
                     net.evaluate_combined(&self.nn.acc[t], pos)
                 } else {
                     self.nn.ensure(net, ply);
@@ -1471,7 +1528,7 @@ impl Searcher {
         }
 
         // The singular search of this same node skips the table entirely.
-        let tt = if excluded.is_null() { shared.tt.probe(pos.hash) } else { None };
+        let tt = if excluded.is_null() { shared.tt.probe(tt_key(pos, self.hm_key)) } else { None };
         // On (or once on) a principal variation: such nodes are reduced less.
         let tt_pv = pv_node || tt.is_some_and(|e| e.pv);
         let mut tt_move = Move::NULL;
@@ -1535,7 +1592,7 @@ impl Searcher {
                 None => {
                     let r = self.raw_eval(pos, ply);
                     if get(P::EvalOnlyTT) != 0 {
-                        shared.tt.store(pos.hash, Move::NULL, 0, r, 0, BOUND_NONE, pv_node);
+                        shared.tt.store(tt_key(pos, self.hm_key), Move::NULL, 0, r, 0, BOUND_NONE, pv_node);
                     }
                     r
                 }
@@ -1597,7 +1654,7 @@ impl Searcher {
                 let r = get(P::NmpBase) + depth * 100 / get(P::NmpDepthDiv) + ((eval - beta) / get(P::NmpEvalDiv)).min(3);
                 let mut child = pos.clone();
                 child.make_null();
-                shared.tt.prefetch(child.hash);
+                shared.tt.prefetch(tt_key(&child, self.hm_key));
                 self.push_move(pos, &child, Move::NULL, ply + 1);
                 self.hashes.push(pos.hash);
                 let score = -self.negamax(&child, depth - r, ply + 1, -beta, -beta + 1, false, !cut_node, shared);
@@ -1626,7 +1683,7 @@ impl Searcher {
                     }
                     let mut child = pos.clone();
                     child.make(m);
-                    shared.tt.prefetch(child.hash);
+                    shared.tt.prefetch(tt_key(&child, self.hm_key));
                     self.push_move(pos, &child, m, ply + 1);
                     self.nodes += 1;
                     self.hashes.push(pos.hash);
@@ -1639,7 +1696,7 @@ impl Searcher {
                         return 0;
                     }
                     if v >= pc_beta {
-                        shared.tt.store(pos.hash, m, score_to_tt(v, ply), raw_eval, depth - 3, BOUND_LOWER, tt_pv);
+                        shared.tt.store(tt_key(pos, self.hm_key), m, score_to_tt(v, ply), raw_eval, depth - 3, BOUND_LOWER, tt_pv);
                         return v;
                     }
                 }
@@ -1803,7 +1860,7 @@ impl Searcher {
             // push_move's bookkeeping then overlaps the memory fetch.
             let mut child = pos.clone();
             child.make(m);
-            shared.tt.prefetch(child.hash);
+            shared.tt.prefetch(tt_key(&child, self.hm_key));
             self.push_move(pos, &child, m, ply + 1);
             self.nodes += 1;
             let gives_check = child.in_check();
@@ -1932,7 +1989,7 @@ impl Searcher {
             }
             let store_move = if best_move.is_null() { tt_move } else { best_move };
             let raw_to_store = if in_check { 0 } else { raw_eval };
-            shared.tt.store(pos.hash, store_move, score_to_tt(best_score, ply), raw_to_store, depth, bound, tt_pv);
+            shared.tt.store(tt_key(pos, self.hm_key), store_move, score_to_tt(best_score, ply), raw_to_store, depth, bound, tt_pv);
         }
         best_score
     }
@@ -1960,7 +2017,7 @@ impl Searcher {
         }
         let pv_node = beta - alpha > 1;
 
-        let tt = shared.tt.probe(pos.hash);
+        let tt = shared.tt.probe(tt_key(pos, self.hm_key));
         let mut tt_move = Move::NULL;
         if let Some(e) = tt {
             tt_move = e.mv;
@@ -1995,7 +2052,7 @@ impl Searcher {
                 None => {
                     let r = self.raw_eval(pos, ply);
                     if get(P::EvalOnlyTT) != 0 {
-                        shared.tt.store(pos.hash, Move::NULL, 0, r, 0, BOUND_NONE, pv_node);
+                        shared.tt.store(tt_key(pos, self.hm_key), Move::NULL, 0, r, 0, BOUND_NONE, pv_node);
                     }
                     r
                 }
@@ -2051,7 +2108,7 @@ impl Searcher {
             }
             let mut child = pos.clone();
             child.make(m);
-            shared.tt.prefetch(child.hash);
+            shared.tt.prefetch(tt_key(&child, self.hm_key));
             self.push_move(pos, &child, m, ply + 1);
             self.nodes += 1;
             searched += 1;
@@ -2084,7 +2141,7 @@ impl Searcher {
         } else {
             BOUND_UPPER
         };
-        shared.tt.store(pos.hash, best_move, score_to_tt(best_score, ply), raw_eval, 0, bound, pv_node || tt.is_some_and(|e| e.pv));
+        shared.tt.store(tt_key(pos, self.hm_key), best_move, score_to_tt(best_score, ply), raw_eval, 0, bound, pv_node || tt.is_some_and(|e| e.pv));
         best_score
     }
 }
@@ -2092,6 +2149,21 @@ impl Searcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// With a clock-reading net the hash key separates fifty-move buckets
+    /// (the review's position: clock 0 and 99 shared a key) and keeps one key
+    /// within a bucket; without one the key is the position's.
+    #[test]
+    fn tt_key_separates_fifty_move_buckets() {
+        crate::attacks::init();
+        let at = |hm: u16| Position::from_fen(&format!("4k2r/8/8/8/8/8/8/R3K3 w - - {hm} 1")).unwrap();
+        assert_eq!(at(0).hash, at(99).hash, "repetition keys ignore the clock");
+        assert_ne!(tt_key(&at(0), true), tt_key(&at(99), true));
+        assert_eq!(tt_key(&at(10), true), tt_key(&at(19), true));
+        assert_ne!(tt_key(&at(19), true), tt_key(&at(20), true));
+        assert_eq!(tt_key(&at(0), false), tt_key(&at(99), false));
+        assert_eq!(tt_key(&at(0), true), at(0).hash);
+    }
 
     #[test]
     fn cuckoo_table_holds_every_reversible_move() {

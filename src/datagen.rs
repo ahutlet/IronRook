@@ -562,6 +562,155 @@ pub fn checknet(net_path: &str, check_path: &str) -> bool {
     bad == 0 && n > 0
 }
 
+/// `ironrook xcheck <checkpoint dir> <net> <val records> [n]`: for nets with
+/// extra inputs (threats, pawn pairs, fifty-move buckets), whose features only
+/// the engine computes (so `train/from_bullet.py --x` writes no .check file).
+/// Evaluates the trainer's f32 checkpoint (`quantised.bin`, layout in
+/// bullet/src/bin/threats.rs) in floating point with the trainer's forward pass
+/// and the engine's own feature code, on `n` held-out records spread over the
+/// file, and compares it with the exported net's integer evaluation from a full
+/// rebuild. Quantisation error is a few centipawns; a wrong layout, row order or
+/// orientation is hundreds. Also reports how much the extra rows move the float
+/// evaluation, so a check on zero rows cannot pass unnoticed.
+pub fn xcheck(ckpt: &str, net_path: &str, val_path: &str, n: usize) -> bool {
+    use crate::nnue::{bucket, inputs_of, Accumulator, Network};
+    crate::attacks::init();
+    // The trainer's king buckets (bullet/src/bin/threats.rs BUCKET_LAYOUT, train/ironrook.py _kb16).
+    const KB16: [u8; 32] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13, 12, 12, 13, 13, 14, 14, 15, 15, 14, 14, 15, 15];
+    let layout: [u8; 64] = std::array::from_fn(|sq| {
+        let (r, f) = (sq / 8, sq % 8);
+        KB16[r * 4 + if f < 4 { f } else { 7 - f }]
+    });
+    let net = match Network::load(net_path) {
+        Ok(n) => n,
+        Err(e) => {
+            println!("xcheck: {e}");
+            return false;
+        }
+    };
+    if net.layout != layout {
+        println!("xcheck: the net's king-bucket layout differs from the trainer's");
+        return false;
+    }
+    if net.x.rows == 0 {
+        println!("xcheck: this net has no extra inputs (use checknet)");
+        return false;
+    }
+    let bytes = std::fs::read(format!("{ckpt}/quantised.bin")).expect("read quantised.bin");
+    let w: Vec<f32> = bytes.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    const B: usize = 8;
+    const L1: usize = 16;
+    const L2: usize = 32;
+    let (k, xr) = (768 * 16, net.x.rows);
+    let fixed = B * L1 + B * L2 * L1 + B * L2 + B * L2 + B;
+    let h = (w.len() - fixed) / (k + 1 + xr + B * L1);
+    let used = k * h + h + xr * h + B * L1 * h + fixed;
+    if h != net.hidden || w.len() - used >= 16 {
+        println!("xcheck: checkpoint has {} floats: hidden {h} vs the net's {} (extra rows {xr})", w.len(), net.hidden);
+        return false;
+    }
+    let mut at = 0;
+    let mut take = |len: usize| {
+        let a = &w[at..at + len];
+        at += len;
+        a
+    };
+    let (ft_w, ft_b, x_w) = (take(k * h), take(h), take(xr * h));
+    let (l1_w, l1_b, l2_w, l2_b, l3_w, l3_b) = (take(B * L1 * h), take(B * L1), take(B * L2 * L1), take(B * L2), take(B * L2), take(B));
+    let float_eval = |pos: &Position, with_x: bool| -> f64 {
+        let mut x = vec![0f32; h];
+        for (side, persp) in [pos.stm, pos.stm ^ 1].into_iter().enumerate() {
+            let (mut psq, mut rows) = (Vec::new(), Vec::new());
+            inputs_of(pos, &layout, true, &net.x, persp, &mut psq, &mut rows);
+            let mut acc = ft_b.to_vec();
+            for &f in &psq {
+                for (a, &v) in acc.iter_mut().zip(&ft_w[f as usize * h..][..h]) {
+                    *a += v;
+                }
+            }
+            if with_x {
+                for &r in &rows {
+                    for (a, &v) in acc.iter_mut().zip(&x_w[r as usize * h..][..h]) {
+                        *a += v;
+                    }
+                }
+            }
+            for j in 0..h / 2 {
+                x[side * h / 2 + j] = acc[j].clamp(0.0, 1.0) * acc[j + h / 2].clamp(0.0, 1.0);
+            }
+        }
+        let b = bucket(pos.occ().count_ones(), B);
+        let y1: Vec<f32> = (0..L1)
+            .map(|o| (l1_b[b * L1 + o] + l1_w[(b * L1 + o) * h..][..h].iter().zip(&x).map(|(a, c)| a * c).sum::<f32>()).clamp(0.0, 1.0).powi(2))
+            .collect();
+        let y2: Vec<f32> = (0..L2)
+            .map(|p| (l2_b[b * L2 + p] + l2_w[(b * L2 + p) * L1..][..L1].iter().zip(&y1).map(|(a, c)| a * c).sum::<f32>()).clamp(0.0, 1.0).powi(2))
+            .collect();
+        f64::from(l3_b[b] + l3_w[b * L2..][..L2].iter().zip(&y2).map(|(a, c)| a * c).sum::<f32>()) * 400.0
+    };
+    let val = std::fs::read(val_path).expect("read val records");
+    let total = val.len() / 32;
+    let n = n.min(total).max(1);
+    let (mut sum, mut sum_abs, mut max_abs, mut over, mut x_abs) = (0f64, 0f64, 0f64, 0usize, 0f64);
+    // Least-squares fit engine = a * float + b, and the error on everyday evaluations.
+    let (mut sx, mut sy, mut sxx, mut sxy, mut near, mut near_abs) = (0f64, 0f64, 0f64, 0f64, 0usize, 0f64);
+    let mut worst: Vec<(f64, String, i32, f64)> = Vec::new();
+    let mut dump = std::env::var("IRONROOK_XCHECK_DUMP").ok().map(|p| std::fs::File::create(p).expect("create dump"));
+    for i in 0..n {
+        let r = crate::data::unpack(&val[(i * total / n) * 32..][..32]);
+        let pos = r.position();
+        let want = float_eval(&pos, true);
+        x_abs += (want - float_eval(&pos, false)).abs();
+        let mut acc = Accumulator::default();
+        net.refresh(&pos, &mut acc);
+        for persp in [crate::types::WHITE, crate::types::BLACK] {
+            let mut rows = Vec::new();
+            net.x.active(&pos, persp, acc.orient[persp].flip, &mut rows);
+            let v = acc.v[persp].as_mut_ptr();
+            // SAFETY: the accumulator holds MAX_HIDDEN lanes; in place is allowed.
+            unsafe { net.combined_update(v, v, &[], &[], &rows, &[]) }
+        }
+        let got = net.evaluate_combined(&acc, &pos);
+        let d = f64::from(got) - want;
+        let g = f64::from(got);
+        (sx, sy, sxx, sxy) = (sx + want, sy + g, sxx + want * want, sxy + want * g);
+        if want.abs() < 300.0 {
+            near += 1;
+            near_abs += d.abs();
+        }
+        sum += d;
+        sum_abs += d.abs();
+        max_abs = max_abs.max(d.abs());
+        over += usize::from(d.abs() > 25.0);
+        worst.push((d.abs(), pos.to_fen(), got, want));
+        if let Some(f) = dump.as_mut() {
+            use std::io::Write;
+            writeln!(f, "{};{got};{want:.2}", pos.to_fen()).unwrap();
+        }
+    }
+    worst.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let nf = n as f64;
+    let slope = (nf * sxy - sx * sy) / (nf * sxx - sx * sx);
+    let near_mean = near_abs / near.max(1) as f64;
+    println!(
+        "xcheck: {n} positions, engine - float: mean {:+.2} cp, mean |d| {:.2} ({near_mean:.2} within 300 cp), max |d| {max_abs:.1}, \
+         {over} over 25 cp; fit engine = {slope:.4} x float {:+.2}; the extra rows move the float eval by {:.1} cp on average",
+        sum / nf, sum_abs / nf, (sy - slope * sx) / nf, x_abs / nf
+    );
+    for (d, fen, got, want) in worst.iter().take(3) {
+        println!("  worst: {fen}: engine {got}, float {want:.1} ({d:.1})");
+    }
+    // Rounding costs a few cp (2026-12-07, 2000 G1 validation records: plain
+    // BG1-1024 float vs integer mean |d| 4.8, 15 over 25 cp; TG1-1024 at
+    // superbatch 60 with 8-bit threat rows 8.0, 128 over 25 cp, fit slope
+    // 1.003): noise growing with the evaluation. A layout, row-order or
+    // orientation error moves the slope and the everyday error far more.
+    // Zero extra rows would make the check moot.
+    let ok = (slope - 1.0).abs() < 0.03 && near_mean < 8.0 && (over as f64) < nf * 0.1 && x_abs / nf > 1.0;
+    println!("xcheck: {}", if ok { "OK" } else { "FAILED" });
+    ok
+}
+
 /// `ironrook genbook out=book.epd count=10000 plies=8 nodes=20000 max=80 seed=1`:
 /// random openings, kept only when a short search finds them balanced
 /// (|score| <= max), without duplicates. One FEN per line.
@@ -704,43 +853,60 @@ pub fn unpack_all(out_dir: &str, val_ppm: u64, tb: Option<&str>, inputs: &[Strin
     let val_tmp = format!("{out_dir}/val.bin.part");
     let mut val = std::io::BufWriter::new(std::fs::File::create(&val_tmp).expect("create val.bin"));
     let (mut val_games, mut val_pos, mut all_dups, mut all_games, mut all_pos) = (0usize, 0usize, 0usize, 0usize, 0usize);
+    // Files are read in blocks of whole games, so memory stays bounded however
+    // big an input is (a whole 3 GB file parsed at once needs several times
+    // that). IRONROOK_UNPACK_BLOCK (bytes) overrides the block size, for testing.
+    let block = std::env::var("IRONROOK_UNPACK_BLOCK").ok().and_then(|v| v.parse().ok()).unwrap_or(256usize << 20);
     for input in inputs {
-        let bytes = std::fs::read(input).expect("read games file");
-        let games = GameData::parse_all(&bytes);
         let stem = std::path::Path::new(input).file_stem().and_then(|s| s.to_str()).expect("input name").to_string();
         let tmp = format!("{out_dir}/{stem}.bin.part");
         let mut out = std::io::BufWriter::new(std::fs::File::create(&tmp).expect("create output"));
         let (mut dups, mut kept, mut pos, mut to_val) = (0usize, 0usize, 0usize, 0usize);
-        for g in &games {
-            let id = game_id(&g.compact());
-            if !seen.insert(id) {
-                dups += 1;
-                continue;
+        let mut file = std::fs::File::open(input).expect("open games file");
+        let (mut buf, mut eof, mut n_games, mut tail) = (Vec::with_capacity(block.min(1 << 30)), false, 0usize, 0usize);
+        while !eof {
+            let want = block.saturating_sub(buf.len()).max(GAME_HEADER + 4 * 65536);
+            let got = std::io::Read::read_to_end(&mut std::io::Read::take(&mut file, want as u64), &mut buf)
+                .expect("read games file");
+            eof = got < want;
+            let whole = GameData::complete_len(&buf);
+            let games = GameData::parse_all(&buf[..whole]);
+            buf.drain(..whole);
+            tail = buf.len();
+            n_games += games.len();
+            for g in &games {
+                let id = game_id(&g.compact());
+                if !seen.insert(id) {
+                    dups += 1;
+                    continue;
+                }
+                let r = if tb.is_some() {
+                    let (r, changed, n) = g.records_tb();
+                    tb_games += changed as usize;
+                    tb_records += n;
+                    r
+                } else {
+                    g.records()
+                };
+                if (id as u64) % 1_000_000 < val_ppm {
+                    val.write_all(&r).expect("write val.bin");
+                    to_val += 1;
+                    val_pos += r.len() / RECORD_SIZE;
+                } else {
+                    out.write_all(&r).expect("write records");
+                    kept += 1;
+                    pos += r.len() / RECORD_SIZE;
+                }
             }
-            let r = if tb.is_some() {
-                let (r, changed, n) = g.records_tb();
-                tb_games += changed as usize;
-                tb_records += n;
-                r
-            } else {
-                g.records()
-            };
-            if (id as u64) % 1_000_000 < val_ppm {
-                val.write_all(&r).expect("write val.bin");
-                to_val += 1;
-                val_pos += r.len() / RECORD_SIZE;
-            } else {
-                out.write_all(&r).expect("write records");
-                kept += 1;
-                pos += r.len() / RECORD_SIZE;
-            }
+        }
+        if tail > 0 {
+            println!("{input}: {tail} bytes of a partial game at the end ignored");
         }
         out.flush().expect("flush records");
         drop(out);
         std::fs::rename(&tmp, format!("{out_dir}/{stem}.bin")).expect("rename output");
         println!(
-            "{input}: {} games, {dups} duplicates of earlier games dropped, {to_val} to validation, {kept} games / {pos} positions to {out_dir}/{stem}.bin",
-            games.len()
+            "{input}: {n_games} games, {dups} duplicates of earlier games dropped, {to_val} to validation, {kept} games / {pos} positions to {out_dir}/{stem}.bin"
         );
         all_dups += dups;
         all_games += kept;

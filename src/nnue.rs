@@ -764,14 +764,6 @@ impl Network {
     /// changed bucket needs only its own side rebuilt; the other side is
     /// updated by `apply_sides`).
     pub fn refresh_cached_sides(&self, pos: &Position, cache: &mut RefreshCache, acc: &mut Accumulator, persps: &[usize]) {
-        if self.ft_w8.is_empty() {
-            self.refresh_cached_w(&self.ft_w, pos, cache, acc, persps)
-        } else {
-            self.refresh_cached_w(&self.ft_w8, pos, cache, acc, persps)
-        }
-    }
-
-    fn refresh_cached_w<W: FtW>(&self, ft_w: &[W], pos: &Position, cache: &mut RefreshCache, acc: &mut Accumulator, persps: &[usize]) {
         let per_persp = self.kbuckets * 2;
         if cache.net_id != self.id || cache.entries.len() != 2 * per_persp {
             cache.net_id = self.id;
@@ -788,57 +780,40 @@ impl Network {
                 e.pieces = [0; 12];
                 e.valid = true;
             }
-            if !self.ft_w8.is_empty() {
-                // 8-bit rows: all changes in one tiled pass.
-                let (mut add, mut sub) = ([0u16; 32], [0u16; 32]);
-                let (mut na, mut ns) = (0, 0);
-                for p in 0..12u8 {
-                    let now = pos.pieces[piece_type(p)] & pos.colors[piece_color(p)];
-                    let old = e.pieces[p as usize];
-                    let mut gone = old & !now;
-                    while gone != 0 {
-                        sub[ns] = feature(o, persp, p, pop_lsb(&mut gone)) as u16;
-                        ns += 1;
-                    }
-                    let mut came = now & !old;
-                    while came != 0 {
-                        add[na] = feature(o, persp, p, pop_lsb(&mut came)) as u16;
-                        na += 1;
-                    }
-                    e.pieces[p as usize] = now;
-                }
-                let v = e.v.as_mut_ptr();
-                // SAFETY: the entry holds `hidden` lanes; in place is allowed.
-                unsafe {
-                    match h {
-                        256 => rows8::<256>(&self.ft_w8, v, v, &add[..na], &sub[..ns]),
-                        512 => rows8::<512>(&self.ft_w8, v, v, &add[..na], &sub[..ns]),
-                        768 => rows8::<768>(&self.ft_w8, v, v, &add[..na], &sub[..ns]),
-                        _ => rows8::<1024>(&self.ft_w8, v, v, &add[..na], &sub[..ns]),
-                    }
-                }
-                acc.v[persp][..h].copy_from_slice(&e.v);
-                acc.orient[persp] = o;
-                continue;
-            }
+            // Every change in one register-tiled pass over the lanes (8- or
+            // 16-bit rows); row by row, a 1024-wide 16-bit entry was read and
+            // written once per changed piece: 9% of the M4's time in bench.
+            let (mut add, mut sub) = ([0u16; 32], [0u16; 32]);
+            let (mut na, mut ns) = (0, 0);
             for p in 0..12u8 {
                 let now = pos.pieces[piece_type(p)] & pos.colors[piece_color(p)];
                 let old = e.pieces[p as usize];
                 let mut gone = old & !now;
                 while gone != 0 {
-                    let f = feature(o, persp, p, pop_lsb(&mut gone));
-                    for (a, w) in e.v.iter_mut().zip(&ft_w[f * h..(f + 1) * h]) {
-                        *a = a.wrapping_sub(w.i());
-                    }
+                    sub[ns] = feature(o, persp, p, pop_lsb(&mut gone)) as u16;
+                    ns += 1;
                 }
                 let mut came = now & !old;
                 while came != 0 {
-                    let f = feature(o, persp, p, pop_lsb(&mut came));
-                    for (a, w) in e.v.iter_mut().zip(&ft_w[f * h..(f + 1) * h]) {
-                        *a = a.wrapping_add(w.i());
-                    }
+                    add[na] = feature(o, persp, p, pop_lsb(&mut came)) as u16;
+                    na += 1;
                 }
                 e.pieces[p as usize] = now;
+            }
+            let (add, sub) = (&add[..na], &sub[..ns]);
+            let g8 = [RowGroup { w: &self.ft_w8, add, sub }];
+            let (w16, groups): (Rows16, &[RowGroup]) =
+                if self.ft_w8.is_empty() { (Rows16 { w: &self.ft_w, add, sub }, &[]) } else { (NO_ROWS16, &g8) };
+            let v = e.v.as_mut_ptr();
+            // SAFETY: the entry holds `hidden` lanes; in place is allowed; rows
+            // are checked by rows8_groups.
+            unsafe {
+                match h {
+                    256 => rows8_groups::<256>(w16, groups, v, v),
+                    512 => rows8_groups::<512>(w16, groups, v, v),
+                    768 => rows8_groups::<768>(w16, groups, v, v),
+                    _ => rows8_groups::<1024>(w16, groups, v, v),
+                }
             }
             acc.v[persp][..h].copy_from_slice(&e.v);
             acc.orient[persp] = o;
@@ -1095,37 +1070,35 @@ fn block_layout(l1_w: &[i8], buckets: usize, hidden: usize) -> Vec<i8> {
     out
 }
 
-/// x86 with AVX-512 VNNI (Zen 4+, Intel Cascade/Ice Lake+), dense (trained
-/// nets leave ~90% of the 4-input blocks non-zero): per block, two 256-bit
-/// `vpdpbusd` add its 4-term dot products to 8 outputs each (256-bit: no
-/// AVX-512 clock penalty on Intel, same throughput on AMD). 8 blocks per
-/// step into 16 independent sums hide the instruction's latency. Exact.
+/// x86 with AVX-512 VNNI (Zen 4+, Intel Ice Lake+), dense (BG1-1024 leaves
+/// ~70% of the 4-input blocks non-zero, too many for the sparse path): a
+/// block's weights for all 16 outputs are 64 contiguous bytes, so one 512-bit
+/// load and one `vpdpbusd` per block. Two 256-bit halves needed three loads
+/// per block (with the activations' broadcast), and Intel client cores do
+/// two a cycle: L1 was load-bound (102 ns for H = 1024 on Tiger Lake).
+/// 8 blocks per step into 8 independent sums hide the latency. Exact.
 #[cfg(all(target_arch = "x86_64", target_feature = "avx512vnni", target_feature = "avx512vl"))]
 fn l1_sums(s: &[u8], blocks: &[i8], h: usize) -> [i32; L1] {
     use std::arch::x86_64::*;
     let mut z = [0i32; L1];
     assert!(h % 32 == 0 && s.len() >= h && blocks.len() >= h * L1);
-    // SAFETY: AVX-512 VNNI and VL are enabled; the reads stay inside `s` (h
-    // bytes) and `blocks` (h · L1 bytes); `z` holds 16 i32.
+    // SAFETY: AVX-512 VNNI is enabled; the reads stay inside `s` (h bytes)
+    // and `blocks` (h · L1 bytes); `z` holds 16 i32.
     unsafe {
-        let mut a = [_mm256_setzero_si256(); 16];
+        let mut a = [_mm512_setzero_si512(); 8];
         for g in 0..h / 32 {
-            for u in 0..8 {
+            for (u, acc) in a.iter_mut().enumerate() {
                 let q = 8 * g + u;
-                let x = _mm256_set1_epi32(std::ptr::read_unaligned(s.as_ptr().add(4 * q) as *const i32));
-                let w = blocks.as_ptr().add(q * 4 * L1);
-                a[2 * u] = _mm256_dpbusd_epi32(a[2 * u], x, _mm256_loadu_si256(w as *const __m256i));
-                a[2 * u + 1] = _mm256_dpbusd_epi32(a[2 * u + 1], x, _mm256_loadu_si256(w.add(32) as *const __m256i));
+                let x = _mm512_set1_epi32(std::ptr::read_unaligned(s.as_ptr().add(4 * q) as *const i32));
+                let w = _mm512_loadu_si512(blocks.as_ptr().add(q * 4 * L1) as *const _);
+                *acc = _mm512_dpbusd_epi32(*acc, x, w);
             }
         }
-        let mut lo = a[0];
-        let mut hi = a[1];
-        for u in 1..8 {
-            lo = _mm256_add_epi32(lo, a[2 * u]);
-            hi = _mm256_add_epi32(hi, a[2 * u + 1]);
-        }
-        _mm256_storeu_si256(z.as_mut_ptr() as *mut __m256i, lo);
-        _mm256_storeu_si256(z.as_mut_ptr().add(8) as *mut __m256i, hi);
+        let r = _mm512_add_epi32(
+            _mm512_add_epi32(_mm512_add_epi32(a[0], a[1]), _mm512_add_epi32(a[2], a[3])),
+            _mm512_add_epi32(_mm512_add_epi32(a[4], a[5]), _mm512_add_epi32(a[6], a[7])),
+        );
+        _mm512_storeu_si512(z.as_mut_ptr() as *mut _, r);
     }
     z
 }
@@ -1545,7 +1518,46 @@ fn l1_fused_neon<const H: usize, const X: bool>(acc: &Accumulator, xa: *const XA
 /// (x·y + 2^14) >> 15 = (a·b + 256) >> 9, and a negative y gives a product
 /// of at most 0 that the unsigned packing saturates to 0, as clamping y
 /// would. Exact.
-#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+///
+/// AVX-512: the same operations on 64 products per step. (Left to itself
+/// the compiler turned the AVX2 version into 512-bit `vpmovwb` stores, slow
+/// on Intel: 97 ns for H = 1024 on the laptop's Tiger Lake.)
+#[cfg(all(target_arch = "x86_64", target_feature = "avx512bw"))]
+#[inline(always)]
+fn pairwise<const H: usize, const X: bool>(acc: &Accumulator, xa: *const XAcc, stm: usize, s: &mut [u8; H]) {
+    use std::arch::x86_64::*;
+    let half = H / 2;
+    assert!(half % 64 == 0);
+    // SAFETY: AVX-512 BW is enabled; reads stay inside each H-long row
+    // (g·64 + 32 + 32 <= half, and half + the same), writes inside `s`
+    // (k·half + g·64 + 64 <= H).
+    unsafe {
+        let zero = _mm512_setzero_si512();
+        let top = _mm512_set1_epi16(QA as i16);
+        // packus works per 128-bit lane: its qwords come out a0 b0 a1 b1 a2
+        // b2 a3 b3 (8 products each); this puts them back in order.
+        let order = _mm512_set_epi64(7, 5, 3, 1, 6, 4, 2, 0);
+        for (k, persp) in [stm, stm ^ 1].into_iter().enumerate() {
+            let v = acc.v[persp].as_ptr();
+            let xv = if X { (*xa).v[persp].as_ptr() } else { v };
+            for g in 0..half / 64 {
+                let ld = |i: usize| {
+                    let a = _mm512_loadu_si512(v.add(i) as *const _);
+                    if X { _mm512_add_epi16(a, _mm512_loadu_si512(xv.add(i) as *const _)) } else { a }
+                };
+                let x0 = _mm512_slli_epi16::<6>(_mm512_min_epi16(_mm512_max_epi16(ld(64 * g), zero), top));
+                let x1 = _mm512_slli_epi16::<6>(_mm512_min_epi16(_mm512_max_epi16(ld(64 * g + 32), zero), top));
+                let y0 = _mm512_min_epi16(ld(half + 64 * g), top);
+                let y1 = _mm512_min_epi16(ld(half + 64 * g + 32), top);
+                let p = _mm512_packus_epi16(_mm512_mulhrs_epi16(x0, y0), _mm512_mulhrs_epi16(x1, y1));
+                let p = _mm512_permutexvar_epi64(order, p);
+                _mm512_storeu_si512(s.as_mut_ptr().add(k * half + 64 * g) as *mut _, p);
+            }
+        }
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2", not(target_feature = "avx512bw")))]
 #[inline(always)]
 fn pairwise<const H: usize, const X: bool>(acc: &Accumulator, xa: *const XAcc, stm: usize, s: &mut [u8; H]) {
     use std::arch::x86_64::*;
@@ -2003,44 +2015,10 @@ pub fn evalbench(net_path: &str, check_path: &str) {
         net.refresh(&pos, &mut acc);
         items.push((pos, acc));
     }
-    if let (Some(_), 512) = (&net.layers, net.hidden) {
-        // How sparse the 4-input blocks would be if the hidden neurons were
-        // reordered by how often their pairwise product is non-zero.
-        const H: usize = 512;
-        let mut freq = [0usize; H / 2];
-        let mut all = Vec::new();
-        for (pos, acc) in &items {
-            let mut s = [0u8; H];
-            pairwise::<H, false>(acc, std::ptr::null(), pos.stm, &mut s);
-            for p in 0..H / 2 {
-                freq[p] += (s[p] != 0) as usize + (s[H / 2 + p] != 0) as usize;
-            }
-            all.push(s);
-        }
-        let mut order: Vec<usize> = (0..H / 2).collect();
-        order.sort_by_key(|&p| freq[p]);
-        let blocks = |perm: &[usize]| {
-            let mut nz = 0;
-            for s in &all {
-                for half in [0, H / 2] {
-                    for q in 0..H / 8 {
-                        nz += (0..4).any(|k| s[half + perm[4 * q + k]] != 0) as usize;
-                    }
-                }
-            }
-            100.0 * nz as f64 / (all.len() * H / 4) as f64
-        };
-        let ident: Vec<usize> = (0..H / 2).collect();
-        let dead = freq.iter().filter(|&&f| f == 0).count();
-        let mut fs: Vec<f64> = freq.iter().map(|&f| f as f64 / (2 * all.len()) as f64).collect();
-        fs.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        println!(
-            "non-zero 4-blocks: {:.0}% as stored, {:.0}% sorted by activity; {} never active; activity deciles {:?}",
-            blocks(&ident),
-            blocks(&order),
-            dead,
-            (0..=10).map(|d| (100.0 * fs[(d * (fs.len() - 1)) / 10]).round() as i32).collect::<Vec<_>>()
-        );
+    match (&net.layers, net.hidden) {
+        (Some(_), 512) => evalbench_sparsity::<512>(&items),
+        (Some(_), 1024) => evalbench_sparsity::<1024>(&items),
+        _ => {}
     }
     // A handful of positions, so everything stays in cache as in a search
     // (the accumulator was just updated there).
@@ -2061,10 +2039,63 @@ pub fn evalbench(net_path: &str, check_path: &str) {
     });
     println!("{}: {} positions, full evaluation {:.1} ns", net.describe(), n, full);
     let Some(l) = &net.layers else { return };
-    if net.hidden != 512 {
-        return;
+    match net.hidden {
+        512 => evalbench_stages::<512>(l, &items, net.buckets, &time),
+        1024 => evalbench_stages::<1024>(l, &items, net.buckets, &time),
+        _ => {}
     }
-    const H: usize = 512;
+
+}
+
+/// How sparse the 4-input blocks would be if the hidden neurons were
+/// reordered by how often their pairwise product is non-zero.
+fn evalbench_sparsity<const H: usize>(items: &[(Position, Box<Accumulator>)]) {
+    let all_items = items;
+    let mut freq = vec![0usize; H / 2];
+    let mut all = Vec::new();
+    for (pos, acc) in all_items {
+        let mut s = [0u8; H];
+        pairwise::<H, false>(acc, std::ptr::null(), pos.stm, &mut s);
+        for p in 0..H / 2 {
+            freq[p] += (s[p] != 0) as usize + (s[H / 2 + p] != 0) as usize;
+        }
+        all.push(s);
+    }
+    let mut order: Vec<usize> = (0..H / 2).collect();
+    order.sort_by_key(|&p| freq[p]);
+    let blocks = |perm: &[usize]| {
+        let mut nz = 0;
+        for s in &all {
+            for half in [0, H / 2] {
+                for q in 0..H / 8 {
+                    nz += (0..4).any(|k| s[half + perm[4 * q + k]] != 0) as usize;
+                }
+            }
+        }
+        100.0 * nz as f64 / (all.len() * H / 4) as f64
+    };
+    let ident: Vec<usize> = (0..H / 2).collect();
+    let dead = freq.iter().filter(|&&f| f == 0).count();
+    let mut fs: Vec<f64> = freq.iter().map(|&f| f as f64 / (2 * all.len()) as f64).collect();
+    fs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    println!(
+        "non-zero 4-blocks: {:.0}% as stored, {:.0}% sorted by activity; {} never active; activity deciles {:?}",
+        blocks(&ident),
+        blocks(&order),
+        dead,
+        (0..=10).map(|d| (100.0 * fs[(d * (fs.len() - 1)) / 10]).round() as i32).collect::<Vec<_>>()
+    );
+}
+
+/// Times the stages of a layered evaluation separately (no threat inputs).
+fn evalbench_stages<const H: usize>(
+    l: &Layers,
+    items: &[(Position, Box<Accumulator>)],
+    buckets: usize,
+    time: &dyn Fn(&mut dyn FnMut()) -> f64,
+) {
+    use std::hint::black_box;
+    let n = items.len();
     let mut ss = vec![[0u8; H]; n];
     let pw = time(&mut || {
         for ((pos, acc), s) in items.iter().zip(ss.iter_mut()) {
@@ -2072,7 +2103,7 @@ pub fn evalbench(net_path: &str, check_path: &str) {
             black_box(&*s);
         }
     });
-    let bs: Vec<usize> = items.iter().map(|(p, _)| bucket(p.occ().count_ones(), net.buckets)).collect();
+    let bs: Vec<usize> = items.iter().map(|(p, _)| bucket(p.occ().count_ones(), buckets)).collect();
     let mut zs = vec![[0i32; L1]; n];
     let l1t = time(&mut || {
         for ((s, &b), z) in ss.iter().zip(&bs).zip(zs.iter_mut()) {

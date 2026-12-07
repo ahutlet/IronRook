@@ -18,3 +18,9 @@ debug = false
 
 [profile.test]
 opt-level = 3
+
+[features]
+# Checks every lazily updated combined accumulator (nets with threats, pawn
+# pairs, fifty-move buckets) against a full rebuild at each evaluation; panics
+# on any difference. Slow: for checking new nets and accumulator code only.
+verify-acc = []
