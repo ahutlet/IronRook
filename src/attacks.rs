@@ -102,6 +102,17 @@ pub struct Tables {
     rook: [Magic; 64],
     bishop: [Magic; 64],
     slider: Vec<u64>,
+    /// With BMI2: the same attacks indexed by `pext(occ, mask)` (one
+    /// instruction instead of mask, multiply and shift; +1.7-2% nodes/s,
+    /// 2026-12-08). Every machine we use has fast pext (Intel since Haswell,
+    /// AMD Zen 3+); on AMD Zen 1-2 it is microcoded and slow: don't build
+    /// with BMI2 there.
+    #[cfg(all(target_arch = "x86_64", target_feature = "bmi2"))]
+    rook_p: [(u64, u32); 64],
+    #[cfg(all(target_arch = "x86_64", target_feature = "bmi2"))]
+    bishop_p: [(u64, u32); 64],
+    #[cfg(all(target_arch = "x86_64", target_feature = "bmi2"))]
+    pext: Vec<u64>,
     /// Squares strictly between two aligned squares (0 if not aligned).
     pub between: Box<[[u64; 64]; 64]>,
     /// The whole line through two aligned squares, both included (0 if not aligned).
@@ -214,6 +225,30 @@ fn find_magics(dirs: &[(i32, i32); 4], rng: &mut Rng, table: &mut Vec<u64>, know
     magics
 }
 
+/// Mask and offset per square of a pext-indexed table filled in `table`.
+#[cfg(all(target_arch = "x86_64", target_feature = "bmi2"))]
+fn pext_tables(dirs: &[(i32, i32); 4], table: &mut Vec<u64>) -> [(u64, u32); 64] {
+    use std::arch::x86_64::_pext_u64;
+    let mut out = [(0u64, 0u32); 64];
+    for (sq, e) in out.iter_mut().enumerate() {
+        let mask = relevant_mask(sq, dirs);
+        let offset = table.len();
+        table.resize(offset + (1usize << mask.count_ones()), 0);
+        let mut sub = 0u64;
+        loop {
+            // SAFETY: BMI2 is enabled for this build (cfg above).
+            let idx = unsafe { _pext_u64(sub, mask) } as usize;
+            table[offset + idx] = slide(sq, sub, dirs);
+            sub = sub.wrapping_sub(mask) & mask;
+            if sub == 0 {
+                break;
+            }
+        }
+        *e = (mask, offset as u32);
+    }
+    out
+}
+
 fn build() -> Tables {
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
     let mut slider = Vec::with_capacity(110_000);
@@ -237,7 +272,26 @@ fn build() -> Tables {
             }
         }
     }
-    Tables { rook, bishop, slider, between, line }
+    #[cfg(all(target_arch = "x86_64", target_feature = "bmi2"))]
+    let (rook_p, bishop_p, pext) = {
+        let mut pext = Vec::with_capacity(110_000);
+        let r = pext_tables(&ROOK_DIRS, &mut pext);
+        let b = pext_tables(&BISHOP_DIRS, &mut pext);
+        (r, b, pext)
+    };
+    Tables {
+        rook,
+        bishop,
+        slider,
+        #[cfg(all(target_arch = "x86_64", target_feature = "bmi2"))]
+        rook_p,
+        #[cfg(all(target_arch = "x86_64", target_feature = "bmi2"))]
+        bishop_p,
+        #[cfg(all(target_arch = "x86_64", target_feature = "bmi2"))]
+        pext,
+        between,
+        line,
+    }
 }
 
 pub static TABLES: LazyLock<Tables> = LazyLock::new(build);
@@ -250,6 +304,13 @@ pub fn init() {
 #[inline(always)]
 pub fn rook_attacks(sq: usize, occ: u64) -> u64 {
     let t = &*TABLES;
+    #[cfg(all(target_arch = "x86_64", target_feature = "bmi2"))]
+    {
+        let (mask, offset) = t.rook_p[sq];
+        // SAFETY: BMI2 is enabled; every pext index was filled at build.
+        return unsafe { *t.pext.get_unchecked(offset as usize + std::arch::x86_64::_pext_u64(occ, mask) as usize) };
+    }
+    #[allow(unreachable_code)]
     let m = &t.rook[sq];
     let idx = m.offset as usize + ((occ & m.mask).wrapping_mul(m.magic) >> m.shift) as usize;
     // SAFETY: every index the magic can produce was filled when the table was built.
@@ -259,6 +320,13 @@ pub fn rook_attacks(sq: usize, occ: u64) -> u64 {
 #[inline(always)]
 pub fn bishop_attacks(sq: usize, occ: u64) -> u64 {
     let t = &*TABLES;
+    #[cfg(all(target_arch = "x86_64", target_feature = "bmi2"))]
+    {
+        let (mask, offset) = t.bishop_p[sq];
+        // SAFETY: as in rook_attacks.
+        return unsafe { *t.pext.get_unchecked(offset as usize + std::arch::x86_64::_pext_u64(occ, mask) as usize) };
+    }
+    #[allow(unreachable_code)]
     let m = &t.bishop[sq];
     let idx = m.offset as usize + ((occ & m.mask).wrapping_mul(m.magic) >> m.shift) as usize;
     // SAFETY: as above.

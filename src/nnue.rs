@@ -208,7 +208,7 @@ impl Default for Accumulator {
 
 /// Hint the CPU to load the cache line at `p` (no effect on results).
 #[inline(always)]
-fn prefetch_line(p: *const i8) {
+pub(crate) fn prefetch_line(p: *const i8) {
     #[cfg(target_arch = "x86_64")]
     unsafe {
         use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
@@ -764,6 +764,18 @@ impl Network {
     /// changed bucket needs only its own side rebuilt; the other side is
     /// updated by `apply_sides`).
     pub fn refresh_cached_sides(&self, pos: &Position, cache: &mut RefreshCache, acc: &mut Accumulator, persps: &[usize]) {
+        let h = self.hidden;
+        for &persp in persps {
+            let (idx, o) = self.sync_entry(cache, &pos.pieces, &pos.colors, persp);
+            acc.v[persp][..h].copy_from_slice(&cache.entries[idx].v);
+            acc.orient[persp] = o;
+        }
+    }
+
+    /// Brings `persp`'s cache entry for the orientation of the board given by
+    /// `pieces` / `colors` up to that board (bias plus its piece-square rows);
+    /// returns the entry's index and the orientation.
+    fn sync_entry(&self, cache: &mut RefreshCache, pieces: &[u64; 6], colors: &[u64; 2], persp: usize) -> (usize, Orient) {
         let per_persp = self.kbuckets * 2;
         if cache.net_id != self.id || cache.entries.len() != 2 * per_persp {
             cache.net_id = self.id;
@@ -771,53 +783,84 @@ impl Network {
                 (0..2 * per_persp).map(|_| CacheEntry { v: vec![0; self.hidden], pieces: [0; 12], valid: false }).collect();
         }
         let h = self.hidden;
-        for &persp in persps {
-            let o = self.orient(pos.king_sq(persp), persp);
-            let idx = persp * per_persp + (o.base as usize / INPUTS) * 2 + (o.flip & 7 != 0) as usize;
-            let e = &mut cache.entries[idx];
-            if !e.valid {
-                e.v.copy_from_slice(&self.ft_b);
-                e.pieces = [0; 12];
-                e.valid = true;
-            }
-            // Every change in one register-tiled pass over the lanes (8- or
-            // 16-bit rows); row by row, a 1024-wide 16-bit entry was read and
-            // written once per changed piece: 9% of the M4's time in bench.
-            let (mut add, mut sub) = ([0u16; 32], [0u16; 32]);
-            let (mut na, mut ns) = (0, 0);
-            for p in 0..12u8 {
-                let now = pos.pieces[piece_type(p)] & pos.colors[piece_color(p)];
-                let old = e.pieces[p as usize];
-                let mut gone = old & !now;
-                while gone != 0 {
-                    sub[ns] = feature(o, persp, p, pop_lsb(&mut gone)) as u16;
-                    ns += 1;
-                }
-                let mut came = now & !old;
-                while came != 0 {
-                    add[na] = feature(o, persp, p, pop_lsb(&mut came)) as u16;
-                    na += 1;
-                }
-                e.pieces[p as usize] = now;
-            }
-            let (add, sub) = (&add[..na], &sub[..ns]);
-            let g8 = [RowGroup { w: &self.ft_w8, add, sub }];
-            let (w16, groups): (Rows16, &[RowGroup]) =
-                if self.ft_w8.is_empty() { (Rows16 { w: &self.ft_w, add, sub }, &[]) } else { (NO_ROWS16, &g8) };
-            let v = e.v.as_mut_ptr();
-            // SAFETY: the entry holds `hidden` lanes; in place is allowed; rows
-            // are checked by rows8_groups.
-            unsafe {
-                match h {
-                    256 => rows8_groups::<256>(w16, groups, v, v),
-                    512 => rows8_groups::<512>(w16, groups, v, v),
-                    768 => rows8_groups::<768>(w16, groups, v, v),
-                    _ => rows8_groups::<1024>(w16, groups, v, v),
-                }
-            }
-            acc.v[persp][..h].copy_from_slice(&e.v);
-            acc.orient[persp] = o;
+        let o = self.orient(lsb(pieces[KING] & colors[persp]), persp);
+        let idx = persp * per_persp + (o.base as usize / INPUTS) * 2 + (o.flip & 7 != 0) as usize;
+        let e = &mut cache.entries[idx];
+        if !e.valid {
+            e.v.copy_from_slice(&self.ft_b);
+            e.pieces = [0; 12];
+            e.valid = true;
         }
+        // Every change in one register-tiled pass over the lanes (8- or
+        // 16-bit rows); row by row, a 1024-wide 16-bit entry was read and
+        // written once per changed piece: 9% of the M4's time in bench.
+        let (mut add, mut sub) = ([0u16; 32], [0u16; 32]);
+        let (mut na, mut ns) = (0, 0);
+        for p in 0..12u8 {
+            let now = pieces[piece_type(p)] & colors[piece_color(p)];
+            let old = e.pieces[p as usize];
+            let mut gone = old & !now;
+            while gone != 0 {
+                sub[ns] = feature(o, persp, p, pop_lsb(&mut gone)) as u16;
+                ns += 1;
+            }
+            let mut came = now & !old;
+            while came != 0 {
+                add[na] = feature(o, persp, p, pop_lsb(&mut came)) as u16;
+                na += 1;
+            }
+            e.pieces[p as usize] = now;
+        }
+        let (add, sub) = (&add[..na], &sub[..ns]);
+        let g8 = [RowGroup { w: &self.ft_w8, add, sub }];
+        let (w16, groups): (Rows16, &[RowGroup]) =
+            if self.ft_w8.is_empty() { (Rows16 { w: &self.ft_w, add, sub }, &[]) } else { (NO_ROWS16, &g8) };
+        let v = e.v.as_mut_ptr();
+        // SAFETY: the entry holds `hidden` lanes; in place is allowed; rows
+        // are checked by rows8_groups.
+        unsafe {
+            match h {
+                256 => rows8_groups::<256>(w16, groups, v, v),
+                512 => rows8_groups::<512>(w16, groups, v, v),
+                768 => rows8_groups::<768>(w16, groups, v, v),
+                _ => rows8_groups::<1024>(w16, groups, v, v),
+            }
+        }
+        (idx, o)
+    }
+
+    /// `persp`'s combined accumulator after its king changed bucket but not
+    /// mirror half: the extra-input part carries over. `child` = the new
+    /// bucket's cache entry (synced to `pos`) + (`parent` - the old bucket's
+    /// entry, synced to the board before the move, `before_pieces` /
+    /// `before_colors`) + the move's extra-input rows `x_add` / `x_sub`. The
+    /// same lanes as a rebuild (exact integer sums), without re-adding every
+    /// threat (26 rows on average, 2026-12-07); the move's piece-square rows
+    /// are in the entries.
+    #[allow(clippy::too_many_arguments)]
+    pub fn bucket_change(
+        &self,
+        cache: &mut RefreshCache,
+        before_pieces: &[u64; 6],
+        before_colors: &[u64; 2],
+        pos: &Position,
+        parent: &Accumulator,
+        child: &mut Accumulator,
+        persp: usize,
+        x_add: &[u16],
+        x_sub: &[u16],
+    ) {
+        let h = self.hidden;
+        let (old, _) = self.sync_entry(cache, before_pieces, before_colors, persp);
+        let (new, o) = self.sync_entry(cache, &pos.pieces, &pos.colors, persp);
+        let (eo, en) = (&cache.entries[old].v, &cache.entries[new].v);
+        for (((c, &n), &p), &e) in child.v[persp][..h].iter_mut().zip(&en[..h]).zip(&parent.v[persp][..h]).zip(&eo[..h]) {
+            *c = n.wrapping_add(p).wrapping_sub(e);
+        }
+        child.orient[persp] = o;
+        let v = child.v[persp].as_mut_ptr();
+        // SAFETY: the accumulator holds MAX_HIDDEN lanes; in place is allowed.
+        unsafe { self.combined_update(v, v, &[], &[], x_add, x_sub) }
     }
 
     /// `child` = `parent` with the pieces in `d` taken off and put on.

@@ -448,8 +448,8 @@ impl Records {
 /// move is made so the records can be built later, only if needed.
 #[derive(Clone, Copy)]
 pub struct Before {
-    pieces: [u64; 6],
-    colors: [u64; 2],
+    pub(crate) pieces: [u64; 6],
+    pub(crate) colors: [u64; 2],
     board: [u8; 64],
     stm: u8,
     m: Move,

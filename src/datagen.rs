@@ -50,6 +50,16 @@ pub struct Config {
     /// fixed node count the search is deterministic).
     pub node_jitter_pct: u64,
     pub hash_mb: usize,
+    /// Win adjudication: |score| >= `win_score` for `win_plies` plies in a
+    /// row (one side). Draw adjudication: from ply `draw_ply`, |score| <=
+    /// `draw_score` for `draw_plies` plies in a row. On gen11's 85k games,
+    /// 1000 / 6 would drop 14.2% of positions (clearly won tails) and change
+    /// 0.10% of those games' results; 60 / 20 / 8 a further 2.6% (0.20%).
+    pub win_score: i32,
+    pub win_plies: i32,
+    pub draw_ply: usize,
+    pub draw_score: i32,
+    pub draw_plies: i32,
     /// Network to search with (None: the hand-written evaluation).
     pub net: Option<String>,
     /// Write whole games compactly (`format=games`, ~5x smaller; expand with
@@ -73,6 +83,11 @@ impl Config {
             plausible_random_first: 2,
             node_jitter_pct: 20,
             hash_mb: 16,
+            win_score: 2000,
+            win_plies: 4,
+            draw_ply: 80,
+            draw_score: 10,
+            draw_plies: 10,
             net: None,
             games_format: false,
         };
@@ -93,6 +108,11 @@ impl Config {
                 "plausible_random_first" => c.plausible_random_first = num()? as usize,
                 "node_jitter" => c.node_jitter_pct = num()?.min(90),
                 "hash" => c.hash_mb = num()? as usize,
+                "win_score" => c.win_score = num()? as i32,
+                "win_plies" => c.win_plies = num()?.max(1) as i32,
+                "draw_ply" => c.draw_ply = num()? as usize,
+                "draw_score" => c.draw_score = num()? as i32,
+                "draw_plies" => c.draw_plies = num()?.max(1) as i32,
                 "net" => c.net = Some(v.to_string()),
                 "format" => {
                     c.games_format = match v {
@@ -372,22 +392,22 @@ fn play_game(cfg: &Config, rng: &mut Rng, searcher: &mut Searcher, shared: &Shar
         let r = searcher.go(&pos, &game, &limits, shared);
         let white_score = if pos.stm == WHITE { r.score } else { -r.score };
 
-        if white_score >= 2000 {
+        if white_score >= cfg.win_score {
             win_run = win_run.max(0) + 1;
-        } else if white_score <= -2000 {
+        } else if white_score <= -cfg.win_score {
             win_run = win_run.min(0) - 1;
         } else {
             win_run = 0;
         }
-        if win_run >= 4 {
+        if win_run >= cfg.win_plies {
             break 2;
         }
-        if win_run <= -4 {
+        if win_run <= -cfg.win_plies {
             break 0;
         }
-        if ply >= 80 && white_score.abs() <= 10 {
+        if ply >= cfg.draw_ply && white_score.abs() <= cfg.draw_score {
             draw_run += 1;
-            if draw_run >= 10 {
+            if draw_run >= cfg.draw_plies {
                 break 1;
             }
         } else {
@@ -440,6 +460,10 @@ pub fn run(cfg: Config) {
     println!(
         "datagen: {} threads, {} soft / {} hard nodes, {eval_name}, target {} positions ({} already in {}), seed {}",
         cfg.threads, cfg.soft_nodes, cfg.hard_nodes, cfg.positions, existing, cfg.out.display(), cfg.seed
+    );
+    println!(
+        "adjudication: win at |score| >= {} for {} plies; draw from ply {} at |score| <= {} for {} plies",
+        cfg.win_score, cfg.win_plies, cfg.draw_ply, cfg.draw_score, cfg.draw_plies
     );
 
     std::thread::scope(|s| {

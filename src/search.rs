@@ -332,53 +332,95 @@ impl NnueStack {
                 continue;
             }
             let o = self.ori[t][persp];
-            let mut k = t;
-            let mut n = 0;
-            let mut same = true;
-            let mut from = None;
-            while k > 0 && n <= X_WALK_LIMIT {
-                if !self.null[k] {
-                    n += self.records(net, k).len();
+            if let Some(k) = self.ancestor(net, t, persp) {
+                self.forward(net, persp, k, t);
+                continue;
+            }
+            // The king changed bucket on this ply but stayed on its half: the
+            // threats carry over from the parent (`Network::bucket_change`),
+            // brought forward first if it was never computed.
+            if t >= 1 && !self.null[t] && !self.null[t - 1] && self.ori[t - 1][persp] != o && self.ori[t - 1][persp].flip == o.flip {
+                let parent_ok = self.xok[t - 1][persp]
+                    || match self.ancestor(net, t - 1, persp) {
+                        Some(k) => {
+                            self.forward(net, persp, k, t - 1);
+                            true
+                        }
+                        None => false,
+                    };
+                if parent_ok {
+                    self.c_rows(net, persp, o, t - 1, t, false);
+                    let (done, rest) = self.acc.split_at_mut(t);
+                    let b = &self.xbefore[t];
+                    net.bucket_change(
+                        &mut self.cache,
+                        &b.pieces,
+                        &b.colors,
+                        pos,
+                        &done[t - 1],
+                        &mut rest[0],
+                        persp,
+                        &self.xadd[..self.xna],
+                        &self.xsub[..self.xns],
+                    );
+                    self.xok[t][persp] = true;
+                    continue;
                 }
-                k -= 1;
-                if self.xok[k][persp] && self.ori[k][persp] == o {
-                    from = Some(k);
+            }
+            let (acc, cache) = (&mut self.acc[t], &mut self.cache);
+            net.refresh_combined(pos, cache, acc, persp);
+            self.xok[t][persp] = true;
+            let mut j = t;
+            let mut n = 0;
+            while j > 1 && !self.null[j] && self.ori[j - 1][persp] == o && !self.xok[j - 1][persp] {
+                n += self.records(net, j).len();
+                if n > X_WALK_LIMIT {
                     break;
                 }
-                same &= self.ori[k][persp] == o;
-            }
-            match from {
-                Some(k) if n <= X_WALK_LIMIT && same => {
-                    let mut src = k;
-                    for j in k + 1..=t {
-                        // A null move changes nothing unless the fifty-move bucket.
-                        if self.null[j] && j < t && self.hm[j] == self.hm[src] {
-                            continue;
-                        }
-                        self.c_rows(net, persp, o, src, j, false);
-                        self.c_apply(net, persp, src, j);
-                        src = j;
-                    }
-                }
-                _ => {
-                    let (acc, cache) = (&mut self.acc[t], &mut self.cache);
-                    net.refresh_combined(pos, cache, acc, persp);
-                    self.xok[t][persp] = true;
-                    let mut j = t;
-                    let mut n = 0;
-                    while j > 1 && !self.null[j] && self.ori[j - 1][persp] == o && !self.xok[j - 1][persp] {
-                        n += self.records(net, j).len();
-                        if n > X_WALK_LIMIT {
-                            break;
-                        }
-                        self.c_rows(net, persp, o, j, j - 1, true);
-                        self.c_apply(net, persp, j, j - 1);
-                        j -= 1;
-                    }
-                }
+                self.c_rows(net, persp, o, j, j - 1, true);
+                self.c_apply(net, persp, j, j - 1);
+                j -= 1;
             }
         }
         t
+    }
+
+    /// The nearest computed ancestor of ply `t` that `persp`'s accumulator
+    /// can be brought forward from: same orientation all the way, and at most
+    /// `X_WALK_LIMIT` records to merge. Stops at the first ply whose
+    /// orientation differs (no ancestor beyond it can qualify).
+    fn ancestor(&mut self, net: &Network, t: usize, persp: usize) -> Option<usize> {
+        let o = self.ori[t][persp];
+        let (mut k, mut n) = (t, 0);
+        while k > 0 && n <= X_WALK_LIMIT {
+            if !self.null[k] {
+                n += self.records(net, k).len();
+            }
+            k -= 1;
+            if self.ori[k][persp] != o {
+                return None;
+            }
+            if self.xok[k][persp] {
+                return (n <= X_WALK_LIMIT).then_some(k);
+            }
+        }
+        None
+    }
+
+    /// Brings `persp`'s accumulator forward from computed ply `k` to ply `t`
+    /// (same orientation), storing every ply on the way.
+    fn forward(&mut self, net: &Network, persp: usize, k: usize, t: usize) {
+        let o = self.ori[t][persp];
+        let mut src = k;
+        for j in k + 1..=t {
+            // A null move changes nothing unless the fifty-move bucket.
+            if self.null[j] && j < t && self.hm[j] == self.hm[src] {
+                continue;
+            }
+            self.c_rows(net, persp, o, src, j, false);
+            self.c_apply(net, persp, src, j);
+            src = j;
+        }
     }
 
     /// Ply j's records, built on first use.
@@ -475,11 +517,12 @@ pub struct Searcher {
     /// Capture history [piece][to][captured type].
     capt: Box<[[[i32; 6]; 64]; 12]>,
     /// Pawn-structure correction of the static eval [side][pawn key], flat.
-    corr: Vec<i32>,
+    /// 16-bit entries (|value| <= CORR_MAX): half the memory traffic of 32.
+    corr: Vec<i16>,
     /// Non-pawn correction [side to move][piece colour][that colour's non-pawn key], flat.
-    corr_np: Vec<i32>,
+    corr_np: Vec<i16>,
     /// Correction by the last two moves [piece-square before last][last piece-square], flat.
-    corr_cont: Vec<i32>,
+    corr_cont: Vec<i16>,
     /// CorrSf tables: [stm][pawn key], [stm][minor key], [stm][colour][that colour's
     /// non-pawn key], [earlier piece-square][last piece-square]; entries +-CSF_LIMIT.
     csf_pawn: Vec<i16>,
@@ -724,14 +767,16 @@ fn repetition(hashes: &[u64], root_index: usize, hash: u64, halfmove: usize, thr
     false
 }
 
+/// The best-scored move of `list[i..]`, swapped to `i`: the highest score,
+/// the earliest on ties (as a left-to-right scan keeping the first maximum).
+/// The maximum is one branch-free pass the compiler vectorises, then its
+/// first position; the scan with a compare-and-branch per move was 4-6% of
+/// all instructions (2026-12-07).
 #[inline(always)]
 fn pick(list: &mut MoveList, scores: &mut [i32; MAX_MOVES], i: usize) -> Move {
-    let mut best = i;
-    for j in i + 1..list.len() {
-        if scores[j] > scores[best] {
-            best = j;
-        }
-    }
+    let rest = &scores[i..list.len()];
+    let m = rest.iter().copied().fold(i32::MIN, i32::max);
+    let best = i + rest.iter().position(|&s| s == m).unwrap_or(0);
     list.swap(i, best);
     scores.swap(i, best);
     list.get(i)
@@ -1385,16 +1430,35 @@ impl Searcher {
         }
     }
 
+    /// Requests the correction-history entries `corrected` will read at the
+    /// child on `ply` (its move already recorded by `push_move`), so they
+    /// load while the child's hash entry does. No effect on results.
+    #[inline(always)]
+    fn prefetch_corr(&self, child: &Position, ply: usize) {
+        if get(P::CorrSf) != 0 {
+            return;
+        }
+        let p = |v: &[i16], i: usize| crate::nnue::prefetch_line(v.as_ptr().wrapping_add(i) as *const i8);
+        p(&self.corr, Self::corr_index(child));
+        if get(P::CorrNonPawn) != 0 {
+            p(&self.corr_np, Self::np_index(child, WHITE));
+            p(&self.corr_np, Self::np_index(child, BLACK));
+            if let Some(i) = self.cont_corr_index(ply) {
+                p(&self.corr_cont, i);
+            }
+        }
+    }
+
     #[inline]
     fn corrected(&self, pos: &Position, raw: i32, ply: usize) -> i32 {
-        let pawn = self.corr[Self::corr_index(pos)];
+        let pawn = self.corr[Self::corr_index(pos)] as i32;
         let v = if get(P::CorrSf) != 0 {
             raw + self.csf_value(pos, ply)
         } else if get(P::CorrNonPawn) != 0 {
-            let np = (self.corr_np[Self::np_index(pos, WHITE)] + self.corr_np[Self::np_index(pos, BLACK)]) / 2;
+            let np = (self.corr_np[Self::np_index(pos, WHITE)] as i32 + self.corr_np[Self::np_index(pos, BLACK)] as i32) / 2;
             // The last-two-moves table counts half as much as the others.
-            let cont = self.cont_corr_index(ply).map_or(0, |i| self.corr_cont[i])
-                + self.cont_corr_index4(ply).map_or(0, |i| self.corr_cont[i]);
+            let cont = self.cont_corr_index(ply).map_or(0, |i| self.corr_cont[i] as i32)
+                + self.cont_corr_index4(ply).map_or(0, |i| self.corr_cont[i] as i32);
             raw + (get(P::CorrPawnW) * pawn + get(P::CorrNpW) * np + get(P::CorrContW) * cont) / (256 * CORR_GRAIN)
         } else {
             raw + pawn / CORR_GRAIN
@@ -1406,7 +1470,7 @@ impl Searcher {
 
     fn update_corr(&mut self, pos: &Position, diff: i32, depth: i32, ply: usize) {
         let w = (depth + 1).min(get(P::CorrWMax));
-        let blend = |c: &mut i32| *c = ((*c * (256 - w) + diff * CORR_GRAIN * w) / 256).clamp(-CORR_MAX, CORR_MAX);
+        let blend = |c: &mut i16| *c = ((*c as i32 * (256 - w) + diff * CORR_GRAIN * w) / 256).clamp(-CORR_MAX, CORR_MAX) as i16;
         blend(&mut self.corr[Self::corr_index(pos)]);
         blend(&mut self.corr_np[Self::np_index(pos, WHITE)]);
         blend(&mut self.corr_np[Self::np_index(pos, BLACK)]);
@@ -1586,9 +1650,29 @@ impl Searcher {
     /// The real scores of the plain quiet moves from `start` on (see `score_moves`).
     fn score_quiets(&self, pos: &Position, list: &MoveList, scores: &mut [i32; MAX_MOVES], ply: usize, start: usize) {
         let threats = if get(P::Threats) != 0 { Some(Threats::of(pos)) } else { None };
+        // `quiet_score` per move, with what is the same for every move of the
+        // node read once: the switches and the history rows (the same sums).
+        const ZERO: [i16; PIECE_SQ] = [0; PIECE_SQ];
+        let row = |k: usize| -> &[i16] { if k == NO_KEY { &ZERO } else { &self.cont[k * PIECE_SQ..(k + 1) * PIECE_SQ] } };
+        let pawn: &[i16] = if get(P::PawnHist) != 0 {
+            let b = (pos.pawn_hash as usize % PAWN_HIST) * PIECE_SQ;
+            &self.pawn_hist[b..b + PIECE_SQ]
+        } else {
+            &ZERO
+        };
+        let c1 = row(self.cont_key[ply]);
+        let c2 = if ply >= 1 { row(self.cont_key[ply - 1]) } else { &ZERO };
+        let c4 = if ply >= 3 && get(P::Cont4) != 0 { row(self.cont_key[ply - 3]) } else { &ZERO };
+        let hist = &self.history[pos.stm];
+        let tb = self.threat_bb[ply];
         for (i, m) in list.iter().enumerate().skip(start) {
             if scores[i] == QUIET_PENDING && !m.is_noisy() {
-                scores[i] = self.quiet_score(pos, m, ply) + threats.as_ref().map_or(0, |t| t.quiet_bonus(pos, m));
+                let (from, to) = (m.from(), m.to());
+                let key = pos.board[from] as usize * 64 + to;
+                let (fi, ti) = ((tb >> from) as usize & 1, (tb >> to) as usize & 1);
+                let s = hist[fi][ti][from][to] + pawn[key] as i32 + c1[key] as i32 + c2[key] as i32 + c4[key] as i32;
+                debug_assert_eq!(s, self.quiet_score(pos, m, ply));
+                scores[i] = s + threats.as_ref().map_or(0, |t| t.quiet_bonus(pos, m));
             }
         }
     }
@@ -1869,6 +1953,7 @@ impl Searcher {
                     child.make(m);
                     shared.tt.prefetch(tt_key(&child, self.hm_key));
                     self.push_move(pos, &child, m, ply + 1);
+                    self.prefetch_corr(&child, ply + 1);
                     self.nodes += 1;
                     self.hashes.push(pos.hash);
                     let mut v = -self.qsearch(&child, ply + 1, -pc_beta, -pc_beta + 1, shared);
@@ -2068,6 +2153,7 @@ impl Searcher {
             child.make(m);
             shared.tt.prefetch(tt_key(&child, self.hm_key));
             self.push_move(pos, &child, m, ply + 1);
+            self.prefetch_corr(&child, ply + 1);
             self.nodes += 1;
             let gives_check = child.in_check();
             if ext == 0 && gives_check && get(P::CheckExt) != 0 {
@@ -2337,6 +2423,7 @@ impl Searcher {
             child.make(m);
             shared.tt.prefetch(tt_key(&child, self.hm_key));
             self.push_move(pos, &child, m, ply + 1);
+            self.prefetch_corr(&child, ply + 1);
             self.nodes += 1;
             searched += 1;
             let score = -self.qsearch(&child, ply + 1, -beta, -alpha, shared);
