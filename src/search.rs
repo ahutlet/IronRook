@@ -1791,8 +1791,7 @@ impl Searcher {
             && pos.halfmove == 0
             && pos.castling == 0
             && pos.occ().count_ones() as usize <= crate::tb::max_pieces()
-        {
-            if let Some(wdl) = crate::tb::probe_wdl(pos) {
+            && let Some(wdl) = crate::tb::probe_wdl(pos) {
                 let (score, bound) = match wdl {
                     2 => (TB_WIN - ply as i32, BOUND_LOWER),
                     -2 => (-TB_WIN + ply as i32, BOUND_UPPER),
@@ -1809,7 +1808,6 @@ impl Searcher {
                     }
                 }
             }
-        }
 
         let (raw_eval, static_eval) = if in_check {
             (-INF, -INF)
@@ -1834,8 +1832,8 @@ impl Searcher {
         self.raw_evals[ply] = raw_eval;
         // The table's score is a better guess than the static eval when its bound allows.
         let mut eval = static_eval;
-        if let Some(e) = tt {
-            if !in_check
+        if let Some(e) = tt
+            && !in_check
                 && tt_score.abs() < MATE_BOUND
                 && (e.bound == BOUND_EXACT
                     || (e.bound == BOUND_LOWER && tt_score > eval)
@@ -1843,7 +1841,6 @@ impl Searcher {
             {
                 eval = tt_score;
             }
-        }
         self.evals[ply] = static_eval;
         // Hindsight: the parent reduced this search. If the opponent's position
         // did not get worse, the reduction was too much: give a ply back; if
@@ -2155,9 +2152,9 @@ impl Searcher {
             // Singular extension: if every other move falls well short of the
             // table's score, this one is the only move here: look deeper.
             let mut ext = 0;
-            if !root && m == tt_move && excluded.is_null() && depth >= get(P::SeDepth) && ply < 2 * self.root_depth as usize {
-                if let Some(e) = tt {
-                    if e.depth >= depth - get(P::SeTtMargin) && e.bound != BOUND_UPPER && tt_score.abs() < MATE_BOUND {
+            if !root && m == tt_move && excluded.is_null() && depth >= get(P::SeDepth) && ply < 2 * self.root_depth as usize
+                && let Some(e) = tt
+                    && e.depth >= depth - get(P::SeTtMargin) && e.bound != BOUND_UPPER && tt_score.abs() < MATE_BOUND {
                         let s_beta = tt_score - get(P::SeMargin) * depth / 10;
                         self.excluded[ply] = m;
                         let v = self.negamax(pos, (depth - 1) / 2, ply, s_beta - 1, s_beta, false, cut_node, shared);
@@ -2173,14 +2170,12 @@ impl Searcher {
                             ext = -1;
                         }
                     }
-                }
-            }
 
             // Make the move and start fetching the child's hash entry first:
             // push_move's bookkeeping then overlaps the memory fetch.
             let mut child = pos.clone();
             child.make(m);
-            debug_assert!(child.ep != NO_SQ as u8 || tt_key_after(pos, m, self.hm_key) == tt_key(&child, self.hm_key));
+            debug_assert!(child.ep != NO_SQ || tt_key_after(pos, m, self.hm_key) == tt_key(&child, self.hm_key));
             shared.tt.prefetch(tt_key(&child, self.hm_key));
             self.push_move(pos, &child, m, ply + 1);
             self.prefetch_corr(&child, ply + 1);
@@ -2198,7 +2193,7 @@ impl Searcher {
                 score = -self.negamax(&child, new_depth, ply + 1, -beta, -alpha, true, !pv_node && !cut_node, shared);
             } else {
                 let mut r = 0;
-                if depth >= 3 && searched >= 1 + pv_node as usize && (is_quiet || scores[i] < 0) {
+                if depth >= 3 && searched > pv_node as usize && (is_quiet || scores[i] < 0) {
                     r = self.lmr(depth, searched);
                     // Adjustments in 1/1024 ply, summed then truncated (each
                     // weight is 1024 by default: whole plies, as before).
@@ -2454,7 +2449,7 @@ impl Searcher {
             }
             let mut child = pos.clone();
             child.make(m);
-            debug_assert!(child.ep != NO_SQ as u8 || tt_key_after(pos, m, self.hm_key) == tt_key(&child, self.hm_key));
+            debug_assert!(child.ep != NO_SQ || tt_key_after(pos, m, self.hm_key) == tt_key(&child, self.hm_key));
             shared.tt.prefetch(tt_key(&child, self.hm_key));
             self.push_move(pos, &child, m, ply + 1);
             self.prefetch_corr(&child, ply + 1);
@@ -2609,9 +2604,7 @@ mod tests {
     fn repetition_does_not_reach_past_a_null_move() {
         crate::attacks::init();
         let start = Position::from_fen("7k/8/8/8/8/8/8/4K3 w - - 20 40").unwrap();
-        let mut s = Searcher::default();
-        s.hashes = vec![0x1234_5678]; // a position before the search's root
-        s.root_index = 0;
+        let mut s = Searcher { hashes: vec![0x1234_5678], root_index: 0, ..Searcher::default() }; // a position before the search's root
         let mut p = start.clone();
         for (ply, mv) in ["e1d1", "h8g8", "d1d2", "null", "d2e1", "g8h8"].iter().enumerate() {
             s.hashes.push(p.hash);

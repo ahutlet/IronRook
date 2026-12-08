@@ -9,6 +9,14 @@ publish = false
 
 [dependencies]
 
+[lints.clippy]
+# Deliberate: index loops and many-argument kernels in the hot SIMD and search
+# code, one complex history-table type, and fixed-size chunks in file readers.
+needless_range_loop = "allow"
+too_many_arguments = "allow"
+type_complexity = "allow"
+chunks_exact_to_as_chunks = "allow"
+
 [profile.release]
 opt-level = 3
 lto = "fat"

@@ -80,9 +80,7 @@ fn maps() -> &'static Maps {
             for s1 in 0..=27 {
                 if m.a1d1d4[s1] == idx && (idx != 0 || s1 == 1) {
                     for s2 in 0..64 {
-                        if adjacent(s1, s2) {
-                            continue;
-                        } else if off_diag(s1) == 0 && off_diag(s2) > 0 {
+                        if adjacent(s1, s2) || (off_diag(s1) == 0 && off_diag(s2) > 0) {
                             continue;
                         } else if off_diag(s1) == 0 && off_diag(s2) == 0 {
                             both_on_diagonal.push((idx as usize, s2));

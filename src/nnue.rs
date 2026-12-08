@@ -122,6 +122,7 @@ fn next_net_id() -> u64 {
 /// orientation last saw. A refresh then only applies the pieces that differ
 /// instead of rebuilding from every piece: with many king buckets, king
 /// moves change orientation often.
+#[derive(Default)]
 pub struct RefreshCache {
     net_id: u64,
     entries: Vec<CacheEntry>,
@@ -133,11 +134,6 @@ struct CacheEntry {
     valid: bool,
 }
 
-impl Default for RefreshCache {
-    fn default() -> Self {
-        RefreshCache { net_id: 0, entries: Vec::new() }
-    }
-}
 
 pub const L1: usize = 16;
 /// Nets whose L1 input has fewer non-zero 4-input blocks than this share
@@ -1868,6 +1864,135 @@ pub fn has_embedded() -> bool {
     !EMBEDDED.is_empty()
 }
 
+/// `ironrook evalbench <net> <check file>`: times each stage of the
+/// evaluation over the check file's positions (ns per evaluation).
+pub fn evalbench(net_path: &str, check_path: &str) {
+    use std::hint::black_box;
+    use std::time::Instant;
+    crate::attacks::init();
+    let net = Network::load(net_path).expect("net");
+    let text = std::fs::read_to_string(check_path).expect("check file");
+    let mut items = Vec::new();
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        let fen = line.rsplit_once(';').map_or(line, |x| x.0);
+        let pos = Position::from_fen(fen).expect("FEN");
+        let mut acc = Box::new(Accumulator::default());
+        net.refresh(&pos, &mut acc);
+        items.push((pos, acc));
+    }
+    match (&net.layers, net.hidden) {
+        (Some(_), 512) => evalbench_sparsity::<512>(&items),
+        (Some(_), 1024) => evalbench_sparsity::<1024>(&items),
+        _ => {}
+    }
+    // A handful of positions, so everything stays in cache as in a search
+    // (the accumulator was just updated there).
+    items.truncate(std::env::var("EVALBENCH_N").ok().and_then(|v| v.parse().ok()).unwrap_or(8));
+    let n = items.len();
+    let reps = 4_000_000 / n.max(1) + 1;
+    let time = |f: &mut dyn FnMut()| {
+        let t = Instant::now();
+        for _ in 0..reps {
+            f();
+        }
+        t.elapsed().as_nanos() as f64 / (reps * n) as f64
+    };
+    let full = time(&mut || {
+        for (pos, acc) in &items {
+            black_box(net.evaluate(black_box(acc), pos));
+        }
+    });
+    println!("{}: {} positions, full evaluation {:.1} ns", net.describe(), n, full);
+    let Some(l) = &net.layers else { return };
+    match net.hidden {
+        512 => evalbench_stages::<512>(l, &items, net.buckets, &time),
+        1024 => evalbench_stages::<1024>(l, &items, net.buckets, &time),
+        _ => {}
+    }
+
+}
+
+/// How sparse the 4-input blocks would be if the hidden neurons were
+/// reordered by how often their pairwise product is non-zero.
+fn evalbench_sparsity<const H: usize>(items: &[(Position, Box<Accumulator>)]) {
+    let all_items = items;
+    let mut freq = vec![0usize; H / 2];
+    let mut all = Vec::new();
+    for (pos, acc) in all_items {
+        let mut s = [0u8; H];
+        pairwise::<H, false>(acc, std::ptr::null(), pos.stm, &mut s);
+        for p in 0..H / 2 {
+            freq[p] += (s[p] != 0) as usize + (s[H / 2 + p] != 0) as usize;
+        }
+        all.push(s);
+    }
+    let mut order: Vec<usize> = (0..H / 2).collect();
+    order.sort_by_key(|&p| freq[p]);
+    let blocks = |perm: &[usize]| {
+        let mut nz = 0;
+        for s in &all {
+            for half in [0, H / 2] {
+                for q in 0..H / 8 {
+                    nz += (0..4).any(|k| s[half + perm[4 * q + k]] != 0) as usize;
+                }
+            }
+        }
+        100.0 * nz as f64 / (all.len() * H / 4) as f64
+    };
+    let ident: Vec<usize> = (0..H / 2).collect();
+    let dead = freq.iter().filter(|&&f| f == 0).count();
+    let mut fs: Vec<f64> = freq.iter().map(|&f| f as f64 / (2 * all.len()) as f64).collect();
+    fs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    println!(
+        "non-zero 4-blocks: {:.0}% as stored, {:.0}% sorted by activity; {} never active; activity deciles {:?}",
+        blocks(&ident),
+        blocks(&order),
+        dead,
+        (0..=10).map(|d| (100.0 * fs[(d * (fs.len() - 1)) / 10]).round() as i32).collect::<Vec<_>>()
+    );
+}
+
+/// Times the stages of a layered evaluation separately (no threat inputs).
+fn evalbench_stages<const H: usize>(
+    l: &Layers,
+    items: &[(Position, Box<Accumulator>)],
+    buckets: usize,
+    time: &dyn Fn(&mut dyn FnMut()) -> f64,
+) {
+    use std::hint::black_box;
+    let n = items.len();
+    let mut ss = vec![[0u8; H]; n];
+    let pw = time(&mut || {
+        for ((pos, acc), s) in items.iter().zip(ss.iter_mut()) {
+            pairwise::<H, false>(black_box(acc), std::ptr::null(), pos.stm, s);
+            black_box(&*s);
+        }
+    });
+    let bs: Vec<usize> = items.iter().map(|(p, _)| bucket(p.occ().count_ones(), buckets)).collect();
+    let mut zs = vec![[0i32; L1]; n];
+    let l1t = time(&mut || {
+        for ((s, &b), z) in ss.iter().zip(&bs).zip(zs.iter_mut()) {
+            *z = l1_sums(black_box(&s[..]), &l.l1_blocks[b * H * L1..(b + 1) * H * L1], H);
+            black_box(&*z);
+        }
+    });
+    let tail = time(&mut || {
+        for (z, &b) in zs.iter().zip(&bs) {
+            black_box(layered_tail(l, black_box(z), b));
+        }
+    });
+    let nnz: usize = ss.iter().map(|s| (0..H / 4).filter(|&q| s[4 * q..4 * q + 4] != [0; 4]).count()).sum();
+    let nzb: usize = ss.iter().map(|s| s[..H].iter().filter(|&&x| x != 0).count()).sum();
+    println!(
+        "pairwise {:.1} ns, L1 {:.1} ns, L2+out {:.1} ns; non-zero: {:.0}% of 4-blocks, {:.0}% of inputs",
+        pw,
+        l1t,
+        tail,
+        100.0 * nnz as f64 / (n * H / 4) as f64,
+        100.0 * nzb as f64 / (n * H) as f64
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2040,133 +2165,4 @@ mod tests {
         let seen: std::collections::HashSet<usize> = (2..=32).map(|n| bucket(n, 8)).collect();
         assert_eq!(seen.len(), 8);
     }
-}
-
-/// `ironrook evalbench <net> <check file>`: times each stage of the
-/// evaluation over the check file's positions (ns per evaluation).
-pub fn evalbench(net_path: &str, check_path: &str) {
-    use std::hint::black_box;
-    use std::time::Instant;
-    crate::attacks::init();
-    let net = Network::load(net_path).expect("net");
-    let text = std::fs::read_to_string(check_path).expect("check file");
-    let mut items = Vec::new();
-    for line in text.lines().filter(|l| !l.trim().is_empty()) {
-        let fen = line.rsplit_once(';').map_or(line, |x| x.0);
-        let pos = Position::from_fen(fen).expect("FEN");
-        let mut acc = Box::new(Accumulator::default());
-        net.refresh(&pos, &mut acc);
-        items.push((pos, acc));
-    }
-    match (&net.layers, net.hidden) {
-        (Some(_), 512) => evalbench_sparsity::<512>(&items),
-        (Some(_), 1024) => evalbench_sparsity::<1024>(&items),
-        _ => {}
-    }
-    // A handful of positions, so everything stays in cache as in a search
-    // (the accumulator was just updated there).
-    items.truncate(std::env::var("EVALBENCH_N").ok().and_then(|v| v.parse().ok()).unwrap_or(8));
-    let n = items.len();
-    let reps = 4_000_000 / n.max(1) + 1;
-    let time = |f: &mut dyn FnMut()| {
-        let t = Instant::now();
-        for _ in 0..reps {
-            f();
-        }
-        t.elapsed().as_nanos() as f64 / (reps * n) as f64
-    };
-    let full = time(&mut || {
-        for (pos, acc) in &items {
-            black_box(net.evaluate(black_box(acc), pos));
-        }
-    });
-    println!("{}: {} positions, full evaluation {:.1} ns", net.describe(), n, full);
-    let Some(l) = &net.layers else { return };
-    match net.hidden {
-        512 => evalbench_stages::<512>(l, &items, net.buckets, &time),
-        1024 => evalbench_stages::<1024>(l, &items, net.buckets, &time),
-        _ => {}
-    }
-
-}
-
-/// How sparse the 4-input blocks would be if the hidden neurons were
-/// reordered by how often their pairwise product is non-zero.
-fn evalbench_sparsity<const H: usize>(items: &[(Position, Box<Accumulator>)]) {
-    let all_items = items;
-    let mut freq = vec![0usize; H / 2];
-    let mut all = Vec::new();
-    for (pos, acc) in all_items {
-        let mut s = [0u8; H];
-        pairwise::<H, false>(acc, std::ptr::null(), pos.stm, &mut s);
-        for p in 0..H / 2 {
-            freq[p] += (s[p] != 0) as usize + (s[H / 2 + p] != 0) as usize;
-        }
-        all.push(s);
-    }
-    let mut order: Vec<usize> = (0..H / 2).collect();
-    order.sort_by_key(|&p| freq[p]);
-    let blocks = |perm: &[usize]| {
-        let mut nz = 0;
-        for s in &all {
-            for half in [0, H / 2] {
-                for q in 0..H / 8 {
-                    nz += (0..4).any(|k| s[half + perm[4 * q + k]] != 0) as usize;
-                }
-            }
-        }
-        100.0 * nz as f64 / (all.len() * H / 4) as f64
-    };
-    let ident: Vec<usize> = (0..H / 2).collect();
-    let dead = freq.iter().filter(|&&f| f == 0).count();
-    let mut fs: Vec<f64> = freq.iter().map(|&f| f as f64 / (2 * all.len()) as f64).collect();
-    fs.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    println!(
-        "non-zero 4-blocks: {:.0}% as stored, {:.0}% sorted by activity; {} never active; activity deciles {:?}",
-        blocks(&ident),
-        blocks(&order),
-        dead,
-        (0..=10).map(|d| (100.0 * fs[(d * (fs.len() - 1)) / 10]).round() as i32).collect::<Vec<_>>()
-    );
-}
-
-/// Times the stages of a layered evaluation separately (no threat inputs).
-fn evalbench_stages<const H: usize>(
-    l: &Layers,
-    items: &[(Position, Box<Accumulator>)],
-    buckets: usize,
-    time: &dyn Fn(&mut dyn FnMut()) -> f64,
-) {
-    use std::hint::black_box;
-    let n = items.len();
-    let mut ss = vec![[0u8; H]; n];
-    let pw = time(&mut || {
-        for ((pos, acc), s) in items.iter().zip(ss.iter_mut()) {
-            pairwise::<H, false>(black_box(acc), std::ptr::null(), pos.stm, s);
-            black_box(&*s);
-        }
-    });
-    let bs: Vec<usize> = items.iter().map(|(p, _)| bucket(p.occ().count_ones(), buckets)).collect();
-    let mut zs = vec![[0i32; L1]; n];
-    let l1t = time(&mut || {
-        for ((s, &b), z) in ss.iter().zip(&bs).zip(zs.iter_mut()) {
-            *z = l1_sums(black_box(&s[..]), &l.l1_blocks[b * H * L1..(b + 1) * H * L1], H);
-            black_box(&*z);
-        }
-    });
-    let tail = time(&mut || {
-        for (z, &b) in zs.iter().zip(&bs) {
-            black_box(layered_tail(l, black_box(z), b));
-        }
-    });
-    let nnz: usize = ss.iter().map(|s| (0..H / 4).filter(|&q| s[4 * q..4 * q + 4] != [0; 4]).count()).sum();
-    let nzb: usize = ss.iter().map(|s| s[..H].iter().filter(|&&x| x != 0).count()).sum();
-    println!(
-        "pairwise {:.1} ns, L1 {:.1} ns, L2+out {:.1} ns; non-zero: {:.0}% of 4-blocks, {:.0}% of inputs",
-        pw,
-        l1t,
-        tail,
-        100.0 * nnz as f64 / (n * H / 4) as f64,
-        100.0 * nzb as f64 / (n * H) as f64
-    );
 }

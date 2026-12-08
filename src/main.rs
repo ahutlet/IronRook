@@ -3,11 +3,16 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
         Some("bench") => {
-            // bench [depth] [Name=value ...]: search parameters for A/B timing.
+            // bench [depth] [EvalFile=<net>] [Name=value ...]: a net from a file
+            // instead of the built-in one, and search parameters for A/B timing.
             let depth = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(ironrook::bench::DEPTH);
             for a in args.iter().skip(2).filter(|a| a.contains('=')) {
                 let (k, v) = a.split_once('=').unwrap();
-                assert!(ironrook::params::set(k, v.parse().expect("integer value")), "unknown parameter {k}");
+                if k.eq_ignore_ascii_case("EvalFile") {
+                    ironrook::nnue::load_current(v).unwrap_or_else(|e| panic!("EvalFile={v}: {e}"));
+                } else {
+                    assert!(ironrook::params::set(k, v.parse().expect("integer value")), "unknown parameter {k}");
+                }
             }
             ironrook::bench::run(depth);
         }

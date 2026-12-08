@@ -223,7 +223,7 @@ impl Layout {
     ) -> (usize, usize) {
         let lim = self.rows as u32;
         // Orientation is an xor on the fields: both squares, both colours.
-        let x = flip as u32 * FLIP_BITS | persp as u32 * SWAP_BITS;
+        let x = (flip as u32 * FLIP_BITS) | (persp as u32 * SWAP_BITS);
         let (mut na, mut ns) = (0usize, 0usize);
         let mut put = |row: u32, r: u32| {
             let ok = row < lim;
@@ -598,7 +598,7 @@ mod tests {
                 child.make(m);
                 recs.of_move(pos, m, true, true);
                 for persp in [WHITE, BLACK] {
-                    for flip in [56 * persp as u8, 56 * persp as u8 ^ 7] {
+                    for flip in [56 * persp as u8, (56 * persp as u8) ^ 7] {
                         let mut rows = sorted_active(l, pos, persp, flip);
                         // The fast decoder gives the same rows.
                         let (mut fa, mut fs) = ([0u16; ROW_LIST], [0u16; ROW_LIST]);

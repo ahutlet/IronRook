@@ -105,7 +105,7 @@ pub fn make_book(args: &[String]) {
     let mut total = 0;
     for ply in 0..plies {
         frontier.retain(|(p, _)| seen.insert(p.hash));
-        let work = Mutex::new(frontier.drain(..).collect::<Vec<_>>());
+        let work = Mutex::new(std::mem::take(&mut frontier));
         let next = Mutex::new(Vec::new());
         let n = work.lock().unwrap().len();
         let t0 = std::time::Instant::now();
