@@ -64,6 +64,20 @@ SPSA tuning are in [docs/TESTING.md](docs/TESTING.md). The architecture in
 more depth, and the rules the project works by, are in
 [AGENTS.md](AGENTS.md).
 
+## Tools
+
+Scripts in `tools/` (Python 3; some need python-chess):
+
+- `spsa.py`: SPSA tuning of the search parameters, through `ironrook-match`.
+- `gauntlet.sh`: rough absolute strength against Stockfish's
+  strength-limited levels.
+- `ironrook_games.py`: reads the self-play games files (FEN, move, score, result).
+- `merge_games.py`: joins games files, keeping only whole games.
+- `net_to_v5.py`, `net_add_extra.py`: rewrite nets in the newer formats, for
+  format and speed tests.
+- `lichess_games.py`, `review.py`: a Lichess bot's recent results, and the
+  moves where it lost the most in a game.
+
 ## Lichess
 
 `lichess/` runs the engine as a Lichess bot through
