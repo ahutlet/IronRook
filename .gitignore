@@ -14,3 +14,5 @@ __pycache__/
 
 # Notes, logs and tools kept out of the public repository
 /private/
+# Local Claude Code state and personal settings
+/.claude/
