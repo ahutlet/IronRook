@@ -137,10 +137,15 @@ struct CacheEntry {
 
 pub const L1: usize = 16;
 /// Nets whose L1 input has fewer non-zero 4-input blocks than this share
-/// use the sparse L1. Measured 2026-12-04 with G0-512LS2 (60% non-zero):
-/// sparse 160 vs dense 147 ns on x86, 132 vs 96 ns on the M4, so our dense
-/// kernels win down to well below that; the sparse path is for nets trained
-/// much sparser (Avalanche's sparse net: 24%).
+/// (measured after `regroup`) use the sparse L1. With AVX-512 VNNI a sparse
+/// block costs what a dense one does and only non-zero blocks' weights are
+/// read: TG1-1024 (44% non-zero after regrouping) +1.5% nodes/s, BG1-1024s
+/// (58%) -2.3% (2026-12-08, Tiger Lake). Elsewhere the sparse kernels cost
+/// more per block (x86 AVX2: 160 vs 147 ns at 60%, M4: 132 vs 96 ns), so
+/// they are for much sparser nets.
+#[cfg(all(target_arch = "x86_64", target_feature = "avx512vnni", target_feature = "avx512vl"))]
+const SPARSE_BELOW: f64 = 0.50;
+#[cfg(not(all(target_arch = "x86_64", target_feature = "avx512vnni", target_feature = "avx512vl")))]
 const SPARSE_BELOW: f64 = 0.40;
 /// Room for the non-zero block list: every block, plus slack for the
 /// 4- or 8-entry stores that may run past the end.
@@ -643,6 +648,7 @@ impl Network {
                 hidden, buckets, mirror, kbuckets, layout, ft_w: ft_w.into(), ft_w8: ft_w8.into(), x, x_w: x_w.into(), ft_b, out_w: Vec::new(), out_b: Vec::new(), layers,
                 id: next_net_id(),
             });
+            net.regroup();
             let share = net.nonzero_block_share();
             if let Some(l) = net.layers.as_mut() {
                 l.sparse = share < SPARSE_BELOW;
@@ -664,29 +670,99 @@ impl Network {
 
     /// Share of L1's 4-input blocks that are not all zero, over the bench
     /// positions (both sides to move).
+    /// The share of L1's 4-input blocks that are non-zero, over the bench
+    /// positions and every position one move from them (extra inputs
+    /// included).
     pub fn nonzero_block_share(&self) -> f64 {
+        let (mut on, mut all) = (0usize, 0usize);
+        self.sample_l1_inputs(|s| {
+            for q in s.chunks_exact(4) {
+                on += q.iter().any(|&x| x != 0) as usize;
+                all += 1;
+            }
+        });
+        on as f64 / all.max(1) as f64
+    }
+
+    /// Calls `f` with L1's input (the pairwise products, side to move's half
+    /// first) for the bench positions and every position one move from them.
+    fn sample_l1_inputs(&self, mut f: impl FnMut(&[u8])) {
         crate::attacks::init();
         let h = self.hidden;
-        let (mut on, mut all) = (0usize, 0usize);
         let mut acc = Box::new(Accumulator::default());
+        let mut cache = RefreshCache::default();
+        let mut s = vec![0u8; MAX_HIDDEN];
         for fen in crate::bench::POSITIONS {
-            let Ok(pos) = Position::from_fen(fen) else { continue };
-            self.refresh(&pos, &mut acc);
-            for persp in [WHITE, BLACK] {
-                let v = &acc.v[persp];
-                for q in 0..h / 8 {
-                    let nz = (0..4).any(|k| {
-                        let i = 4 * q + k;
-                        let x = v[i].clamp(0, QA as i16) as i32;
-                        let y = v[i + h / 2].clamp(0, QA as i16) as i32;
-                        (x * y + 256) >> 9 != 0
-                    });
-                    on += nz as usize;
-                    all += 1;
+            let Ok(root) = Position::from_fen(fen) else { continue };
+            let mut list = crate::movegen::MoveList::new();
+            crate::movegen::generate_all(&root, &mut list);
+            let children = list.iter().map(|m| {
+                let mut c = root.clone();
+                c.make(m);
+                c
+            });
+            for pos in std::iter::once(root.clone()).chain(children) {
+                if self.x.any() {
+                    for persp in [WHITE, BLACK] {
+                        self.refresh_combined(&pos, &mut cache, &mut acc, persp);
+                    }
+                } else {
+                    self.refresh(&pos, &mut acc);
                 }
+                match h {
+                    256 => pairwise::<256, false>(&acc, std::ptr::null(), pos.stm, (&mut s[..256]).try_into().unwrap()),
+                    512 => pairwise::<512, false>(&acc, std::ptr::null(), pos.stm, (&mut s[..512]).try_into().unwrap()),
+                    768 => pairwise::<768, false>(&acc, std::ptr::null(), pos.stm, (&mut s[..768]).try_into().unwrap()),
+                    _ => pairwise::<1024, false>(&acc, std::ptr::null(), pos.stm, (&mut s[..1024]).try_into().unwrap()),
+                }
+                f(&s[..h]);
             }
         }
-        on as f64 / all.max(1) as f64
+    }
+
+    /// Reorders the hidden neurons by how often their pairwise product is
+    /// non-zero (each product's two lanes move together, in every feature row,
+    /// the biases and L1's inputs), so rarely active neurons share L1's
+    /// 4-input blocks and the sparse L1 skips more of them. Exact: every sum is
+    /// the same sum in another order. Layered nets only.
+    fn regroup(&mut self) {
+        if self.layers.is_none() {
+            return;
+        }
+        let (h, half) = (self.hidden, self.hidden / 2);
+        let mut freq = vec![0u32; half];
+        self.sample_l1_inputs(|s| {
+            for p in 0..half {
+                freq[p] += (s[p] != 0) as u32 + (s[half + p] != 0) as u32;
+            }
+        });
+        let mut order: Vec<usize> = (0..half).collect();
+        order.sort_by_key(|&p| (freq[p], p));
+        fn perm<T: Copy>(v: &[T], h: usize, order: &[usize]) -> Vec<T> {
+            let half = h / 2;
+            let mut out = v.to_vec();
+            for (src, dst) in v.chunks_exact(h).zip(out.chunks_exact_mut(h)) {
+                for (q, &p) in order.iter().enumerate() {
+                    dst[q] = src[p];
+                    dst[half + q] = src[half + p];
+                }
+            }
+            out
+        }
+        if !self.ft_w.is_empty() {
+            self.ft_w = perm(&self.ft_w, h, &order).into();
+        }
+        if !self.ft_w8.is_empty() {
+            self.ft_w8 = perm(&self.ft_w8, h, &order).into();
+        }
+        if !self.x_w.is_empty() {
+            self.x_w = perm(&self.x_w, h, &order).into();
+        }
+        self.ft_b = perm(&self.ft_b, h, &order);
+        let buckets = self.buckets;
+        let l = self.layers.as_mut().expect("layered");
+        l.l1_w = perm(&l.l1_w, h, &order);
+        l.l1_blocks = block_layout(&l.l1_w, buckets, h).into();
     }
 
     pub fn load(path: &str) -> Result<Box<Network>, String> {
@@ -1120,7 +1196,7 @@ fn block_layout(l1_w: &[i8], buckets: usize, hidden: usize) -> Vec<i8> {
 fn l1_sums(s: &[u8], blocks: &[i8], h: usize) -> [i32; L1] {
     use std::arch::x86_64::*;
     let mut z = [0i32; L1];
-    assert!(h % 32 == 0 && s.len() >= h && blocks.len() >= h * L1);
+    assert!(h.is_multiple_of(32) && s.len() >= h && blocks.len() >= h * L1);
     // SAFETY: AVX-512 VNNI is enabled; the reads stay inside `s` (h bytes)
     // and `blocks` (h · L1 bytes); `z` holds 16 i32.
     unsafe {
@@ -1365,7 +1441,7 @@ const NNZ8: [[u16; 8]; 256] = {
 fn find_nnz(s: &[u8], nz: &mut [u16; NZ_LEN]) -> usize {
     use std::arch::x86_64::*;
     let mut n = 0;
-    assert!(s.len() % 32 == 0 && s.len() / 4 + 8 <= NZ_LEN);
+    assert!(s.len().is_multiple_of(32) && s.len() / 4 + 8 <= NZ_LEN);
     // SAFETY: AVX2 is enabled; 32-byte reads inside `s`; the 16-byte write at
     // n <= s.len() / 4 stays inside `nz` (NZ_LEN slack).
     unsafe {
@@ -1435,10 +1511,56 @@ fn l1_sparse(s: &[u8], blocks: &[i8], nz: &[u16]) -> [i32; L1] {
     z
 }
 
+/// L1 over the listed non-zero blocks only (x86, AVX-512 VNNI): a block's
+/// weights for all 16 outputs are one 64-byte line, so each block is one
+/// load and one `vpdpbusd`, and only the lines of non-zero blocks are read
+/// (the dense kernel streams all 16 KB of the bucket's weights). 8 blocks per
+/// step into independent sums hide the latency. Exact.
+#[cfg(all(target_arch = "x86_64", target_feature = "avx512vnni", target_feature = "avx512vl"))]
+fn l1_sparse(s: &[u8], blocks: &[i8], nz: &[u16]) -> [i32; L1] {
+    use std::arch::x86_64::*;
+    let mut z = [0i32; L1];
+    // Indices come from `find_nnz` over `s`; clamping them (one instruction)
+    // keeps every read in bounds whatever the list holds.
+    let last = (s.len() / 4).min(blocks.len() / (4 * L1)).checked_sub(1).expect("empty L1 input");
+    // SAFETY: AVX-512 VNNI is enabled; every block index is clamped to
+    // `last`, so its 4 inputs and 64 weight bytes are inside `s` and `blocks`;
+    // `z` holds 16 i32.
+    unsafe {
+        let mut a = [_mm512_setzero_si512(); 8];
+        let step = |acc: &mut __m512i, q: u16| {
+            let q = (q as usize).min(last);
+            let x = _mm512_set1_epi32(std::ptr::read_unaligned(s.as_ptr().add(4 * q) as *const i32));
+            let w = _mm512_loadu_si512(blocks.as_ptr().add(q * 4 * L1) as *const _);
+            *acc = _mm512_dpbusd_epi32(*acc, x, w);
+        };
+        let chunks = nz.chunks_exact(8);
+        let rest = chunks.remainder();
+        for c in chunks {
+            for (acc, &q) in a.iter_mut().zip(c) {
+                step(acc, q);
+            }
+        }
+        for (acc, &q) in a.iter_mut().zip(rest) {
+            step(acc, q);
+        }
+        let r = _mm512_add_epi32(
+            _mm512_add_epi32(_mm512_add_epi32(a[0], a[1]), _mm512_add_epi32(a[2], a[3])),
+            _mm512_add_epi32(_mm512_add_epi32(a[4], a[5]), _mm512_add_epi32(a[6], a[7])),
+        );
+        _mm512_storeu_si512(z.as_mut_ptr() as *mut _, r);
+    }
+    z
+}
+
 /// L1 over the listed non-zero blocks only (x86, AVX2): per block
 /// `vpmaddubsw` + `vpmaddwd` for 8 outputs per register; 4 blocks per step
 /// into independent sums. Exact.
-#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    not(all(target_feature = "avx512vnni", target_feature = "avx512vl"))
+))]
 fn l1_sparse(s: &[u8], blocks: &[i8], nz: &[u16]) -> [i32; L1] {
     use std::arch::x86_64::*;
     let mut z = [0i32; L1];
@@ -1566,7 +1688,7 @@ fn l1_fused_neon<const H: usize, const X: bool>(acc: &Accumulator, xa: *const XA
 fn pairwise<const H: usize, const X: bool>(acc: &Accumulator, xa: *const XAcc, stm: usize, s: &mut [u8; H]) {
     use std::arch::x86_64::*;
     let half = H / 2;
-    assert!(half % 64 == 0);
+    assert!(half.is_multiple_of(64));
     // SAFETY: AVX-512 BW is enabled; reads stay inside each H-long row
     // (g·64 + 32 + 32 <= half, and half + the same), writes inside `s`
     // (k·half + g·64 + 64 <= H).
