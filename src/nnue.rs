@@ -141,8 +141,9 @@ pub const L1: usize = 16;
 /// block costs what a dense one does and only non-zero blocks' weights are
 /// read: TG1-1024 (44% non-zero after regrouping) +1.5% nodes/s, BG1-1024s
 /// (58%) -2.3% (2026-12-08, Tiger Lake). Elsewhere the sparse kernels cost
-/// more per block (x86 AVX2: 160 vs 147 ns at 60%, M4: 132 vs 96 ns), so
-/// they are for much sparser nets.
+/// more per block (x86 AVX2: 160 vs 147 ns at 60%; Apple M4: 132 vs 96 ns at
+/// 60%, and TG1-1024 regrouped to 44% still -3.6% nodes/s), so they are for
+/// much sparser nets.
 #[cfg(all(target_arch = "x86_64", target_feature = "avx512vnni", target_feature = "avx512vl"))]
 const SPARSE_BELOW: f64 = 0.50;
 #[cfg(not(all(target_arch = "x86_64", target_feature = "avx512vnni", target_feature = "avx512vl")))]
