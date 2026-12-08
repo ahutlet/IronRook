@@ -5,6 +5,11 @@ evaluation trained only on its own self-play games. It plays on Lichess as
 [HyperDalix](https://lichess.org/@/HyperDalix) (December 2026: bullet ~2900,
 blitz ~2800, rapid ~2850).
 
+All of the self-play data the nets were trained on, more than 100 million
+games and 11 billion positions, is published on Hugging Face:
+[alexhutlet/ironrook-data](https://huggingface.co/datasets/alexhutlet/ironrook-data)
+(CC BY 4.0; formats in [docs/DATA.md](docs/DATA.md)).
+
 No dependencies in the engine; nets are trained with
 [bullet](https://github.com/jw1912/bullet) through a small wrapper in
 `bullet/`.
