@@ -46,7 +46,7 @@ jobs:
         include:
           - { os: ubuntu-latest, target: x86_64-unknown-linux-musl, cpu: x86-64-v3, name: linux-x86-64-avx2, run: true }
           - { os: ubuntu-latest, target: x86_64-unknown-linux-musl, cpu: "x86-64-v4 -C target-feature=+avx512vnni", name: linux-x86-64-avx512, run: false }
-          - { os: macos-14, target: aarch64-apple-darwin, cpu: apple-m1, name: macos-arm64, run: true }
+          - { os: macos-latest, target: aarch64-apple-darwin, cpu: apple-m1, name: macos-arm64, run: true }
           - { os: windows-latest, target: x86_64-pc-windows-msvc, cpu: x86-64-v3, name: windows-x86-64-avx2, run: true }
     runs-on: ${{ matrix.os }}
     steps:
