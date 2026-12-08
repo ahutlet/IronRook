@@ -398,6 +398,45 @@ impl Position {
         self.pinned = pinned;
     }
 
+    /// The hash key after `m` without making it, for prefetching the child's
+    /// hash entry early. Ignores the child's en-passant square (hashed only
+    /// when a legal en-passant capture exists), so it can differ from the
+    /// real key after a double push: then the prefetch only misses.
+    #[inline]
+    pub fn key_after(&self, m: Move) -> u64 {
+        let (from, to, flag) = (m.from(), m.to(), m.flag());
+        let p = self.board[from];
+        let z = &ZOBRIST.piece;
+        let mut h = self.hash ^ ZOBRIST.side;
+        if self.ep != NO_SQ {
+            h ^= ZOBRIST.ep[file_of(self.ep as usize)];
+        }
+        if m.is_capture() {
+            let cap_sq = if flag == Move::EP { to ^ 8 } else { to };
+            h ^= z[self.board[cap_sq] as usize][cap_sq];
+        }
+        let placed = if m.is_promo() { make_piece(self.stm, m.promo_piece()) } else { p };
+        h ^= z[p as usize][from] ^ z[placed as usize][to];
+        if flag == Move::KING_CASTLE {
+            let r = self.board[to + 1] as usize;
+            h ^= z[r][to + 1] ^ z[r][to - 1];
+        } else if flag == Move::QUEEN_CASTLE {
+            let r = self.board[to - 2] as usize;
+            h ^= z[r][to - 2] ^ z[r][to + 1];
+        }
+        let c = self.castling & CASTLE_MASK[from] & CASTLE_MASK[to];
+        if c != self.castling {
+            h ^= ZOBRIST.castling[self.castling as usize] ^ ZOBRIST.castling[c as usize];
+        }
+        h
+    }
+
+    /// The fifty-move counter after `m`.
+    #[inline]
+    pub fn halfmove_after(&self, m: Move) -> u16 {
+        if m.is_capture() || piece_type(self.board[m.from()]) == PAWN { 0 } else { self.halfmove + 1 }
+    }
+
     /// Plays a legal move.
     #[inline]
     pub fn make(&mut self, m: Move) {

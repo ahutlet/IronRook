@@ -76,6 +76,12 @@ params! {
     RfpSfOw = "RfpSfOppWorse", 335, 0, 2000;
     RfpSfCorr = "RfpSfCorr", 676, 0, 2000;
     RfpSfBlend = "RfpSfBlend", 661, 0, 1024;
+    // RfpSf only where fewer than this many of the mover's pieces stand
+    // attacked by a cheaper piece (knight or bishop by a pawn, rook by a minor,
+    // queen by a rook); elsewhere the old shallow RFP. 0 = always (2026-12-08:
+    // Stockfish's RFP cuts wrongly for us at depth 4+, where our evaluation
+    // misjudges threats).
+    RfpSfThreat = "RfpSfThreat", 0, 0, 3;
     NmpSfBase = "NmpSfBase", 365, 0, 1000;
     NmpSfDepthW = "NmpSfDepthW", 13, 0, 40;
     NmpSfImp = "NmpSfImproving", 47, 0, 200;

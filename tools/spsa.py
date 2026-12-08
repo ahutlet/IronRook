@@ -16,6 +16,15 @@ Round 2 (2026-12-03): started from round 1's values; time-management values
 left out (self-play cannot judge them). Round 3 (2026-12-06, net BG1-1024):
 starts from the current defaults in src/params.rs (round 2's final values).
 Expect thousands of iterations (hours of CPU) for a real result.
+
+Joint pruning retune (2026-12-08): SPSA_SET=sf tunes Stockfish-style RFP and
+null move (RfpSf=1 NmpSf=1, fixed on both sides) together with the search
+values they interact with, starting from the defaults in src/params.rs; the
+old RFP / null-move values are left out (unused with the switches on).
+Evidence it is worth it: with a better evaluation the switches lose far less
+(RfpSf -117 on BG1-1024s, -81 on TG1-60, about -31 on a Leela-trained net;
+NmpSf -40 -> about -11), so the rest is co-tuning.
+    SPSA_SET=sf SPSA_STATE=logs/spsa-sf-state.json python3 tools/spsa.py <engine> <net> 1200 16 8
 """
 
 import json
@@ -30,7 +39,7 @@ ENGINE, NET = sys.argv[1], sys.argv[2]
 ITERS = int(sys.argv[3]) if len(sys.argv) > 3 else 2000
 GAMES = int(sys.argv[4]) if len(sys.argv) > 4 else 16
 CONC = int(sys.argv[5]) if len(sys.argv) > 5 else 8
-STATE = "logs/spsa-state.json"
+STATE = os.environ.get("SPSA_STATE", "logs/spsa-state.json")
 STOP = "logs/spsa.stop"
 
 # name: (start, min, max, c_end = perturbation at the end, r_end = learning rate at the end)
@@ -91,6 +100,24 @@ PARAMS = {
     "LmrInCheckW": (1076, 0, 3072, 100, 0.002),
     "LmrKillerW": (1112, 0, 3072, 100, 0.002),
 }
+FIXED = []
+if os.environ.get("SPSA_SET") == "sf":
+    # Defaults and ranges from src/params.rs: `Name = "UciName", default, min, max;`
+    rs_path = os.environ.get("SPSA_PARAMS_RS") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src", "params.rs")
+    rs = open(rs_path).read()
+    spec = {m[0]: tuple(int(x) for x in m[1:]) for m in re.findall(r'= "(\w+)", (-?\d+), (-?\d+), (-?\d+);', rs)}
+    SF = ["RfpSfDepth", "RfpSfBase", "RfpSfSlope", "RfpSfCap", "RfpSfNoTt", "RfpSfImproving", "RfpSfOppWorse",
+          "RfpSfCorr", "RfpSfBlend", "NmpSfBase", "NmpSfDepthW", "NmpSfImproving", "NmpSfR", "NmpSfRDepthDiv",
+          "NmpSfEvalDiv", "NmpSfVerifyDepth"]
+    OTHERS = ["LmrBase", "LmrDiv", "FutBase", "FutMult", "FutDepth", "RazorDepth", "ProbCutDepth", "QsFutility",
+              "HistPrune", "SeeQuiet", "SeeNoisy", "LmrNonPvW", "LmrImprovingW"]
+    new = {}
+    for n in SF + OTHERS:
+        d, lo, hi = spec[n]
+        c_end = PARAMS[n][3] if n in PARAMS else max(0.75, (hi - lo) / 25)
+        new[n] = (d, lo, hi, c_end, 0.002)
+    PARAMS = new
+    FIXED = ["RfpSf=1", "NmpSf=1"]
 A_FRAC, ALPHA, GAMMA = 0.1, 0.602, 0.101
 
 state = {"k": 0, "theta": {n: float(p[0]) for n, p in PARAMS.items()}}
@@ -117,6 +144,7 @@ while state["k"] < ITERS and not os.path.exists(STOP):
             "name_a=plus", "name_b=minus", "book=books/natural8.epd", "tc=5+0.05",
             f"games={GAMES}", f"concurrency={CONC}", f"seed={k + 1}"]
     args += [f"a.{n}={v}" for n, v in plus.items()] + [f"b.{n}={v}" for n, v in minus.items()]
+    args += [f"{side}.{o}" for o in FIXED for side in "ab"]
     out = subprocess.run(args, capture_output=True, text=True).stdout
     m = re.search(r"final: games \d+\s+W (\d+) D (\d+) L (\d+)", out)
     if not m:

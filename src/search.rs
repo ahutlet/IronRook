@@ -253,6 +253,13 @@ fn tt_key(pos: &Position, hm: bool) -> u64 {
     if hm { pos.hash ^ HM_KEYS[hm_bucket(pos.halfmove) as usize] } else { pos.hash }
 }
 
+/// `tt_key` of the position after `m`, without making it (see `key_after`).
+#[inline(always)]
+fn tt_key_after(pos: &Position, m: Move, hm: bool) -> u64 {
+    let h = pos.key_after(m);
+    if hm { h ^ HM_KEYS[hm_bucket(pos.halfmove_after(m)) as usize] } else { h }
+}
+
 struct NnueStack {
     acc: Vec<Accumulator>,
     ok: [bool; MAX_PLY + 2],
@@ -501,6 +508,11 @@ pub struct Searcher {
     net: Option<Arc<Network>>,
     /// The net reads the fifty-move bucket: its bucket is part of the hash-table key.
     hm_key: bool,
+    /// Prefetch a child's hash entry as soon as its move is picked (nets with
+    /// combined, lazily updated accumulators: little work then separates the
+    /// usual prefetch after `make` from the child's probe; +2-3% nodes/s with
+    /// TG1). The eager plain-net update already hides that fetch (-2% there).
+    early_tt_prefetch: bool,
     /// `lmr_formula` for every (depth, moves searched) below 64, per search.
     lmr_table: Box<[[i32; 64]; 64]>,
     nn: Box<NnueStack>,
@@ -834,6 +846,15 @@ impl Threats {
         Threats { by_pawns, by_minors, by_rooks }
     }
 
+    /// How many of the mover's pieces stand attacked by a cheaper piece.
+    #[inline]
+    fn en_prise(&self, pos: &Position) -> u32 {
+        let us = pos.stm;
+        ((pos.pieces_of(us, KNIGHT) | pos.pieces_of(us, BISHOP)) & self.by_pawns).count_ones()
+            + (pos.pieces_of(us, ROOK) & self.by_minors).count_ones()
+            + (pos.pieces_of(us, QUEEN) & self.by_rooks).count_ones()
+    }
+
     /// Ordering bonus for a quiet move: escaping a cheaper attacker is good,
     /// stepping into one is bad.
     #[inline]
@@ -909,6 +930,7 @@ impl Searcher {
         Searcher {
             net: None,
             hm_key: false,
+            early_tt_prefetch: false,
             lmr_table: Box::new([[0; 64]; 64]),
             nn: Box::new(NnueStack::new()),
             history: Box::new([[[[[0; 64]; 64]; 2]; 2]; 2]),
@@ -1131,6 +1153,7 @@ impl Searcher {
         self.plies_from_null[0] = u16::MAX;
         self.net = crate::nnue::current();
         self.hm_key = self.net.as_ref().is_some_and(|n| n.x.hm);
+        self.early_tt_prefetch = self.net.as_ref().is_some_and(|n| n.x.any());
         if let Some(net) = &self.net {
             net.refresh(pos, &mut self.nn.acc[0]);
             self.nn.ok[0] = true;
@@ -1845,7 +1868,9 @@ impl Searcher {
 
         if !pv_node && !in_check && excluded.is_null() {
             // Reverse futility: far enough above beta that nothing needs searching.
-            if get(P::RfpSf) != 0 {
+            let sf_rfp = get(P::RfpSf) != 0
+                && (get(P::RfpSfThreat) == 0 || eval < beta || Threats::of(pos).en_prise(pos) < get(P::RfpSfThreat) as u32);
+            if sf_rfp {
                 let tt_capture = !tt_move.is_null() && tt_move.is_noisy();
                 if !tt_pv
                     && depth < get(P::RfpSfDepth)
@@ -2064,6 +2089,10 @@ impl Searcher {
                 quiets_scored = true;
             }
             let m = if tt_first && i == 0 { list.get(0) } else { pick(&mut list, &mut scores, i) };
+            // Fetch the child's hash entry while this move is screened.
+            if self.early_tt_prefetch {
+                shared.tt.prefetch(tt_key_after(pos, m, self.hm_key));
+            }
             if !(tt_first && i == 0) && scores[i] >= ABOVE_QUIETS {
                 above_left -= 1;
             }
@@ -2151,6 +2180,7 @@ impl Searcher {
             // push_move's bookkeeping then overlaps the memory fetch.
             let mut child = pos.clone();
             child.make(m);
+            debug_assert!(child.ep != NO_SQ as u8 || tt_key_after(pos, m, self.hm_key) == tt_key(&child, self.hm_key));
             shared.tt.prefetch(tt_key(&child, self.hm_key));
             self.push_move(pos, &child, m, ply + 1);
             self.prefetch_corr(&child, ply + 1);
@@ -2398,6 +2428,9 @@ impl Searcher {
         let mut searched = 0;
         for i in 0..list.len() {
             let m = pick(&mut list, &mut scores, i);
+            if self.early_tt_prefetch {
+                shared.tt.prefetch(tt_key_after(pos, m, self.hm_key));
+            }
             if !in_check {
                 // Move-count pruning: the best few captures settle it.
                 if get(P::QsMcp) > 0 && searched >= get(P::QsMcp) && best_score > -MATE_BOUND {
@@ -2421,6 +2454,7 @@ impl Searcher {
             }
             let mut child = pos.clone();
             child.make(m);
+            debug_assert!(child.ep != NO_SQ as u8 || tt_key_after(pos, m, self.hm_key) == tt_key(&child, self.hm_key));
             shared.tt.prefetch(tt_key(&child, self.hm_key));
             self.push_move(pos, &child, m, ply + 1);
             self.prefetch_corr(&child, ply + 1);
