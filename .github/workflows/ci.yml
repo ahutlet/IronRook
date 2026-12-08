@@ -1,0 +1,87 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "src/**"
+      - "tests/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "build.rs"
+      - "bench.txt"
+      - ".github/workflows/ci.yml"
+  pull_request:
+    paths:
+      - "src/**"
+      - "tests/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "build.rs"
+      - "bench.txt"
+      - ".github/workflows/ci.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Clippy
+        run: cargo clippy --release --all-targets -- -D warnings
+
+      - name: Tests
+        run: cargo test --release
+
+      - name: Build
+        run: cargo build --release
+        env:
+          RUSTFLAGS: -C target-cpu=x86-64-v3
+
+      - name: Nets
+        run: gh release download nets --pattern '*.nnue' --dir nets
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      - name: Bench signatures (bench.txt)
+        run: |
+          fail=0
+          while read -r net want; do
+            case "$net" in ''|\#*) continue ;; esac
+            arg=""; [ "$net" != none ] && arg="EvalFile=nets/$net"
+            got=$(./target/release/ironrook bench $arg | tail -1 | cut -d' ' -f1)
+            echo "$net: $got nodes (bench.txt: $want)"
+            [ "$got" = "$want" ] || fail=1
+          done < bench.txt
+          [ $fail = 0 ] || { echo "::error::bench differs from bench.txt"; exit 1; }
+
+      - name: Smoke match (legal moves, no crashes)
+        run: |
+          ./target/release/ironrook genbook out=book.epd count=100
+          ./target/release/ironrook-match a=./target/release/ironrook b=./target/release/ironrook \
+            a.EvalFile=nets/TG1-1024.nnue b.EvalFile=nets/BG1-1024s.nnue name_a=threats name_b=plain \
+            book=book.epd nodes=2000 games=100 concurrency=4 | tee match.txt
+          grep -q '^final:' match.txt
+          if grep -E 'illegal move|no move \(timeout or crash\)' match.txt; then exit 1; fi
+
+      - name: Threat-net accumulators (verify-acc)
+        run: |
+          cargo build --release --features verify-acc
+          ./target-verify/release/ironrook bench EvalFile=nets/TG1-1024.nnue | tee verify.txt
+          grep -q 'evaluations matched a full rebuild' verify.txt
+        env:
+          CARGO_TARGET_DIR: target-verify
+          RUSTFLAGS: -C target-cpu=x86-64-v3

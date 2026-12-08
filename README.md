@@ -26,6 +26,10 @@ IRONROOK_NET=path/to/net.nnue RUSTFLAGS="-C target-cpu=native" cargo build --rel
 cargo test --release                   # perft, SEE, search, NNUE, data format
 ```
 
+Prebuilt binaries for Linux, macOS and Windows, with the current net built in,
+are on the [releases page](https://github.com/ahutlet/ironrook/releases); the
+nets themselves are on the [`nets` release](https://github.com/ahutlet/ironrook/releases/tag/nets).
+
 Without a built-in net the engine falls back to a small hand-written
 evaluation until `setoption name EvalFile value <file>` loads one. Hot loops
 have AVX-512, AVX2 and NEON versions; `target-cpu=native` picks the right one
@@ -121,6 +125,12 @@ Because of that, everything else is kept strict:
 - [bullet](https://github.com/jw1912/bullet) (MIT): the trainer under `bullet/`.
 - Ronald de Man's Syzygy tablebases: `src/tb.rs` reads the published format.
 - [lichess-bot](https://github.com/lichess-bot-devs/lichess-bot) and Lichess.
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md): how a change shows it is better (the
+bench signature for speed, SPRTs for play), and the project's rules on data
+and other engines' code.
 
 ## Licence
 

@@ -1,0 +1,81 @@
+name: Release
+
+# Push a tag vX.Y.Z: builds the engine with the current net built in for
+# Linux (static; AVX2 and AVX-512), macOS (Apple silicon) and Windows, and
+# attaches the binaries and the net to a draft release of that tag. Write the
+# notes, then publish the draft.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to build"
+        required: true
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  NET: TG1-1024.nnue
+  BENCH: "787997"
+  TAG: ${{ github.event.inputs.tag || github.ref_name }}
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  draft:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - name: Draft release with the net
+        run: |
+          gh release download nets --pattern "$NET" --dir nets
+          gh release view "$TAG" > /dev/null 2>&1 || gh release create "$TAG" --draft --verify-tag \
+            --title "IronRook $TAG" --notes "Binaries have the net $NET built in (bench $BENCH)."
+          gh release upload "$TAG" "nets/$NET" --clobber
+
+  build:
+    needs: draft
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-musl, cpu: x86-64-v3, name: linux-x86-64-avx2, run: true }
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-musl, cpu: "x86-64-v4 -C target-feature=+avx512vnni", name: linux-x86-64-avx512, run: false }
+          - { os: macos-14, target: aarch64-apple-darwin, cpu: apple-m1, name: macos-arm64, run: true }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, cpu: x86-64-v3, name: windows-x86-64-avx2, run: true }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Net
+        shell: bash
+        run: gh release download nets --pattern "$NET" --dir nets
+      - name: Build
+        shell: bash
+        run: cargo build --release --target ${{ matrix.target }} --bin ironrook
+        env:
+          IRONROOK_NET: nets/${{ env.NET }}
+          RUSTFLAGS: -C target-cpu=${{ matrix.cpu }}
+      - name: Bench signature
+        if: matrix.run
+        shell: bash
+        run: |
+          got=$(./target/${{ matrix.target }}/release/ironrook bench | tail -1 | cut -d' ' -f1)
+          echo "bench: $got nodes (expected $BENCH)"
+          [ "$got" = "$BENCH" ]
+      - name: Upload
+        shell: bash
+        run: |
+          ext=""; [ "${{ runner.os }}" = Windows ] && ext=.exe
+          out="ironrook-$TAG-${{ matrix.name }}$ext"
+          cp "target/${{ matrix.target }}/release/ironrook$ext" "$out"
+          gh release upload "$TAG" "$out" --clobber

@@ -1,0 +1,9 @@
+# Bench node counts: `ironrook bench [EvalFile=<net>]`, checked by CI on
+# every push. The same on every machine; a change that only claims to be
+# faster must leave all three unchanged. A change in play updates them in the
+# same commit (and says so in its message). Nets come from the "nets" release.
+#
+# net             nodes
+none              1009927
+BG1-1024s.nnue    683616
+TG1-1024.nnue     787997

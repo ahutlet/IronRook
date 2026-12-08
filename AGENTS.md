@@ -17,8 +17,8 @@ IRONROOK_NET=nets/X.nnue RUSTFLAGS="-C target-cpu=native" cargo build --release 
 cargo test --release                         # unit tests + tests/perft.rs
 cargo test --release perft_fast              # one test, by name filter
 cargo test --release -- --ignored            # deep perft
-cargo clippy --release                       # not yet warning-free (style lints only)
-./target/release/ironrook bench [depth]    # "<nodes> nodes <nps> nps"
+cargo clippy --release --all-targets -- -D warnings   # as CI runs it
+./target/release/ironrook bench [depth] [EvalFile=<net>]   # "<nodes> nodes <nps> nps"; see bench.txt
 cargo build --release --features verify-acc  # checks every lazy threat-net accumulator against a full rebuild
 ```
 
@@ -50,10 +50,12 @@ with `ls runs/X | sort -t- -k3 -n | tail -1`.
 ## Rules that are easy to break
 
 - **The bench node count is the engine's behaviour signature.** It is the
-  same on every machine and changes only when search or evaluation changes. A
-  speed-only change must leave it unchanged with a plain net *and* a threat
-  net (the two take different accumulator paths); compare medians of several
-  pinned runs for the speed itself.
+  same on every machine and changes only when search or evaluation changes.
+  `bench.txt` holds the expected counts with no net, the plain net and the
+  threat net (`ironrook bench EvalFile=<net>`); CI checks them on every
+  push. A speed-only change must leave all three unchanged; a change in play
+  updates `bench.txt` in the same commit. Compare medians of several pinned
+  runs for the speed itself.
 - **New search ideas go in behind a switch in src/params.rs, default off**,
   and are turned on only after an SPRT win. Every parameter is a UCI option,
   so tests and SPSA (`tools/spsa.py`) use one binary.
@@ -66,6 +68,22 @@ with `ls runs/X | sort -t- -k3 -n | tail -1`.
   parts bit-exact (`checknet`), float parts summed in a fixed order without
   fused multiply-add. Changing the net format means changing
   `train/from_bullet.py` and `src/nnue.rs` together.
+
+## CI and releases
+
+- `.github/workflows/ci.yml` runs on pushes that touch code: clippy with
+  warnings as errors, the tests, the bench signatures in `bench.txt`, a
+  100-game smoke match between the threat and plain nets (any illegal move or
+  crash fails it), and a `verify-acc` bench with the threat net. Nets come
+  from the `nets` release; a new net is added there (and to `bench.txt`)
+  before anything depends on it.
+- Releases: push a tag `vX.Y.Z`. `.github/workflows/release.yml` builds Linux
+  (static, AVX2 and AVX-512), macOS (Apple silicon) and Windows binaries with
+  the current net built in (`NET` and `BENCH` in the workflow), checks their
+  bench, and attaches them and the net to a draft release; write its notes
+  (what changed, with Elo), then publish it.
+- No datagen, SPRTs or other bulk compute on GitHub's runners: they are for
+  building and checking the project.
 
 ## Commits
 
