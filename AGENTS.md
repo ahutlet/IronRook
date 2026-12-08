@@ -67,6 +67,16 @@ with `ls runs/X | sort -t- -k3 -n | tail -1`.
   fused multiply-add. Changing the net format means changing
   `train/from_bullet.py` and `src/nnue.rs` together.
 
+## Commits
+
+- Subject `Area: what changed (measured effect)`, e.g. `Search: prefetch the
+  hash entry when a move is picked (+2.9% nodes/s)`; a short body when the
+  change needs more explaining.
+- Put the evidence in the message: Elo with its error bars for a change in
+  play, the new bench node count when it changes.
+- No trailers (Co-authored-by, Signed-off-by, "generated with" notes): how
+  the project uses tools, AI included, is described once, in the README.
+
 ## Architecture
 
 **Board and moves.** `Position` (src/position.rs) is bitboards plus a mailbox
