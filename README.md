@@ -58,7 +58,8 @@ too (`src/params.rs`), so one binary serves for tests and tuning.
 
 Self-play data generation, unpacking, training, export and the checks that
 the engine evaluates a net exactly as the trainer does are in
-[docs/TRAINING.md](docs/TRAINING.md). Matches, SPRTs, the bench signature and
+[docs/TRAINING.md](docs/TRAINING.md). The self-play data itself, its formats
+and how to read or convert it: [docs/DATA.md](docs/DATA.md). Matches, SPRTs, the bench signature and
 SPSA tuning are in [docs/TESTING.md](docs/TESTING.md). The architecture in
 more depth, and the rules the project works by, are in
 [AGENTS.md](AGENTS.md).

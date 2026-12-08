@@ -21,6 +21,9 @@ training records directly), appended to; `touch data/gen1.games.stop` ends it
 cleanly. The net comes from `net=` or is built into the binary
 (`IRONROOK_NET` at build time).
 
+The project's self-play data is kept per generation on Hugging Face; its
+layout and formats are in [DATA.md](DATA.md).
+
 ## 2. Training records
 
 ```sh
