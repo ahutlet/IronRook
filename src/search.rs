@@ -992,7 +992,7 @@ impl Searcher {
         self.killers = [[Move::NULL; 2]; MAX_PLY + 2];
     }
 
-    fn set_time(&mut self, limits: &Limits) {
+    fn set_time(&mut self, limits: &Limits, fullmove: u32) {
         self.soft_ms = u64::MAX;
         self.hard_ms = u64::MAX;
         self.node_limit = limits.nodes.unwrap_or(u64::MAX);
@@ -1013,16 +1013,17 @@ impl Searcher {
             // half the increment (Lichess lag eats part of it), so the clock
             // settles around 15-20 s in 1+1 instead of ~5 s.
             let reserve = get(P::TmReserve) != 0 && limits.inc > 0;
+            let sudden = limits.inc == 0 && limits.movestogo.is_none();
             let mtg = limits
                 .movestogo
                 .unwrap_or(if limits.inc == 0 {
-                    get(P::TmMtgNoInc) as u64
+                    get(P::TmMtgNoInc) as u64 + u64::from(fullmove.saturating_sub(1)) * get(P::TmSdGrow) as u64 / 100
                 } else if reserve {
                     30
                 } else {
                     get(P::TmMtgInc) as u64
                 })
-                .clamp(1, 50);
+                .clamp(1, if sudden && get(P::TmSdGrow) != 0 { 100 } else { 50 });
             let base = if get(P::TmLag) != 0 {
                 // The overhead (network lag on Lichess) is paid on every move,
                 // not once: plan with the clock left after paying it for each
@@ -1039,6 +1040,9 @@ impl Searcher {
                 (base * get(P::TmHardMult) as u64 / 100).min(avail * get(P::TmHardMaxPct) as u64 / 100)
             }
             .max(1);
+            if sudden && get(P::TmSdHardPct) != 0 {
+                self.hard_ms = self.hard_ms.min(base * get(P::TmSdHardPct) as u64 / 100).max(1);
+            }
             self.soft_ms = (base * get(P::TmSoftPct) as u64 / 100).min(self.hard_ms);
         }
     }
@@ -1136,7 +1140,7 @@ impl Searcher {
                 *r = lmr_formula(d as i32, m);
             }
         }
-        self.set_time(limits);
+        self.set_time(limits, u32::from(pos.fullmove));
         self.nodes = 0;
         self.synced_nodes = 0;
         self.root_nodes.fill(0);

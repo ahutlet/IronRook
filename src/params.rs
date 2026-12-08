@@ -212,6 +212,13 @@ params! {
     // Without increment, plan over 30 moves to go (was 40): +13.2 [+4.9, +21.6]
     // at 30+0 (a scaled 5+0, the Dec 10 match), 1706 games; 50 lost 15.3.
     TmMtgNoInc = "TmMovesToGo", 30, 20, 60;
+    // Without an increment (2026-12-08: 15 of 83 such games on Lichess lost on
+    // time, all but one after move 55): cap a move's hard limit at this % of
+    // its planned time (0 = off: half the clock, TmHardClock), and let the
+    // horizon grow with the game, TmMovesToGo + this % of the moves played
+    // (0 = off), so long games stop draining the clock.
+    TmSdHardPct = "TmSdHardPct", 0, 0, 2000;
+    TmSdGrow = "TmSdGrow", 0, 0, 200;
     TmIncPct = "TmIncPct", 75, 40, 100;
     // Pruning and extension depths.
     RfpDepth = "RfpDepth", 2, 1, 14;
