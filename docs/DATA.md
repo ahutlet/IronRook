@@ -3,7 +3,8 @@
 All of IronRook's training data is its own self-play: no human games, no
 other engine's games or evaluations. The data lives in a Hugging Face dataset,
 [alexhutlet/ironrook-data](https://huggingface.co/datasets/alexhutlet/ironrook-data),
-one folder per generation.
+one folder per generation, under the
+[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) licence (the engine's code is AGPL-3.0).
 
 ## Layout
 
