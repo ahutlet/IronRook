@@ -1,98 +1,105 @@
 # IronRook
 
-A chess engine built for strength: bitboards, alpha-beta search, and an NNUE
-evaluation trained only on its own self-play. The stronger sibling of
-SuperDalix (`monorepo/games/chess/engine`), which plays like a person;
-IronRook just tries to win. Rust, no dependencies; the trainer is PyTorch.
+A UCI chess engine in Rust: bitboards, alpha-beta search and an NNUE
+evaluation trained only on its own self-play games. It plays on Lichess as
+[HyperDalix](https://lichess.org/@/HyperDalix) (December 2026: bullet ~2900,
+blitz ~2800, rapid ~2850).
+
+No dependencies in the engine; nets are trained with
+[bullet](https://github.com/jw1912/bullet) through a small wrapper in
+`bullet/`.
+
+## Building
 
 ```sh
-cargo test --release                              # perft, SEE, search, NNUE, data format
-cargo test --release -- --ignored                 # deep perft (~600M leaves, seconds)
 RUSTFLAGS="-C target-cpu=native" cargo build --release
-./target/release/ironrook                       # UCI (options: Hash, Threads, Move Overhead, Ponder, EvalFile)
-./target/release/ironrook bench                 # "<nodes> nodes <nps> nps"
-IRONROOK_NET=nets/best.nnue cargo build --release                   # network built into the binary
-RUSTFLAGS="-C target-cpu=x86-64-v3" cargo build --release --target x86_64-unknown-linux-musl   # home server
+IRONROOK_NET=path/to/net.nnue RUSTFLAGS="-C target-cpu=native" cargo build --release   # net built into the binary
+./target/release/ironrook            # UCI
+./target/release/ironrook bench      # "<nodes> nodes <nps> nps"
+cargo test --release                   # perft, SEE, search, NNUE, data format
 ```
 
-The bench node count is the engine's signature: it is identical on every
-machine and changes only when search or evaluation behaviour changes.
+Without a built-in net the engine falls back to a small hand-written
+evaluation until `setoption name EvalFile value <file>` loads one. Hot loops
+have AVX-512, AVX2 and NEON versions; `target-cpu=native` picks the right one
+(on x86 with BMI2, slider attacks use `pext`).
 
-## The loop: generate, train, test
+The bench node count is the engine's signature: identical on every machine,
+it changes only when search or evaluation behaviour changes.
 
-```sh
-# 1. Self-play data: 32-byte records (src/data.rs), appended; touch <out>.stop to finish cleanly
-ironrook datagen out=data/gen1.bin threads=10 nodes=5000 net=nets/netA.nnue positions=50000000
-ironrook datastats data/gen1.bin
+## UCI options
 
-# 2. Train on the Mac's GPU (MPS; CUDA or CPU elsewhere), several files at once
-python train/train.py data/gen0.bin data/gen1.bin --out runs/netB --hidden 256 --epochs 20
-ironrook checknet runs/netB/final.nnue runs/netB/net-020.nnue.check   # engine == trainer, exactly
+`Hash`, `Threads`, `Ponder`, `MultiPV`, `Move Overhead`, `EvalFile`,
+`SyzygyPath` (WDL tablebases, our own reader), `BookFile` (a book made by
+`ironrook makebook`), `UCI_ShowWDL`, `UCI_Opponent` with `OwnRating` /
+`Contempt` (rating-aware contempt). Every search parameter is a UCI option
+too (`src/params.rs`), so one binary serves for tests and tuning.
 
-# 3. Test: paired games from our own opening book, SPRT
-ironrook genbook out=books/random8.epd count=20000
-ironrook-match a=./new b=./old a.EvalFile=netB.nnue b.EvalFile=netA.nnue book=books/random8.epd \
-  tc=8+0.08 games=4000 concurrency=8 sprt=0,10 pgn=games.pgn
-```
+## Engine
 
-`ironrook-match` is our own runner: it checks every move with IronRook's move
-generator, enforces clocks, adjudicates clear results and stops an SPRT as
-soon as the log-likelihood ratio crosses ±2.94 (α = β = 0.05).
+- **Search** (`src/search.rs`): iterative deepening with aspiration windows,
+  PVS, a lock-free shared hash table, Lazy SMP; reverse futility, null move,
+  ProbCut, razoring, IIR, singular extensions with multi-cut, late-move
+  reductions and pruning, futility and SEE pruning; quiet (threat-indexed),
+  capture and continuation histories; pawn, non-pawn and continuation
+  correction histories; quiescence with its own futility and move-count
+  pruning; time management by best-move stability and node effort.
+- **Evaluation** (`src/nnue.rs`, `src/threats.rs`): 16 mirrored king buckets x
+  768 piece-square inputs, optionally with threat, pawn-pair and fifty-move
+  inputs, into a 1024-wide feature layer per side; clipped pairwise products
+  -> 16 -> 32 -> 1, eight material output buckets. Accumulators are updated
+  incrementally (with a refresh cache for king moves); for nets with threat
+  inputs, lazily, one combined accumulator per ply. The current net, TG1-1024,
+  uses threat inputs.
+- **Move generation** (`src/movegen.rs`): fully legal, with pin and check
+  masks; copy-make positions.
 
-The data lives in a private Hugging Face dataset as well (a backup, and a fast
-source for rented machines): `tools/hf_data.py push data/gen3.bin` compresses,
-uploads and verifies a file; `tools/hf_data.py pull gen3.bin` brings it back
-and checks its SHA-256. The token is read from `~/.hf.env`.
+## Data, training, testing
 
-`tools/remote_datagen.sh` runs self-play on any Linux x86-64 machine reachable
-by ssh (a rented many-core box, say): it builds a static binary with the
-network built in, starts datagen there in the compact games format, and
-`fetch` brings the file home size-checked (`ironrook unpack` turns it into
-training records).
-
-## Layout
-
-- `src/types.rs`: squares, pieces, the 16-bit move.
-- `src/attacks.rs`: leaper tables (compile time) and fancy magic bitboards (found at start-up).
-- `src/position.rs`: the board, FEN, Zobrist keys (incl. a pawn key), copy-make, check and pin detection.
-- `src/movegen.rs`: legal move generation with pin/check masks; perft.
-- `src/nnue.rs`: (768 → 256)×2 → 1 SCReLU network, int16, incremental accumulators, file format.
-- `src/eval.rs`: a plain hand-written evaluation, only to bootstrap the first self-play data.
-- `src/search.rs`: iterative deepening, aspiration windows, PVS, lock-free TT, quiescence;
-  reverse futility, null move, IIR, LMR, LMP, futility, history and SEE pruning; singular
-  extensions with multi-cut; butterfly, continuation and capture histories; pawn-structure
-  correction history; Lazy SMP; pondering; time use scaled by best-move stability.
-- `src/datagen.rs`, `src/data.rs`: self-play generation, the record format, `genbook`, `checknet`.
-- `src/bin/ironrook-match.rs`: the match / SPRT runner.
-- `train/ironrook.py` (numpy only: records, features, export, bit-exact integer eval), `train/train.py` (PyTorch).
-- `lichess/`: the Lichess bot (lichess-bot in Docker on the home server; see below).
-- `tools/`: deploy, gauntlet, SPSA tuning, Lichess game lists and reviews, the Hugging Face data tool.
+Self-play data generation, unpacking, training, export and the checks that
+the engine evaluates a net exactly as the trainer does are in
+[docs/TRAINING.md](docs/TRAINING.md). Matches, SPRTs, the bench signature and
+SPSA tuning are in [docs/TESTING.md](docs/TESTING.md). The architecture in
+more depth, and the rules the project works by, are in
+[AGENTS.md](AGENTS.md).
 
 ## Lichess
 
-Needs a new Lichess account upgraded to BOT (irreversible), its token in
-`~/.ironrook.env` on the home server (`LICHESS_BOT_TOKEN=...`, chmod 600), and
-an engine binary with the network built in. Then on the server:
+`lichess/` runs the engine as a Lichess bot through
+[lichess-bot](https://github.com/lichess-bot-devs/lichess-bot) (Docker or
+directly): `lichess/make_config.py` writes its configuration,
+`lichess/ironrook.sh` starts it. A bot account is a new Lichess account
+upgraded to BOT (irreversible); its token stays outside the repository.
 
-```sh
-./lichess/ironrook.sh ~/lichess-bot ~/ironrook/ironrook 1 5   # 1 game at a time, 5 threads
-```
+## How this was built
 
-The config (`lichess/make_config.py`) aims at bullet (1+0, 1+1, 2+1) and some
-blitz, rated, uses Lichess's 7-piece tablebases in endgames (`--no-egtb` turns
-that off), and finishes games in progress before quitting.
+IronRook is written with AI coding agents: mostly Anthropic's Claude
+(Claude Code), and OpenAI's Codex for some audits and experiments. I direct
+the work: what to try, how to test it, which results count and what ships.
+The agents write most of the code, tools and documentation and run the
+experiments.
 
-## Speed (bench, 1 December 2026)
+Because of that, everything else is kept strict:
 
-| Machine | 1 thread | All cores |
-|---|---|---|
-| Laptop, i5-1135G7 | 2.4 M nps | (light work only) |
-| Mac mini M4 | 3.8 M nps (P-core); ~20% less with NNUE-256 | 24 M nps (10 processes) |
-| Home server, i5-8500T | 1.7 M nps | 9.1 M nps (6 processes) |
+- Every playing change is decided by games: an SPRT win for anything that
+  changes how the engine plays, an unchanged bench node count for anything
+  that only claims to be faster.
+- Every network is trained only on IronRook's own self-play games. No
+  other engine's games, evaluations or nets.
+- Ideas come from many engines and their authors' write-ups; the code is
+  this project's own. A few experimental switches (`RfpSf`, `NmpSf`,
+  `CorrSf`, off by default) reproduce Stockfish's published pruning and
+  correction-history formulas, with its constants, so the two can be compared
+  inside one search.
 
-Self-play on the Mac: ~2,300 positions/s on 10 threads (~200M a day).
-Training on its GPU: ~650,000 positions/s.
+## Credits
 
-## License
+- [Stockfish](https://github.com/official-stockfish/Stockfish): the threat
+  input set, the layered net shape and many search ideas.
+- [bullet](https://github.com/jw1912/bullet) (MIT): the trainer under `bullet/`.
+- Ronald de Man's Syzygy tablebases: `src/tb.rs` reads the published format.
+- [lichess-bot](https://github.com/lichess-bot-devs/lichess-bot) and Lichess.
 
-Proprietary, all rights reserved: see [LICENSE](LICENSE).
+## Licence
+
+GNU Affero General Public License v3.0 or later: see [LICENSE](LICENSE).

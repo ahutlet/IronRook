@@ -707,9 +707,9 @@ pub fn tbprobe_cmd(dirs: &str, file: Option<&str>) {
 mod tests {
     use super::*;
 
-    /// Needs the 3-4-5 WDL files: `IRONROOK_SYZYGY=<dir> cargo test tb_`. The full
-    /// check (24,750 positions, en passant included, against python-chess's
-    /// reader) is in docs/RESULTS.md; these are a few hand-checked ones.
+    /// Needs the 3-4-5 WDL files: `IRONROOK_SYZYGY=<dir> cargo test tb_`. The
+    /// reader was checked against python-chess's on 24,750 positions (en
+    /// passant included); these are a few hand-checked ones.
     #[test]
     fn tb_known_positions() {
         let Ok(dir) = std::env::var("IRONROOK_SYZYGY") else { return };

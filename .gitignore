@@ -11,3 +11,6 @@ target-*/
 *.nnue
 *.nnue.check
 __pycache__/
+
+# Notes, logs and tools kept out of the public repository
+/private/

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Rough absolute strength: IronRook against Stockfish's strength-limited
-# levels (UCI_Elo, anchored to CCRL by Stockfish's authors). Run on the Mac:
+# levels (UCI_Elo, anchored to CCRL by Stockfish's authors). Run as:
 #
 #   tools/gauntlet.sh <engine> <net> [games per level] [concurrency] [levels...]
 #   tools/gauntlet.sh ./bin/ironrook-dev3 nets/netB0.nnue 100 8 2400 2700 3000

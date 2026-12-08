@@ -1,0 +1,115 @@
+# AGENTS.md
+
+Guidance for coding agents working in this repository (Claude Code reads it
+through CLAUDE.md).
+
+IronRook is a UCI chess engine in Rust (no dependencies): bitboards,
+alpha-beta search and an NNUE evaluation trained only on the engine's own
+self-play. Nets are trained with a thin wrapper around the bullet trainer
+(`bullet/`), exported by `train/from_bullet.py`, and every change is judged by
+games played with our own runner, `ironrook-match`.
+
+## Commands
+
+```sh
+RUSTFLAGS="-C target-cpu=native" cargo build --release
+IRONROOK_NET=nets/X.nnue RUSTFLAGS="-C target-cpu=native" cargo build --release   # net built in (build.rs)
+cargo test --release                         # unit tests + tests/perft.rs
+cargo test --release perft_fast              # one test, by name filter
+cargo test --release -- --ignored            # deep perft
+cargo clippy --release                       # not yet warning-free (style lints only)
+./target/release/ironrook bench [depth]    # "<nodes> nodes <nps> nps"
+cargo build --release --features verify-acc  # checks every lazy threat-net accumulator against a full rebuild
+```
+
+Subcommands of the `ironrook` binary (src/main.rs): `bench`, `datagen`,
+`unpack`, `unpackall`, `datastats`, `checknet`, `xcheck`, `evalbench`,
+`genbook`, `makebook`, `tbprobe`; anything else starts UCI.
+
+Matches and SPRTs (src/bin/ironrook-match.rs; options per side as `a.<UciOption>=v`):
+
+```sh
+ironrook-match a=./new b=./old a.EvalFile=new.nnue b.EvalFile=old.nnue book=books/natural8.epd \
+  tc=10+0.1 games=20000 concurrency=8 sprt=0,5 pgn=games.pgn     # or nodes=20000 instead of tc
+```
+
+Training and export:
+
+```sh
+cd bullet && cargo run --release --features metal -- data=../data/g1 hidden=1024 superbatches=150 out=../runs/X   # plain net
+cd bullet && cargo run --release --features metal --bin threats -- data=... hidden=1024 x=threats,pairs,hm out=...  # threat net
+# fine-tune: resume=<checkpoint dir> lr=... final_lr=...; 8-bit piece-square rows: ft8=1
+python3 train/from_bullet.py <checkpoint dir> nets/X.nnue [--x threats,pairs,hm] [--ft8] --raw <bullet log>
+ironrook checknet nets/X.nnue nets/X.nnue.check            # plain nets: engine == trainer, exactly
+ironrook xcheck <checkpoint dir> nets/X.nnue <val records> # threat nets: engine vs float checkpoint
+```
+
+Checkpoint directories sort as text (`-100` before `-20`): find the last one
+with `ls runs/X | sort -t- -k3 -n | tail -1`.
+
+## Rules that are easy to break
+
+- **The bench node count is the engine's behaviour signature.** It is the
+  same on every machine and changes only when search or evaluation changes. A
+  speed-only change must leave it unchanged with a plain net *and* a threat
+  net (the two take different accumulator paths); compare medians of several
+  pinned runs for the speed itself.
+- **New search ideas go in behind a switch in src/params.rs, default off**,
+  and are turned on only after an SPRT win. Every parameter is a UCI option,
+  so tests and SPSA (`tools/spsa.py`) use one binary.
+- **Nets come only from IronRook's own self-play.** Data from other engines
+  may be used for a clearly labelled diagnostic, never for a net that is
+  shipped or used for data generation.
+- **Other engines (Stockfish and others are GPL): ideas only.** The code here
+  is our own; credit ideas taken.
+- The engine's evaluation of an exported net must match the trainer: integer
+  parts bit-exact (`checknet`), float parts summed in a fixed order without
+  fused multiply-add. Changing the net format means changing
+  `train/from_bullet.py` and `src/nnue.rs` together.
+
+## Architecture
+
+**Board and moves.** `Position` (src/position.rs) is bitboards plus a mailbox
+and is *copied* to make a move (`child = pos.clone(); child.make(m)`); there
+is no unmake. Zobrist keys include separate pawn, minor-piece and non-pawn
+keys used by correction history. Move generation (src/movegen.rs) is fully
+legal, with pin and check masks. Sliders use magic bitboards, or pext tables
+on BMI2 builds (src/attacks.rs).
+
+**Search** (src/search.rs) is one `Searcher` per thread sharing a lock-free
+transposition table (src/tt.rs) and a stop flag (Lazy SMP). `negamax` /
+`qsearch` follow the usual modern scheme (aspiration windows, PVS, RFP, null
+move, ProbCut, IIR, singular extensions, LMR / LMP / futility / SEE pruning,
+butterfly, continuation, pawn and capture histories, correction histories).
+Each child is made as `clone` + `make`, then `push_move` does its bookkeeping
+(accumulator work, continuation-history keys); the call sites prefetch the
+child's hash and correction-history entries around it (with threat nets, as
+soon as the move is picked). Parameters are read with `get(P::Name)`, relaxed atomic
+loads of the values in src/params.rs.
+
+**Evaluation** (src/nnue.rs, src/threats.rs). Net files have versions 1 to 5:
+version 4 is the layered net (16 mirrored king buckets x 768 inputs -> H,
+clipped pairwise products -> 16 -> 32 -> 1, 8 material output buckets);
+version 5 adds extra input sets (threats, pawn pairs, fifty-move buckets),
+with flag bits saying which. The two kinds take different accumulator paths:
+
+- *Plain nets:* each ply's accumulator is updated eagerly in `push_move` from
+  the parent's (`NnueStack::ensure`); a king move that changes bucket or
+  mirror half rebuilds one side through a refresh cache ("Finny table").
+- *Nets with extra inputs:* one combined accumulator per ply and perspective,
+  computed lazily at evaluation. `push_move` only saves what the move needs
+  (`Before`, the dirty piece list); `NnueStack::ensure_c` walks back to the
+  nearest computed ancestor with the same orientation and brings it forward
+  ply by ply. A move's threat changes are built from the saved board on first
+  use (`Records::of_saved`), turned into row numbers per perspective
+  (`c_rows`) and applied together with the piece-square rows in one pass
+  (`combined_update`). `--features verify-acc` checks all of this.
+
+Hot loops have AVX-512, AVX2 and NEON (aarch64) versions; nets of hidden
+size 256 / 512 / 768 / 1024 each get their own monomorphised code.
+
+**Data.** Self-play (src/datagen.rs) writes compact game files (`.games`: a
+start position, then a move and a score per ply); `unpack` / `unpackall`
+turn them into 32-byte training records (src/data.rs), dropping duplicate
+games and optionally relabelling results from Syzygy tablebases (src/tb.rs,
+our own WDL reader).

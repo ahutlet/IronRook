@@ -1,0 +1,75 @@
+# Data and training
+
+Every net IronRook plays with is trained only on its own self-play games.
+A generation of data comes from the current best net; the next net trains on
+it; the cycle repeats.
+
+## 1. Self-play
+
+```sh
+ironrook datagen out=data/gen1.games format=games threads=16 nodes=5000 hard_nodes=100000 positions=200000000 net=nets/best.nnue
+```
+
+Each thread plays games from short plausible random openings, searching a
+fixed number of nodes a move (`nodes` soft, `hard_nodes` hard), and records
+every position with the search's score and the move played. Games are
+adjudicated as wins or draws once the score stays decisive or near zero for
+a few plies (`win_score win_plies draw_ply draw_score draw_plies`). The output
+is a compact games file (`format=games`: a start position, then a move and a
+score per ply, about 5x smaller than records; without it, datagen writes
+training records directly), appended to; `touch data/gen1.games.stop` ends it
+cleanly. The net comes from `net=` or is built into the binary
+(`IRONROOK_NET` at build time).
+
+## 2. Training records
+
+```sh
+ironrook unpackall data/g1 200 tb=/path/to/syzygy data/*.games
+```
+
+`unpackall` turns many games files into one training set of 32-byte records
+(`src/data.rs`): duplicate games across all files are dropped, about 200 games
+per million go to `val.bin` (chosen by hash, so whole games), and with `tb=`
+every position the Syzygy tables cover gets their result instead of the
+played one. `ironrook datastats <file>` summarises a record file.
+
+## 3. Training with bullet
+
+```sh
+cd bullet
+cargo run --release --features metal -- data=../data/g1 hidden=1024 superbatches=150 out=../runs/N1           # plain net
+cargo run --release --features metal --bin threats -- data=../data/g1 hidden=1024 superbatches=150 \
+  x=threats,pairs,hm out=../runs/T1                                                                         # threat net
+```
+
+`--features cuda` or `rocm` on other GPUs. A superbatch is 100M positions
+sampled at random from the record files. The loss is the squared error of the
+sigmoid output against `(1 - wdl) * sigmoid(score / 400) + wdl * result`
+(`wdl` 0.25). Fine-tuning resumes from a checkpoint: `resume=<dir> lr=...
+final_lr=...`; `ft8=1` trains 8-bit piece-square weights. The threat trainer
+computes its inputs with the engine's own code, so the two cannot disagree.
+
+Checkpoint directories sort as text (`N1-100` lists before `N1-20`): the last
+one is `ls runs/N1 | sort -t- -k3 -n | tail -1`.
+
+## 4. Export and checks
+
+```sh
+python3 train/from_bullet.py runs/N1/N1-150 nets/N1.nnue --raw logs/bullet-N1.log           # plain
+python3 train/from_bullet.py runs/T1/T1-150 nets/T1.nnue --x threats,pairs,hm               # threat net
+ironrook checknet nets/N1.nnue nets/N1.nnue.check            # plain: engine == trainer, bit-exact
+ironrook xcheck runs/T1/T1-150 nets/T1.nnue data/g1/val.bin  # threat net: engine vs float weights
+```
+
+The exporter quantises the float weights into the engine's format (version 4:
+layered; version 5: 8-bit weights and extra inputs) and, for plain nets,
+compares bullet's own outputs with its integer evaluation. `checknet` then
+replays the same positions through the engine and must find 0 mismatches.
+For threat nets, `xcheck` compares the engine's evaluation with the float
+net over validation records, and a build with `--features verify-acc`
+checks every incrementally updated accumulator against a full rebuild during
+a search (`ironrook bench`).
+
+A new net is then tested against the current one: at fixed nodes first
+(evaluation quality alone), then at a time control, since nets with more
+inputs are slower per node. See [TESTING.md](TESTING.md).

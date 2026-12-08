@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build and (re)start IronRook as a Docker container on the home server.
+# Build and (re)start IronRook as a Docker container (lichess-bot).
 #
 #   ./ironrook.sh ~/lichess-bot path/to/ironrook [games] [threads]
 #
@@ -27,7 +27,7 @@ if [ ! -d "$BOT/.git" ]; then
 fi
 mkdir -p "$BOT/engines" "$BOT/game_records"
 cp "$ENGINE" "$BOT/engines/ironrook.new" && chmod +x "$BOT/engines/ironrook.new" && mv "$BOT/engines/ironrook.new" "$BOT/engines/ironrook"
-# Our opening book (tools/deploy.sh puts it at ~/ironrook/book.txt).
+# Our opening book, if one is installed next to this directory (../book.txt).
 if [ -s "$HERE/../book.txt" ]; then cp "$HERE/../book.txt" "$BOT/engines/book.txt"; fi
 cp "$HERE/make_config.py" "$BOT/"
 cp "$HERE/Dockerfile" "$BOT/Dockerfile"

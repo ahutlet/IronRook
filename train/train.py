@@ -1,4 +1,4 @@
-"""Trains an IronRook NNUE on self-play data (PyTorch: MPS on the Mac, CUDA, or CPU).
+"""Trains an IronRook NNUE on self-play data (PyTorch: MPS on Apple silicon, CUDA, or CPU).
 
     python train/train.py data/gen0.bin data/gen1.bin --out runs/net1 --hidden 256 --epochs 20
 
@@ -206,7 +206,7 @@ class Pool:
         """k positions in blocks of BLOCK consecutive records from random
         places: with data larger than RAM, single random records cost one
         disk read each (a 16 KB page for 32 bytes) and starved the GPU
-        (~30k reads/s on the Mac); blocks need 32x fewer reads, and a batch
+        (~30k reads/s on an Apple M4); blocks need 32x fewer reads, and a batch
         of 16384 still mixes 512 places across all the files."""
         b = self.BLOCK
         counts = rng.multinomial(max(1, k // b), self.p)
