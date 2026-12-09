@@ -522,6 +522,16 @@ pub struct Searcher {
     history: Box<[[[[[i32; 64]; 64]; 2]; 2]; 2]>,
     /// Squares the opponent attacks at each ply's node (for `ThreatHistory`).
     threat_bb: [u64; MAX_PLY + 2],
+    /// `threat_bb[ply]` is this visit's (the hash move can be searched first,
+    /// before it is computed).
+    threat_ok: [bool; MAX_PLY + 2],
+    /// The move that led to each ply (Move::NULL after a null move / at the root).
+    moves: [Move; MAX_PLY + 2],
+    /// Moves searched at each ply before the one being searched now.
+    move_count: [usize; MAX_PLY + 2],
+    /// Beta cutoffs in the move loops of each ply since the node two plies
+    /// up was entered (`CutoffCnt`).
+    cutoff_cnt: [u32; MAX_PLY + 3],
     /// Pawn-structure history: [pawn key % PAWN_HIST][piece][to].
     pawn_hist: Vec<i16>,
     /// Continuation history [previous piece-square][piece-square], flat.
@@ -935,6 +945,10 @@ impl Searcher {
             nn: Box::new(NnueStack::new()),
             history: Box::new([[[[[0; 64]; 64]; 2]; 2]; 2]),
             threat_bb: [0; MAX_PLY + 2],
+            threat_ok: [false; MAX_PLY + 2],
+            moves: [Move::NULL; MAX_PLY + 2],
+            move_count: [0; MAX_PLY + 2],
+            cutoff_cnt: [0; MAX_PLY + 3],
             pawn_hist: vec![0; PAWN_HIST * PIECE_SQ],
             cont: vec![0; PIECE_SQ * PIECE_SQ],
             capt: Box::new([[[0; 6]; 64]; 12]),
@@ -1154,6 +1168,7 @@ impl Searcher {
         self.killers = [[Move::NULL; 2]; MAX_PLY + 2];
         self.excluded = [Move::NULL; MAX_PLY + 2];
         self.cont_key[0] = NO_KEY;
+        self.moves[0] = Move::NULL;
         self.plies_from_null[0] = u16::MAX;
         self.net = crate::nnue::current();
         self.hm_key = self.net.as_ref().is_some_and(|n| n.x.hm);
@@ -1476,20 +1491,26 @@ impl Searcher {
         }
     }
 
+    /// The correction histories' adjustment to the raw eval (cp), before the fifty-move fade.
     #[inline]
-    fn corrected(&self, pos: &Position, raw: i32, ply: usize) -> i32 {
+    fn correction(&self, pos: &Position, ply: usize) -> i32 {
         let pawn = self.corr[Self::corr_index(pos)] as i32;
-        let v = if get(P::CorrSf) != 0 {
-            raw + self.csf_value(pos, ply)
+        if get(P::CorrSf) != 0 {
+            self.csf_value(pos, ply)
         } else if get(P::CorrNonPawn) != 0 {
             let np = (self.corr_np[Self::np_index(pos, WHITE)] as i32 + self.corr_np[Self::np_index(pos, BLACK)] as i32) / 2;
             // The last-two-moves table counts half as much as the others.
             let cont = self.cont_corr_index(ply).map_or(0, |i| self.corr_cont[i] as i32)
                 + self.cont_corr_index4(ply).map_or(0, |i| self.corr_cont[i] as i32);
-            raw + (get(P::CorrPawnW) * pawn + get(P::CorrNpW) * np + get(P::CorrContW) * cont) / (256 * CORR_GRAIN)
+            (get(P::CorrPawnW) * pawn + get(P::CorrNpW) * np + get(P::CorrContW) * cont) / (256 * CORR_GRAIN)
         } else {
-            raw + pawn / CORR_GRAIN
-        };
+            pawn / CORR_GRAIN
+        }
+    }
+
+    #[inline]
+    fn corrected(&self, pos: &Position, raw: i32, ply: usize) -> i32 {
+        let v = raw + self.correction(pos, ply);
         // Fade toward a draw as the fifty-move counter climbs.
         let v = if get(P::FiftyFade) != 0 { v * (200 - pos.halfmove.min(100) as i32) / 200 } else { v };
         v.clamp(-MATE_BOUND + 1, MATE_BOUND - 1)
@@ -1548,6 +1569,7 @@ impl Searcher {
             }
         }
         self.cont_key[ply] = if m.is_null() { NO_KEY } else { pos.board[m.from()] as usize * 64 + m.to() };
+        self.moves[ply] = m;
         self.plies_from_null[ply] = if m.is_null() { 0 } else { self.plies_from_null[ply - 1].saturating_add(1) };
     }
 
@@ -1590,11 +1612,23 @@ impl Searcher {
 
     fn update_quiet(&mut self, pos: &Position, m: Move, ply: usize, bonus: i32) {
         let key = pos.board[m.from()] as usize * 64 + m.to();
-        let tb = self.threat_bb[ply];
-        let (fi, ti) = ((tb >> m.from()) as usize & 1, (tb >> m.to()) as usize & 1);
-        gravity(&mut self.history[pos.stm][fi][ti][m.from()][m.to()], bonus);
-        if get(P::PawnHist) != 0 {
-            gravity16(&mut self.pawn_hist[(pos.pawn_hash as usize % PAWN_HIST) * PIECE_SQ + key], bonus);
+        self.update_quiet_at(pos.stm, m, key, ply, bonus, true, Some(pos.pawn_hash as usize));
+    }
+
+    /// The histories of quiet move `m` (continuation key `key`) played by
+    /// `stm` at the node on `ply`: its main history only when `main` (that
+    /// node's threat map is known), pawn history only with the node's pawn key.
+    #[allow(clippy::too_many_arguments)]
+    fn update_quiet_at(&mut self, stm: usize, m: Move, key: usize, ply: usize, bonus: i32, main: bool, pawn_hash: Option<usize>) {
+        if main {
+            let tb = self.threat_bb[ply];
+            let (fi, ti) = ((tb >> m.from()) as usize & 1, (tb >> m.to()) as usize & 1);
+            gravity(&mut self.history[stm][fi][ti][m.from()][m.to()], bonus);
+        }
+        if get(P::PawnHist) != 0
+            && let Some(ph) = pawn_hash
+        {
+            gravity16(&mut self.pawn_hist[(ph % PAWN_HIST) * PIECE_SQ + key], bonus);
         }
         if get(P::ContSum) != 0 {
             // Each table moves toward the bonus by how far the tables' sum is
@@ -1731,6 +1765,8 @@ impl Searcher {
         let in_check = pos.in_check();
         let excluded = self.excluded[ply];
         self.seldepth = self.seldepth.max(ply);
+        self.threat_ok[ply] = false;
+        self.cutoff_cnt[ply + 2] = 0;
 
         if !root {
             if pos.halfmove >= 100 {
@@ -2021,6 +2057,7 @@ impl Searcher {
                 return if in_check { -MATE + ply as i32 } else { self.draw_score(pos) };
             }
             self.threat_bb[ply] = if get(P::ThreatHist) != 0 { attacked_by(pos, pos.stm ^ 1) } else { 0 };
+            self.threat_ok[ply] = true;
         }
         // The hash move goes first, and is tried before the rest are scored:
         // it often cuts off on its own. (Same order as scoring everything.)
@@ -2071,6 +2108,7 @@ impl Searcher {
                 list.swap(0, j);
                 if !threats_known {
                     self.threat_bb[ply] = if get(P::ThreatHist) != 0 { attacked_by(pos, pos.stm ^ 1) } else { 0 };
+                    self.threat_ok[ply] = true;
                     threats_known = true;
                 }
             }
@@ -2184,6 +2222,7 @@ impl Searcher {
             self.push_move(pos, &child, m, ply + 1);
             self.prefetch_corr(&child, ply + 1);
             self.nodes += 1;
+            self.move_count[ply] = searched;
             let gives_check = child.in_check();
             if ext == 0 && gives_check && get(P::CheckExt) != 0 {
                 ext = 1;
@@ -2251,11 +2290,13 @@ impl Searcher {
                         self.update_pv(ply, m);
                     }
                     if score >= beta {
+                        self.cutoff_cnt[ply] += 1;
                         let bonus = stat_bonus(depth);
                         let malus = stat_malus(depth);
                         if !threats_known {
                             // The hash move cut off before the list was built.
                             self.threat_bb[ply] = if get(P::ThreatHist) != 0 { attacked_by(pos, pos.stm ^ 1) } else { 0 };
+                            self.threat_ok[ply] = true;
                         }
                         if is_quiet {
                             if self.killers[ply][0] != m {
