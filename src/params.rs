@@ -216,9 +216,10 @@ params! {
     // time, all but one after move 55): cap a move's hard limit at this % of
     // its planned time (0 = off: half the clock, TmHardClock), and let the
     // horizon grow with the game, TmMovesToGo + this % of the moves played
-    // (0 = off), so long games stop draining the clock.
-    TmSdHardPct = "TmSdHardPct", 0, 0, 2000;
-    TmSdGrow = "TmSdGrow", 0, 0, 200;
+    // (0 = off), so long games stop draining the clock. 400 / 50: +49.5
+    // [+31.9, +67.4] at 60+0 (old settings lost 87 of 438 games on time, these 0).
+    TmSdHardPct = "TmSdHardPct", 400, 0, 2000;
+    TmSdGrow = "TmSdGrow", 50, 0, 200;
     TmIncPct = "TmIncPct", 75, 40, 100;
     // Pruning and extension depths.
     RfpDepth = "RfpDepth", 2, 1, 14;
