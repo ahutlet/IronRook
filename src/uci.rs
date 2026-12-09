@@ -36,6 +36,7 @@ pub struct Engine {
     contempt_max: i32,
     multipv: usize,
     show_wdl: bool,
+    normalize_score: bool,
     /// Our own opening book (UCI option BookFile).
     book: Option<Arc<crate::book::Book>>,
 }
@@ -64,6 +65,7 @@ impl Engine {
             contempt_max: 30,
             multipv: 1,
             show_wdl: false,
+            normalize_score: false,
             book: None,
         }
     }
@@ -127,6 +129,7 @@ impl Engine {
             contempt,
             multipv: self.multipv,
             show_wdl: self.show_wdl,
+            normalize_score: self.normalize_score,
             ..Default::default()
         };
         let num = |i: usize| args.get(i + 1).and_then(|s| s.parse::<i64>().ok()).map(|v| v.max(0) as u64);
@@ -224,6 +227,7 @@ impl Engine {
             // tells the GUI it may ponder.
             "ponder" => {}
             "uci_showwdl" => self.show_wdl = value.trim().eq_ignore_ascii_case("true"),
+            "normalizescore" => self.normalize_score = value.trim().eq_ignore_ascii_case("true"),
             "multipv" => {
                 if let Ok(v) = value.parse::<usize>() {
                     self.multipv = v.clamp(1, 256);
@@ -305,6 +309,7 @@ impl Engine {
                 println!("option name Ponder type check default false");
                 println!("option name MultiPV type spin default 1 min 1 max 256");
                 println!("option name UCI_ShowWDL type check default false");
+                println!("option name NormalizeScore type check default false");
                 println!("option name Contempt type spin default 0 min -100 max 100");
                 println!("option name UCI_Opponent type string default <empty>");
                 println!("option name UCI_RatingAdv type spin default 0 min -10000 max 10000");

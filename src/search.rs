@@ -165,6 +165,8 @@ pub struct Limits {
     pub multipv: usize,
     /// Add win/draw/loss chances to info lines (UCI_ShowWDL).
     pub show_wdl: bool,
+    /// Print scores scaled so that +1.00 means a 50% chance to win (NormalizeScore).
+    pub normalize_score: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -732,28 +734,48 @@ pub fn format_score(s: i32) -> String {
     }
 }
 
-/// Win/draw/loss chances (per mille, side to move) for a score with `pieces`
-/// on the board. Fitted on our own self-play (2M gen3 positions: search
-/// score against the game's result): the score that wins half the time is
-/// ~1.5 pawns with a full board but ~5 pawns with 8 pieces or fewer.
-pub fn wdl(score: i32, pieces: u32) -> (u32, u32, u32) {
+/// The win/draw/loss model's parameters for `pieces` on the board: `a`, the
+/// score the side to move wins with half the time, and `b`, the slope.
+/// Fitted on our own self-play (2026-12-09: 18.8M gen14 positions, played and
+/// scored by TG13 at 5,000 nodes, search score against the game's result):
+/// the score that wins half the time is ~2.6 pawns of our units with a full
+/// board and ~4.4 with 8 pieces or fewer. (Previous fit, gen3: 1.5 and 5.1.)
+fn wdl_params(pieces: u32) -> (f64, f64) {
     const P: [f64; 5] = [5.0, 11.5, 17.5, 23.5, 29.5];
-    const A: [f64; 5] = [508.0, 319.0, 229.0, 180.0, 154.0];
-    const B: [f64; 5] = [121.0, 119.0, 149.0, 170.0, 176.0];
+    const A: [f64; 5] = [436.0, 370.0, 330.0, 304.0, 256.0];
+    const B: [f64; 5] = [106.0, 118.0, 134.0, 162.0, 172.0];
+    let p = (pieces as f64).clamp(P[0], P[4]);
+    let i = (0..4).find(|&i| p <= P[i + 1]).unwrap_or(3);
+    let t = (p - P[i]) / (P[i + 1] - P[i]);
+    (A[i] + t * (A[i + 1] - A[i]), B[i] + t * (B[i + 1] - B[i]))
+}
+
+/// Win/draw/loss chances (per mille, side to move) for a score with `pieces`
+/// on the board (`wdl_params`).
+pub fn wdl(score: i32, pieces: u32) -> (u32, u32, u32) {
     if score >= MATE_BOUND {
         return (1000, 0, 0);
     }
     if score <= -MATE_BOUND {
         return (0, 0, 1000);
     }
-    let p = (pieces as f64).clamp(P[0], P[4]);
-    let i = (0..4).find(|&i| p <= P[i + 1]).unwrap_or(3);
-    let t = (p - P[i]) / (P[i + 1] - P[i]);
-    let (a, b) = (A[i] + t * (A[i + 1] - A[i]), B[i] + t * (B[i + 1] - B[i]));
+    let (a, b) = wdl_params(pieces);
     let s = score as f64;
     let w = (1000.0 / (1.0 + ((a - s) / b).exp())).round() as u32;
     let l = (1000.0 / (1.0 + ((a + s) / b).exp())).round() as u32;
     (w, 1000 - w - l, l)
+}
+
+/// The score for an info line: with `normalize` (NormalizeScore), centipawns
+/// scaled as Stockfish's are, so that +1.00 means a 50% chance to win with
+/// this much material on the board (`wdl_params`); mates and tablebase
+/// results as `format_score`.
+fn info_score(s: i32, pos: &Position, normalize: bool) -> String {
+    if !normalize || s.abs() >= MATE_BOUND {
+        return format_score(s);
+    }
+    let (a, _) = wdl_params(pos.occ().count_ones());
+    format!("cp {}", (s as f64 * 100.0 / a).round() as i32)
 }
 
 /// " wdl W D L" for an info line when asked for (UCI_ShowWDL), else "".
@@ -1344,7 +1366,7 @@ impl Searcher {
                             "info depth {depth} seldepth {} multipv {} score {}{} nodes {total} nps {} hashfull {} time {ms} pv {}",
                             self.seldepth,
                             k + 1,
-                            format_score(*s),
+                            info_score(*s, pos, limits.normalize_score),
                             wdl_text(limits.show_wdl, *s, pos),
                             total * 1000 / ms.max(1),
                             shared.tt.hashfull(),
@@ -1362,7 +1384,7 @@ impl Searcher {
                 println!(
                     "info depth {depth} seldepth {} score {}{} nodes {total} nps {} hashfull {} time {ms} pv {}",
                     self.seldepth,
-                    format_score(score),
+                    info_score(score, pos, limits.normalize_score),
                     wdl_text(limits.show_wdl, score, pos),
                     total * 1000 / ms.max(1),
                     shared.tt.hashfull(),
