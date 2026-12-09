@@ -315,6 +315,9 @@ params! {
     AlphaRaiseRed = "AlphaRaiseRed", 1, 1, 3;
     AlphaRaiseMin = "AlphaRaiseMin", 2, 1, 8;
     AlphaRaiseMax = "AlphaRaiseMax", 12, 4, 30;
+    // QsTtStandPat: quiescence stands pat on the table's score instead of the
+    // static eval when its bound says it is the better estimate.
+    QsTtStandPat = "QsTtStandPat", 0, 0, 1;
 }
 
 #[inline(always)]

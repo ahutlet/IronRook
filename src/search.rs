@@ -2491,6 +2491,18 @@ impl Searcher {
             };
             static_eval = self.corrected(pos, raw_eval, ply);
             best_score = static_eval;
+            // QsTtStandPat: the table's score, when its bound says it is the better estimate.
+            if get(P::QsTtStandPat) != 0
+                && let Some(e) = tt
+            {
+                let s = score_from_tt(e.score, ply);
+                if e.bound != BOUND_NONE
+                    && s.abs() < MATE_BOUND
+                    && (e.bound == BOUND_EXACT || (e.bound == BOUND_LOWER && s > best_score) || (e.bound == BOUND_UPPER && s < best_score))
+                {
+                    best_score = s;
+                }
+            }
             if best_score >= beta {
                 return if get(P::QsFhAvg) != 0 && best_score.abs() < MATE_BOUND { (best_score + beta) / 2 } else { best_score };
             }
