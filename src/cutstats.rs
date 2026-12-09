@@ -1,7 +1,7 @@
 //! Measurement only (cargo feature `cutstats`): how often Stockfish-style
 //! reverse-futility cuts (`RfpSf`) are wrong. A sampled cut is re-searched at
-//! the same depth with a null window just below beta, with reverse futility
-//! off at that node; the cut was wrong when that search fails low. Counts are
+//! the same depth with a null window just below beta by the default engine
+//! (no RfpSf from that node down); the cut was wrong when that search fails low. Counts are
 //! kept per depth and per slack (how far the eval cleared the margin), and
 //! printed after `bench`. The re-searches change the tree, so node counts and
 //! speed of such a build mean nothing.

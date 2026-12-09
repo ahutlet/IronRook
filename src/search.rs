@@ -560,7 +560,7 @@ pub struct Searcher {
     reductions: [i32; MAX_PLY + 2],
     /// Each ply's node is on, or was once on, a principal variation (`TtPvProp`).
     pv_flag: [bool; MAX_PLY + 2],
-    /// `cutstats`: the ply whose verification search skips reverse futility.
+    /// `cutstats`: RfpSf is off from this ply down (a verification search).
     #[cfg(feature = "cutstats")]
     cs_skip: usize,
     /// piece * 64 + to of the move that led to each ply (NO_KEY after a null move / at the root).
@@ -1933,17 +1933,18 @@ impl Searcher {
             static_eval > self.evals[ply - 2]
         };
 
+        // cutstats: a verification search runs as the default engine (no RfpSf) from its node down.
         #[cfg(feature = "cutstats")]
-        let rfp_on = self.cs_skip != ply;
+        let sf_ok = ply < self.cs_skip;
         #[cfg(not(feature = "cutstats"))]
-        let rfp_on = true;
+        let sf_ok = true;
         if !pv_node && !in_check && excluded.is_null() {
             // Reverse futility: far enough above beta that nothing needs searching.
-            let sf_rfp = rfp_on
+            let sf_rfp = sf_ok
                 && get(P::RfpSf) != 0
                 && (get(P::RfpSfThreat) == 0 || eval < beta || Threats::of(pos).en_prise(pos) < get(P::RfpSfThreat) as u32);
             // The old reverse futility runs when RfpSf is off, and behind a slack-gated RfpSf.
-            let old_rfp = rfp_on && (!sf_rfp || get(P::RfpSfSlack) != 0);
+            let old_rfp = !sf_rfp || get(P::RfpSfSlack) != 0;
             if sf_rfp {
                 let tt_capture = !tt_move.is_null() && tt_move.is_noisy();
                 if !tt_pv
