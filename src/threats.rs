@@ -261,6 +261,66 @@ impl Layout {
         (na, ns)
     }
 
+    /// `rows_of` for both perspectives in one walk over the records (white
+    /// with square flip `fw`, black with `fb`). Counts returned as
+    /// (white added, white removed, black added, black removed).
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn rows_of2(
+        &self,
+        t: &Tables,
+        recs: &Records,
+        fw: u8,
+        fb: u8,
+        add: &mut [[u16; ROW_LIST]; 2],
+        sub: &mut [[u16; ROW_LIST]; 2],
+        mut seen: impl FnMut(u32),
+    ) -> [usize; 4] {
+        let lim = self.rows as u32;
+        let xs = [fw as u32 * FLIP_BITS, (fb as u32 * FLIP_BITS) | SWAP_BITS];
+        let mut n = [0usize; 4];
+        let (base, sq_base, empty) = (t.base.as_flattened().as_flattened(), t.sq_base.as_flattened(), t.empty.as_flattened());
+        for &r0 in recs.threats() {
+            let plus = r0 & ADD != 0;
+            for p in 0..2 {
+                let r = r0 ^ xs[p];
+                let i = (r & 0x3ff) as usize;
+                let to = (r >> 10) & 63;
+                let lt = ((r & 63) < to) as usize;
+                let row = base[((r >> 21) & 0x1fe) as usize | lt] as u32 + sq_base[i] as u32 + (empty[i] & ((1u64 << to) - 1)).count_ones();
+                let ok = row < lim;
+                // SAFETY: counts <= records seen <= MAX_RECORDS < ROW_LIST.
+                unsafe {
+                    *add[p].get_unchecked_mut(n[2 * p]) = row as u16;
+                    *sub[p].get_unchecked_mut(n[2 * p + 1]) = row as u16;
+                }
+                n[2 * p] += (ok & plus) as usize;
+                n[2 * p + 1] += (ok & !plus) as usize;
+                seen(if ok { row } else { 0 });
+            }
+        }
+        let pair_base = self.pair_base as u32;
+        for &r0 in recs.pairs() {
+            let plus = r0 & ADD != 0;
+            for p in 0..2 {
+                let r = r0 ^ xs[p];
+                let ia = t.pawn_sq[(r & 0x7f) as usize] as usize;
+                let ib = t.pawn_sq[((r >> 10) & 0x7f) as usize] as usize;
+                let row = pair_base + t.tri[ia.max(ib)] as u32 + ia.min(ib) as u32;
+                let ok = row < lim;
+                // SAFETY: as above.
+                unsafe {
+                    *add[p].get_unchecked_mut(n[2 * p]) = row as u16;
+                    *sub[p].get_unchecked_mut(n[2 * p + 1]) = row as u16;
+                }
+                n[2 * p] += (ok & plus) as usize;
+                n[2 * p + 1] += (ok & !plus) as usize;
+                seen(if ok { row } else { 0 });
+            }
+        }
+        n
+    }
+
     #[inline(always)]
     pub fn hm_row(&self, bucket: u8) -> u16 {
         self.hm_base + bucket as u16

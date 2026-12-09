@@ -292,6 +292,14 @@ struct NnueStack {
     psub: [u16; 2],
     pna: usize,
     pns: usize,
+    /// One step's rows for both perspectives at once (`forward_both`):
+    /// extra inputs added / removed and piece-square rows, per perspective.
+    xadd2: [[u16; crate::threats::ROW_LIST]; 2],
+    xsub2: [[u16; crate::threats::ROW_LIST]; 2],
+    xn2: [usize; 4],
+    padd2: [[u16; 2]; 2],
+    psub2: [[u16; 2]; 2],
+    pn2: [usize; 2],
 }
 
 /// Records to merge before a from-scratch rebuild is cheaper.
@@ -319,6 +327,12 @@ impl NnueStack {
             psub: [0; 2],
             pna: 0,
             pns: 0,
+            xadd2: [[0; crate::threats::ROW_LIST]; 2],
+            xsub2: [[0; crate::threats::ROW_LIST]; 2],
+            xn2: [0; 4],
+            padd2: [[0; 2]; 2],
+            psub2: [[0; 2]; 2],
+            pn2: [0; 2],
         }
     }
 
@@ -334,12 +348,27 @@ impl NnueStack {
         while t > 0 && self.null[t] && self.hm[t] == self.hm[t - 1] {
             t -= 1;
         }
+        // The common case: both perspectives go forward from the same computed
+        // ply, so each step's records are turned into rows in one walk.
+        let both = !self.xok[t][WHITE] && !self.xok[t][BLACK];
+        let mut anc = [None, None];
+        if both {
+            anc = [self.ancestor(net, t, WHITE), self.ancestor(net, t, BLACK)];
+            if let [Some(kw), Some(kb)] = anc
+                && kw == kb
+            {
+                self.forward_both(net, kw, t);
+                return t;
+            }
+        }
         for persp in [WHITE, BLACK] {
             if self.xok[t][persp] {
                 continue;
             }
             let o = self.ori[t][persp];
-            if let Some(k) = self.ancestor(net, t, persp) {
+            // Each side's ancestor is unaffected by the other side's work.
+            let a = if both { anc[persp] } else { self.ancestor(net, t, persp) };
+            if let Some(k) = a {
                 self.forward(net, persp, k, t);
                 continue;
             }
@@ -428,6 +457,66 @@ impl NnueStack {
             self.c_apply(net, persp, src, j);
             src = j;
         }
+    }
+
+    /// `forward` for both perspectives from the same computed ply `k`: one
+    /// walk over each step's records gives both perspectives' rows.
+    fn forward_both(&mut self, net: &Network, k: usize, t: usize) {
+        let (ow, ob) = (self.ori[t][WHITE], self.ori[t][BLACK]);
+        let mut src = k;
+        for j in k + 1..=t {
+            if self.null[j] && j < t && self.hm[j] == self.hm[src] {
+                continue;
+            }
+            self.c_rows2(net, ow, ob, src, j);
+            for persp in [WHITE, BLACK] {
+                let s = self.acc[src].v[persp].as_ptr();
+                let d = self.acc[j].v[persp].as_mut_ptr();
+                let (na, ns, pn) = (self.xn2[2 * persp], self.xn2[2 * persp + 1], self.pn2[persp]);
+                let (pa, ps) = (pn & 3, pn >> 2);
+                // SAFETY: two different plies' accumulators, MAX_HIDDEN lanes each.
+                unsafe {
+                    net.combined_update(s, d, &self.padd2[persp][..pa], &self.psub2[persp][..ps], &self.xadd2[persp][..na], &self.xsub2[persp][..ns]);
+                }
+                self.acc[j].orient[persp] = self.acc[src].orient[persp];
+                self.xok[j][persp] = true;
+            }
+            src = j;
+        }
+    }
+
+    /// `c_rows` (forward, `dst` = `src` + a later ply) for both perspectives.
+    fn c_rows2(&mut self, net: &Network, ow: Orient, ob: Orient, src: usize, dst: usize) {
+        let j = dst;
+        let t = &*crate::threats::TABLES;
+        let mut n = [0usize; 4];
+        let mut pn = [0usize; 2];
+        if !self.null[j] {
+            let recs = self.records(net, j) as *const Records;
+            // SAFETY: the records live in self.xrec, which nothing below touches.
+            n = net.x.rows_of2(t, unsafe { &*recs }, ow.flip, ob.flip, &mut self.xadd2, &mut self.xsub2, |r| net.prefetch_x_row(r));
+            let d = &self.dirty[j];
+            for (persp, o) in [(WHITE, ow), (BLACK, ob)] {
+                for k in 0..d.n_add as usize {
+                    self.padd2[persp][k] = crate::nnue::feature(o, persp, d.add[k].0, d.add[k].1 as usize) as u16;
+                }
+                for k in 0..d.n_sub as usize {
+                    self.psub2[persp][k] = crate::nnue::feature(o, persp, d.sub[k].0, d.sub[k].1 as usize) as u16;
+                }
+                pn[persp] = d.n_add as usize | (d.n_sub as usize) << 2;
+            }
+        }
+        if net.x.hm && self.hm[j] != self.hm[src] {
+            let (from, to) = (net.x.hm_row(self.hm[src]), net.x.hm_row(self.hm[j]));
+            for persp in [WHITE, BLACK] {
+                self.xsub2[persp][n[2 * persp + 1]] = from;
+                self.xadd2[persp][n[2 * persp]] = to;
+                n[2 * persp + 1] += 1;
+                n[2 * persp] += 1;
+            }
+        }
+        self.xn2 = n;
+        self.pn2 = pn;
     }
 
     /// Ply j's records, built on first use.
