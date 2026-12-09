@@ -2158,10 +2158,12 @@ impl Searcher {
                 if is_quiet {
                     // Margins from the depth this move would be searched to.
                     let pd = if get(P::LmrDepthPrune) != 0 { (depth - self.lmr(depth, searched)).max(0) } else { depth };
+                    // HistFut: futility from the LMR depth moved by history.
+                    let fd = if get(P::HistFut) != 0 { depth - self.lmr(depth, searched) + hist / get(P::HistFutDiv) } else { pd };
                     if !skip_quiets
                         && depth <= get(P::FutDepth)
                         && (searched >= lmp_limit
-                            || (!in_check && static_eval + get(P::FutBase) + get(P::FutMult) * pd <= alpha))
+                            || (!in_check && static_eval + get(P::FutBase) + get(P::FutMult) * fd <= alpha))
                     {
                         skip_quiets = true;
                         drop_quiets(pos, &mut list, &mut scores, i + 1);

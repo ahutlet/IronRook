@@ -297,6 +297,10 @@ params! {
     CutoffCnt = "CutoffCnt", 0, 0, 1;
     CutoffCntW = "CutoffCntW", 1024, 0, 3072;
     CutoffCntMin = "CutoffCntMin", 2, 0, 6;
+    // HistFut: quiet futility uses the LMR depth plus history / HistFutDiv
+    // (a move with good history is kept longer, a bad one dropped sooner).
+    HistFut = "HistFut", 0, 0, 1;
+    HistFutDiv = "HistFutDiv", 4096, 1024, 32768;
 }
 
 #[inline(always)]
