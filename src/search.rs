@@ -2236,15 +2236,20 @@ impl Searcher {
                 score = -self.negamax(&child, new_depth, ply + 1, -beta, -alpha, true, !pv_node && !cut_node, shared);
             } else {
                 let mut r = 0;
-                if depth >= 3 && searched > pv_node as usize && (is_quiet || scores[i] < 0) {
+                // NoisyLmr: good captures are reduced too.
+                let noisy_lmr = get(P::NoisyLmr) != 0 && !is_quiet && scores[i] >= 0 && !m.is_promo();
+                if depth >= 3 && searched > pv_node as usize && (is_quiet || scores[i] < 0 || noisy_lmr) {
                     r = self.lmr(depth, searched);
                     // Adjustments in 1/1024 ply, summed then truncated (each
                     // weight is 1024 by default: whole plies, as before).
                     let is_killer = is_quiet && (m == self.killers[ply][0] || m == self.killers[ply][1]);
-                    let frac = !pv_node as i32 * get(P::LmrNonPvW) - improving as i32 * get(P::LmrImprovingW)
+                    let mut frac = !pv_node as i32 * get(P::LmrNonPvW) - improving as i32 * get(P::LmrImprovingW)
                         - gives_check as i32 * get(P::LmrGivesCheckW)
                         - in_check as i32 * get(P::LmrInCheckW)
                         - is_killer as i32 * get(P::LmrKillerW);
+                    if noisy_lmr {
+                        frac -= get(P::NoisyLmrBase) + self.capture_score(pos, m) * 1024 / get(P::NoisyLmrHistDiv);
+                    }
                     r += frac / 1024;
                     r += cut_node as i32 * get(P::LmrCut);
                     r -= (tt_pv && !pv_node) as i32 * get(P::TtPv);

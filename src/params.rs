@@ -269,6 +269,13 @@ params! {
     CorrSfUpNp = "CorrSfUpNonPawn", 186, 0, 400;
     CorrSfUpCont = "CorrSfUpCont", 130, 0, 400;
     CorrSfUpCont4 = "CorrSfUpCont4", 70, 0, 400;
+    // Batch 10 (2026-12-09): from a feature-by-feature comparison with the
+    // searches of stronger engines; each off until an SPRT passes.
+    // NoisyLmr: late good captures are reduced too, NoisyLmrBase/1024 ply less
+    // than a quiet, less again with capture history (history / NoisyLmrHistDiv).
+    NoisyLmr = "NoisyLmr", 0, 0, 1;
+    NoisyLmrBase = "NoisyLmrBase", 1024, 0, 3072;
+    NoisyLmrHistDiv = "NoisyLmrHistDiv", 8192, 1024, 32768;
 }
 
 #[inline(always)]
