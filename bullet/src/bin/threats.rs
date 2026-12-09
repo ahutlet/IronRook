@@ -13,7 +13,7 @@
 //!   cargo run --release --features metal --bin threats -- data=data/g1 hidden=1024 superbatches=100 out=runs/T1
 //!
 //! Options (key=value) as src/main.rs (data, hidden, superbatches, batches,
-//! lr, final_lr, wdl, schedule, out, save_rate, threads, seed, ft8, resume),
+//! lr, final_lr, wdl, schedule, out, save_rate, threads, seed, ft8, resume, start),
 //! plus x (threats,pairs,hm: which extra input sets), map_threads (8) and
 //! debug (print the first n mapped samples). The last superbatch runs at
 //! final_lr: a one-superbatch test needs final_lr=lr, or it learns nothing.
@@ -155,6 +155,9 @@ fn main() {
     let get = |k: &str, d: &str| args.get(k).cloned().unwrap_or_else(|| d.to_string());
     let hidden: usize = get("hidden", "1024").parse().unwrap();
     let superbatches: usize = get("superbatches", "100").parse().unwrap();
+    // First superbatch to run: with resume= from checkpoint N, start=N+1 continues the
+    // same learning-rate schedule (and a new seed= avoids redrawing the same samples).
+    let start: usize = get("start", "1").parse().unwrap();
     let batches: usize = get("batches", "6104").parse().unwrap();
     let initial_lr: f32 = get("lr", "0.001").parse().unwrap();
     let final_lr: f32 = get("final_lr", "0.00001").parse().unwrap();
@@ -260,7 +263,7 @@ fn main() {
     train(
         &mut optimiser,
         TrainingSchedule {
-            steps: TrainingSteps { batch_size: 16_384, batches_per_superbatch: batches, start_superbatch: 1, end_superbatch: superbatches },
+            steps: TrainingSteps { batch_size: 16_384, batches_per_superbatch: batches, start_superbatch: start, end_superbatch: superbatches },
             lr_schedule,
             log_rate: 128,
             track_grad_norms: false,
