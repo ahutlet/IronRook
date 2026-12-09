@@ -1814,6 +1814,13 @@ impl Searcher {
                     || (e.bound == BOUND_LOWER && tt_score >= beta)
                     || (e.bound == BOUND_UPPER && tt_score <= alpha))
             {
+                // TtCutHist: a quiet hash move that beats beta here is rewarded
+                // as if it had cut off in the move loop.
+                if get(P::TtCutHist) != 0 && tt_score >= beta && !tt_move.is_null() && !tt_move.is_noisy() && is_legal(pos, tt_move) {
+                    self.threat_bb[ply] = if get(P::ThreatHist) != 0 { attacked_by(pos, pos.stm ^ 1) } else { 0 };
+                    self.threat_ok[ply] = true;
+                    self.update_quiet(pos, tt_move, ply, stat_bonus(depth) * get(P::TtCutHistW) / 128);
+                }
                 return tt_score;
             }
         }

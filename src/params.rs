@@ -305,6 +305,10 @@ params! {
     // correction: the static eval is less trustworthy there.
     CorrLmr = "CorrLmr", 0, 0, 1;
     CorrLmrW = "CorrLmrW", 6, 0, 40;
+    // TtCutHist: a hash-table cutoff by a quiet hash move rewards it in the
+    // histories (stat_bonus(depth) * TtCutHistW / 128).
+    TtCutHist = "TtCutHist", 0, 0, 1;
+    TtCutHistW = "TtCutHistW", 96, 0, 512;
 }
 
 #[inline(always)]
