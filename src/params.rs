@@ -291,6 +291,12 @@ params! {
     EvalSwingMult = "EvalSwingMult", 64, 0, 256;
     EvalSwingOff = "EvalSwingOff", 40, -100, 200;
     EvalSwingMax = "EvalSwingMax", 200, 20, 600;
+    // CutoffCnt: reduce late moves CutoffCntW/1024 ply more once more than
+    // CutoffCntMin moves at the next ply (since the grandparent was entered)
+    // cut off: an all-node sign.
+    CutoffCnt = "CutoffCnt", 0, 0, 1;
+    CutoffCntW = "CutoffCntW", 1024, 0, 3072;
+    CutoffCntMin = "CutoffCntMin", 2, 0, 6;
 }
 
 #[inline(always)]

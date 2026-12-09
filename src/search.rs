@@ -2262,6 +2262,9 @@ impl Searcher {
                     if noisy_lmr {
                         frac -= get(P::NoisyLmrBase) + self.capture_score(pos, m) * 1024 / get(P::NoisyLmrHistDiv);
                     }
+                    if get(P::CutoffCnt) != 0 && self.cutoff_cnt[ply + 1] > get(P::CutoffCntMin) as u32 {
+                        frac += get(P::CutoffCntW);
+                    }
                     r += frac / 1024;
                     r += cut_node as i32 * get(P::LmrCut);
                     r -= (tt_pv && !pv_node) as i32 * get(P::TtPv);
