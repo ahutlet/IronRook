@@ -2231,6 +2231,14 @@ impl Searcher {
                             ext = if !pv_node && v < s_beta - get(P::SeDouble) { 2 } else { 1 };
                         } else if s_beta >= beta {
                             return s_beta; // multi-cut: several moves beat beta
+                        } else if get(P::NegExt) != 0 {
+                            ext = if tt_score >= beta {
+                                -get(P::NegExtTt)
+                            } else if cut_node {
+                                -get(P::NegExtCut)
+                            } else {
+                                0
+                            };
                         } else if tt_score >= beta {
                             ext = -1;
                         }

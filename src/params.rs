@@ -318,6 +318,12 @@ params! {
     // QsTtStandPat: quiescence stands pat on the table's score instead of the
     // static eval when its bound says it is the better estimate.
     QsTtStandPat = "QsTtStandPat", 0, 0, 1;
+    // NegExt: a hash move that is not singular is searched NegExtTt ply
+    // shallower when its table score beats beta, NegExtCut at cut nodes
+    // (0 = the old rule: one ply, only when it beats beta).
+    NegExt = "NegExt", 0, 0, 1;
+    NegExtTt = "NegExtTt", 2, 1, 3;
+    NegExtCut = "NegExtCut", 2, 0, 3;
 }
 
 #[inline(always)]
