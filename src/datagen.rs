@@ -184,6 +184,19 @@ pub struct GameData {
 /// none; then u16 move count), then per move u16 move + i16 score.
 const GAME_HEADER: usize = 34;
 
+/// Positions before this ply of the game (counted from the initial position,
+/// via the move counter) are left out of training records: `IRONROOK_SKIP_PLIES`
+/// (default 0). Opening positions repeat across games and teach little.
+fn skip_plies() -> u32 {
+    static S: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *S.get_or_init(|| std::env::var("IRONROOK_SKIP_PLIES").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+}
+
+#[inline]
+fn game_ply(pos: &Position) -> u32 {
+    (pos.fullmove.max(1) as u32 - 1) * 2 + pos.stm as u32
+}
+
 impl GameData {
     pub fn positions(&self) -> usize {
         self.moves.iter().filter(|&&(_, s)| s != SKIP).count()
@@ -194,7 +207,7 @@ impl GameData {
         let mut out = Vec::with_capacity(self.positions() * RECORD_SIZE);
         let mut pos = self.start.clone();
         for &(m, score) in &self.moves {
-            if score != SKIP {
+            if score != SKIP && game_ply(&pos) >= skip_plies() {
                 let mut rec = pack(&pos, score, m);
                 set_result(&mut rec, self.result);
                 out.extend_from_slice(&rec);
@@ -229,7 +242,7 @@ impl GameData {
         let mut changed = 0;
         let mut pos = self.start.clone();
         for &(m, score) in &self.moves {
-            if score != SKIP {
+            if score != SKIP && game_ply(&pos) >= skip_plies() {
                 let label = if covered(&pos) { tb_result(&pos).unwrap_or(base) } else { base };
                 changed += (label != self.result) as usize;
                 let mut rec = pack(&pos, score, m);
