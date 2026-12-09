@@ -1882,6 +1882,18 @@ impl Searcher {
                 eval = tt_score;
             }
         self.evals[ply] = static_eval;
+        // EvalSwing: how much the quiet move into this node changed the static
+        // eval (from its mover's side) scores it in the mover's main history.
+        if get(P::EvalSwing) != 0 && !in_check && excluded.is_null() && ply >= 1 && self.evals[ply - 1] != -INF && self.threat_ok[ply - 1] {
+            let pm = self.moves[ply];
+            if !pm.is_null() && !pm.is_noisy() {
+                let cap = get(P::EvalSwingMax);
+                let d = (get(P::EvalSwingOff) - (static_eval + self.evals[ply - 1])).clamp(-cap, cap);
+                let tb = self.threat_bb[ply - 1];
+                let (fi, ti) = ((tb >> pm.from()) as usize & 1, (tb >> pm.to()) as usize & 1);
+                gravity(&mut self.history[pos.stm ^ 1][fi][ti][pm.from()][pm.to()], d * get(P::EvalSwingMult) / 8);
+            }
+        }
         // Hindsight: the parent reduced this search. If the opponent's position
         // did not get worse, the reduction was too much: give a ply back; if
         // both sides' evals are comfortable, the position is quiet: take one.

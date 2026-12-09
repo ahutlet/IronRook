@@ -284,6 +284,13 @@ params! {
     FlBonus = "FlBonus", 128, 0, 512;
     FlLate = "FlLate", 96, 0, 512;
     FlEval = "FlEval", 96, 0, 512;
+    // EvalSwing: the static-eval change across a quiet move scores it in the
+    // mover's main history: EvalSwingMult / 8 * clamp(-(eval + parent eval)
+    // + EvalSwingOff, +-EvalSwingMax).
+    EvalSwing = "EvalSwing", 0, 0, 1;
+    EvalSwingMult = "EvalSwingMult", 64, 0, 256;
+    EvalSwingOff = "EvalSwingOff", 40, -100, 200;
+    EvalSwingMax = "EvalSwingMax", 200, 20, 600;
 }
 
 #[inline(always)]
