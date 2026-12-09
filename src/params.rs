@@ -276,6 +276,14 @@ params! {
     NoisyLmr = "NoisyLmr", 0, 0, 1;
     NoisyLmrBase = "NoisyLmrBase", 1024, 0, 3072;
     NoisyLmrHistDiv = "NoisyLmrHistDiv", 8192, 1024, 32768;
+    // FailLowBonus: a node where every move failed low rewards the quiet move
+    // that led to it (main and continuation history of the side that played
+    // it): stat_bonus(depth) * (FlBonus, + FlLate when it was a late move,
+    // + FlEval when the node ended 100 cp below its static eval) / 128.
+    FailLowBonus = "FailLowBonus", 0, 0, 1;
+    FlBonus = "FlBonus", 128, 0, 512;
+    FlLate = "FlLate", 96, 0, 512;
+    FlEval = "FlEval", 96, 0, 512;
 }
 
 #[inline(always)]

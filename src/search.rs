@@ -2370,6 +2370,18 @@ impl Searcher {
             {
                 self.update_corr(pos, best_score - static_eval, depth, ply);
             }
+            // FailLowBonus: every move here failed low, so the quiet move
+            // that led here refuted the opponent: reward it for its mover.
+            if get(P::FailLowBonus) != 0 && !root && best_move.is_null() && searched > 0 {
+                let pm = self.moves[ply];
+                if !pm.is_null() && !pm.is_noisy() {
+                    let scale = get(P::FlBonus)
+                        + get(P::FlLate) * (self.move_count[ply - 1] > 8) as i32
+                        + get(P::FlEval) * (!in_check && best_score <= static_eval - 100) as i32;
+                    let main = self.threat_ok[ply - 1];
+                    self.update_quiet_at(pos.stm ^ 1, pm, self.cont_key[ply], ply - 1, stat_bonus(depth) * scale / 128, main, None);
+                }
+            }
             let store_move = if best_move.is_null() { tt_move } else { best_move };
             let raw_to_store = if in_check { 0 } else { raw_eval };
             shared.tt.store(tt_key(pos, self.hm_key), store_move, score_to_tt(best_score, ply), raw_to_store, depth, bound, tt_pv);
