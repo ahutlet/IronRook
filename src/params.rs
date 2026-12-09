@@ -301,6 +301,10 @@ params! {
     // (a move with good history is kept longer, a bad one dropped sooner).
     HistFut = "HistFut", 0, 0, 1;
     HistFutDiv = "HistFutDiv", 4096, 1024, 32768;
+    // CorrLmr: reduce CorrLmrW/1024 ply less per cp of correction-history
+    // correction: the static eval is less trustworthy there.
+    CorrLmr = "CorrLmr", 0, 0, 1;
+    CorrLmrW = "CorrLmrW", 6, 0, 40;
 }
 
 #[inline(always)]

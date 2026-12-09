@@ -1894,6 +1894,8 @@ impl Searcher {
                 gravity(&mut self.history[pos.stm ^ 1][fi][ti][pm.from()][pm.to()], d * get(P::EvalSwingMult) / 8);
             }
         }
+        // CorrLmr: the size of the correction-history adjustment.
+        let corr_abs = if get(P::CorrLmr) != 0 && !in_check { self.correction(pos, ply).abs() } else { 0 };
         // Hindsight: the parent reduced this search. If the opponent's position
         // did not get worse, the reduction was too much: give a ply back; if
         // both sides' evals are comfortable, the position is quiet: take one.
@@ -2267,6 +2269,7 @@ impl Searcher {
                     if get(P::CutoffCnt) != 0 && self.cutoff_cnt[ply + 1] > get(P::CutoffCntMin) as u32 {
                         frac += get(P::CutoffCntW);
                     }
+                    frac -= corr_abs * get(P::CorrLmrW);
                     r += frac / 1024;
                     r += cut_node as i32 * get(P::LmrCut);
                     r -= (tt_pv && !pv_node) as i32 * get(P::TtPv);
