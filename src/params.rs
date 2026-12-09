@@ -309,6 +309,12 @@ params! {
     // histories (stat_bonus(depth) * TtCutHistW / 128).
     TtCutHist = "TtCutHist", 0, 0, 1;
     TtCutHistW = "TtCutHistW", 96, 0, 512;
+    // AlphaRaise: after a move raises alpha without a cutoff, search the rest
+    // AlphaRaiseRed ply shallower (depth strictly between Min and Max).
+    AlphaRaise = "AlphaRaise", 0, 0, 1;
+    AlphaRaiseRed = "AlphaRaiseRed", 1, 1, 3;
+    AlphaRaiseMin = "AlphaRaiseMin", 2, 1, 8;
+    AlphaRaiseMax = "AlphaRaiseMax", 12, 4, 30;
 }
 
 #[inline(always)]

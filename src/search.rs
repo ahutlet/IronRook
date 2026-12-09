@@ -2347,6 +2347,11 @@ impl Searcher {
                         }
                         break;
                     }
+                    // AlphaRaise: a move raised alpha (no cutoff): the rest
+                    // only need to beat it, at less depth.
+                    if get(P::AlphaRaise) != 0 && depth > get(P::AlphaRaiseMin) && depth < get(P::AlphaRaiseMax) && score.abs() < MATE_BOUND {
+                        depth -= get(P::AlphaRaiseRed);
+                    }
                 }
             }
             if is_quiet {
