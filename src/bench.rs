@@ -48,6 +48,8 @@ pub fn run(depth: i32) -> (u64, u64) {
     let ms = t.elapsed().as_millis().max(1) as u64;
     let nps = nodes * 1000 / ms;
     println!("{nodes} nodes {nps} nps");
+    #[cfg(feature = "cutstats")]
+    crate::cutstats::report();
     #[cfg(feature = "verify-acc")]
     println!("verify-acc: {} evaluations matched a full rebuild", crate::search::VERIFIED.load(std::sync::atomic::Ordering::Relaxed));
     (nodes, nps)

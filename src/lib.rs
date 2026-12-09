@@ -2,6 +2,8 @@
 
 pub mod attacks;
 pub mod bench;
+#[cfg(feature = "cutstats")]
+pub mod cutstats;
 pub mod book;
 pub mod data;
 pub mod datagen;

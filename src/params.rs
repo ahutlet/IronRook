@@ -76,6 +76,14 @@ params! {
     RfpSfOw = "RfpSfOppWorse", 335, 0, 2000;
     RfpSfCorr = "RfpSfCorr", 676, 0, 2000;
     RfpSfBlend = "RfpSfBlend", 661, 0, 1024;
+    // Slack gate (0 = off): an RfpSf cut only when the eval clears the
+    // margin by at least this much; closer calls go to the old reverse
+    // futility and the null move, which check them with a search.
+    RfpSfSlack = "RfpSfSlack", 0, 0, 1000;
+    // A node that fails low under a parent on (or once on) a principal
+    // variation is stored with the PV flag too, so RfpSf (which skips such
+    // nodes) stays off around the main line (0 = off).
+    TtPvProp = "TtPvProp", 0, 0, 1;
     // RfpSf only where fewer than this many of the mover's pieces stand
     // attacked by a cheaper piece (knight or bishop by a pawn, rook by a minor,
     // queen by a rook); elsewhere the old shallow RFP. 0 = always (2026-12-08:

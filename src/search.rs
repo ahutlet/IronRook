@@ -558,6 +558,11 @@ pub struct Searcher {
     /// The late-move reduction the parent applied to the search of this ply's
     /// node (0 if none), read once on entry (hindsight extension/reduction).
     reductions: [i32; MAX_PLY + 2],
+    /// Each ply's node is on, or was once on, a principal variation (`TtPvProp`).
+    pv_flag: [bool; MAX_PLY + 2],
+    /// `cutstats`: the ply whose verification search skips reverse futility.
+    #[cfg(feature = "cutstats")]
+    cs_skip: usize,
     /// piece * 64 + to of the move that led to each ply (NO_KEY after a null move / at the root).
     cont_key: [usize; MAX_PLY + 2],
     /// Plies since the last null move at each ply (u16::MAX: none since the
@@ -963,6 +968,9 @@ impl Searcher {
             evals: [0; MAX_PLY + 2],
             raw_evals: [0; MAX_PLY + 2],
             reductions: [0; MAX_PLY + 2],
+            pv_flag: [false; MAX_PLY + 2],
+            #[cfg(feature = "cutstats")]
+            cs_skip: usize::MAX,
             cont_key: [NO_KEY; MAX_PLY + 2],
             plies_from_null: [u16::MAX; MAX_PLY + 2],
             excluded: [Move::NULL; MAX_PLY + 2],
@@ -1803,6 +1811,7 @@ impl Searcher {
         let tt = if excluded.is_null() { shared.tt.probe(tt_key(pos, self.hm_key)) } else { None };
         // On (or once on) a principal variation: such nodes are reduced less.
         let tt_pv = pv_node || tt.is_some_and(|e| e.pv);
+        self.pv_flag[ply] = tt_pv;
         let mut tt_move = Move::NULL;
         let mut tt_score = 0;
         if let Some(e) = tt {
@@ -1924,10 +1933,17 @@ impl Searcher {
             static_eval > self.evals[ply - 2]
         };
 
+        #[cfg(feature = "cutstats")]
+        let rfp_on = self.cs_skip != ply;
+        #[cfg(not(feature = "cutstats"))]
+        let rfp_on = true;
         if !pv_node && !in_check && excluded.is_null() {
             // Reverse futility: far enough above beta that nothing needs searching.
-            let sf_rfp = get(P::RfpSf) != 0
+            let sf_rfp = rfp_on
+                && get(P::RfpSf) != 0
                 && (get(P::RfpSfThreat) == 0 || eval < beta || Threats::of(pos).en_prise(pos) < get(P::RfpSfThreat) as u32);
+            // The old reverse futility runs when RfpSf is off, and behind a slack-gated RfpSf.
+            let old_rfp = rfp_on && (!sf_rfp || get(P::RfpSfSlack) != 0);
             if sf_rfp {
                 let tt_capture = !tt_move.is_null() && tt_move.is_noisy();
                 if !tt_pv
@@ -1942,11 +1958,21 @@ impl Searcher {
                     let margin_sf = mult * depth
                         - (get(P::RfpSfImp) * improving as i32 + get(P::RfpSfOw) * opp_worsening as i32) * mult / 1024;
                     let margin = margin_sf * get(P::SfScale) / 1024 + get(P::RfpSfCorr) * (static_eval - raw_eval).abs() / 1024;
-                    if eval - margin >= beta {
+                    #[cfg(feature = "cutstats")]
+                    crate::cutstats::eligible(depth, eval - margin >= beta);
+                    if eval - margin >= beta + get(P::RfpSfSlack) {
+                        #[cfg(feature = "cutstats")]
+                        if crate::cutstats::sample() {
+                            let saved = std::mem::replace(&mut self.cs_skip, ply);
+                            let v = self.negamax(pos, depth, ply, beta - 1, beta, cut_node, do_null, shared);
+                            self.cs_skip = saved;
+                            crate::cutstats::record(depth, eval - margin - beta, improving, tt.is_some(), v < beta);
+                        }
                         return (get(P::RfpSfBlend) * beta + (1024 - get(P::RfpSfBlend)) * eval) / 1024;
                     }
                 }
-            } else if depth <= get(P::RfpDepth) && eval.abs() < MATE_BOUND && eval - get(P::RfpMargin) * (depth - improving as i32) >= beta {
+            }
+            if old_rfp && depth <= get(P::RfpDepth) && eval.abs() < MATE_BOUND && eval - get(P::RfpMargin) * (depth - improving as i32) >= beta {
                 return (eval + beta) / 2;
             }
             // Razoring: hopelessly below alpha at low depth, so let quiescence decide.
@@ -2424,7 +2450,8 @@ impl Searcher {
             }
             let store_move = if best_move.is_null() { tt_move } else { best_move };
             let raw_to_store = if in_check { 0 } else { raw_eval };
-            shared.tt.store(tt_key(pos, self.hm_key), store_move, score_to_tt(best_score, ply), raw_to_store, depth, bound, tt_pv);
+            let store_pv = tt_pv || (get(P::TtPvProp) != 0 && bound == BOUND_UPPER && ply >= 1 && self.pv_flag[ply - 1]);
+            shared.tt.store(tt_key(pos, self.hm_key), store_move, score_to_tt(best_score, ply), raw_to_store, depth, bound, store_pv);
         }
         best_score
     }

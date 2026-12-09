@@ -32,3 +32,7 @@ opt-level = 3
 # pairs, fifty-move buckets) against a full rebuild at each evaluation; panics
 # on any difference. Slow: for checking new nets and accumulator code only.
 verify-acc = []
+# Measurement only: samples reverse-futility cuts, re-searches each at the
+# same depth with a null window and reports how often the cut was wrong, per
+# depth and margin (printed after `bench`). Changes the search when on.
+cutstats = []
