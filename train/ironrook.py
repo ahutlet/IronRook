@@ -61,7 +61,7 @@ def _kb4():
 
 
 def _kb16():
-    """16 buckets, mirrored onto files a-d (as in Integral and Stormphrax):
+    """16 buckets, mirrored onto files a-d:
     one per square on the first two ranks, pairs of files on ranks 3-4,
     then 2x2 blocks up to rank 8."""
     by_rank = [
