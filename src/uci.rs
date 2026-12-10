@@ -344,6 +344,8 @@ impl Engine {
             "ponderhit" => self.shared.ponderhit.store(true, Relaxed),
             "setoption" => self.set_option(args),
             "quit" => {
+                #[cfg(feature = "evalstats")]
+                eprintln!("evalstats: {} evaluations", crate::search::EVALS.load(std::sync::atomic::Ordering::Relaxed));
                 self.finish_search();
                 return false;
             }

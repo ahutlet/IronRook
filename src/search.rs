@@ -36,6 +36,10 @@ pub const MATE_BOUND: i32 = TB_WIN - MAX_PLY as i32;
 
 pub const SEE_VALUE: [i32; 6] = [100, 300, 300, 500, 900, 0];
 
+/// Feature `evalstats`: net evaluations since the start.
+#[cfg(feature = "evalstats")]
+pub static EVALS: AtomicU64 = AtomicU64::new(0);
+
 const HIST_MAX: i32 = 16_384;
 const PIECE_SQ: usize = 12 * 64;
 const NO_KEY: usize = usize::MAX;
@@ -1547,6 +1551,8 @@ impl Searcher {
     /// Uncorrected static evaluation (NNUE when loaded, else hand-written).
     #[inline]
     fn raw_eval(&mut self, pos: &Position, ply: usize) -> i32 {
+        #[cfg(feature = "evalstats")]
+        EVALS.fetch_add(1, Relaxed);
         match &self.net {
             Some(net) => {
                 let v = if net.x.any() {
