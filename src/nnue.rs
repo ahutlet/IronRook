@@ -159,6 +159,8 @@ const QL1: f64 = 64.0;
 pub struct Layers {
     /// Outputs of the first hidden layer per bucket (16 or 32): `L1` below.
     pub l1: usize,
+    /// Dual heads (V5_DUAL): l2_w is [buckets][L2][2·L1], l3_w [buckets][2·L1 + 2·L2].
+    pub dual: bool,
     /// [buckets][L1][hidden]
     pub l1_w: Vec<i8>,
     /// The same weights in blocks of 4 inputs for the sparse product:
@@ -558,6 +560,10 @@ const V5_HM: u32 = 8;
 /// bias. Weights are mostly far below 1, where one scale of 64 left most of
 /// them a step or two (18 cp mean error vs the float net; 7 cp per output).
 const V5_L1S: u32 = 16;
+/// Version 5 flag: dual heads. L2 reads squared and plain clipped copies of
+/// the L1 outputs (2·L1 inputs), the output reads both layers' copies
+/// (2·L1 + 2·L2), and the last L1 output, unclipped, is added to the score.
+const V5_DUAL: u32 = 32;
 
 impl Network {
     pub fn from_bytes(b: &[u8]) -> Result<Box<Network>, String> {
@@ -600,7 +606,7 @@ impl Network {
                 return Err(format!("unsupported layer sizes {l1} and {} (supported: {L1_SIZES:?}, {L2})", word(92)));
             }
             let flags = if version == 5 { word(96) } else { 0 };
-            if flags & !(V5_FT8 | V5_THREATS | V5_PAIRS | V5_HM | V5_L1S) != 0 {
+            if flags & !(V5_FT8 | V5_THREATS | V5_PAIRS | V5_HM | V5_L1S | V5_DUAL) != 0 {
                 return Err(format!("unsupported network features (flags {flags:#x})"));
             }
             let ft8 = flags & V5_FT8 != 0;
@@ -608,7 +614,9 @@ impl Network {
             let ft0 = if ft8 { inputs * hidden + 2 * hidden } else { 2 * (inputs * hidden + hidden) };
             let ft = ft0 + x.rows * hidden;
             let l1s = flags & V5_L1S != 0;
-            let want = header + ft + buckets * l1 * hidden + 4 * buckets * (l1 + L2 * l1 + L2 + L2 + 1) + if l1s { 4 * buckets * l1 } else { 0 };
+            let dual = flags & V5_DUAL != 0;
+            let (l2_in, l3_in) = if dual { (2 * l1, 2 * l1 + 2 * L2) } else { (l1, L2) };
+            let want = header + ft + buckets * l1 * hidden + 4 * buckets * (l1 + L2 * l2_in + L2 + l3_in + 1) + if l1s { 4 * buckets * l1 } else { 0 };
             if b.len() != want {
                 return Err(format!("network file is {} bytes, expected {want}", b.len()));
             }
@@ -635,20 +643,20 @@ impl Network {
             if !l1_s.iter().all(|s| s.is_finite() && *s > 0.0) {
                 return Err("bad L1 scales".into());
             }
-            let l2_w = f32s(buckets * L2 * l1);
+            let l2_w = f32s(buckets * L2 * l2_in);
             let l2_b = f32s(buckets * L2);
-            let l3_w = f32s(buckets * L2);
+            let l3_w = f32s(buckets * l3_in);
             let l3_b = f32s(buckets);
             let l1_blocks = block_layout(&l1_w, buckets, hidden, l1);
-            let mut l2_wt = vec![0f32; buckets * l1 * L2];
+            let mut l2_wt = vec![0f32; buckets * l2_in * L2];
             for bb in 0..buckets {
                 for k in 0..L2 {
-                    for j in 0..l1 {
-                        l2_wt[(bb * l1 + j) * L2 + k] = l2_w[(bb * L2 + k) * l1 + j];
+                    for j in 0..l2_in {
+                        l2_wt[(bb * l2_in + j) * L2 + k] = l2_w[(bb * L2 + k) * l2_in + j];
                     }
                 }
             }
-            let layers = Some(Box::new(Layers { l1, l1_w, l1_blocks: l1_blocks.into(), l1_b, l1_s, l2_w, l2_wt, l2_b, l3_w, l3_b, sparse: false }));
+            let layers = Some(Box::new(Layers { l1, dual, l1_w, l1_blocks: l1_blocks.into(), l1_b, l1_s, l2_w, l2_wt, l2_b, l3_w, l3_b, sparse: false }));
             let mut net = Box::new(Network {
                 hidden, buckets, mirror, kbuckets, layout, ft_w: ft_w.into(), ft_w8: ft_w8.into(), x, x_w: x_w.into(), ft_b, out_w: Vec::new(), out_b: Vec::new(), layers,
                 id: next_net_id(),
@@ -783,7 +791,8 @@ impl Network {
         };
         if let Some(l) = &self.layers {
             let kind = if l.sparse { "sparse" } else { "dense" };
-            return format!("({inputs} -> {})x2 -> pairwise -> {} ({kind}) -> {L2} -> 1, {} buckets", self.hidden, l.l1, self.buckets);
+            let heads = if l.dual { ", dual heads" } else { "" };
+            return format!("({inputs} -> {})x2 -> pairwise -> {} ({kind}) -> {L2} -> 1, {} buckets{heads}", self.hidden, l.l1, self.buckets);
         }
         format!("({inputs} -> {})x2 -> {}", self.hidden, self.buckets)
     }
@@ -1413,7 +1422,49 @@ fn eval_layered<const H: usize, const X: bool, const N: usize>(l: &Layers, acc: 
             l1_sums::<N>(&s, blocks, H)
         }
     };
-    layered_tail::<N>(l, &z, b)
+    if l.dual { layered_tail_dual::<N>(l, &z, b) } else { layered_tail::<N>(l, &z, b) }
+}
+
+/// The dual heads (V5_DUAL) after L1's integer sums: squared and plain
+/// clipped copies of each layer, the output reading both layers, plus the
+/// last L1 output unclipped. Plain loops (the compiler vectorises them); sums
+/// in a fixed order: L2 over its inputs in order, the output as one running
+/// sum over its inputs in order, then the bias and the linear term.
+#[inline(always)]
+fn layered_tail_dual<const N: usize>(l: &Layers, z: &[i32; N], b: usize) -> i32 {
+    let s = &l.l1_s[b * N..(b + 1) * N];
+    let b1 = &l.l1_b[b * N..(b + 1) * N];
+    let mut h1 = [0f32; 64];
+    let mut lin = 0f32;
+    for j in 0..N {
+        let pre = z[j] as f32 * s[j] + b1[j];
+        let c = pre.clamp(0.0, 1.0);
+        h1[j] = c * c;
+        h1[N + j] = c;
+        lin = pre;
+    }
+    let w2 = &l.l2_wt[b * 2 * N * L2..(b + 1) * 2 * N * L2];
+    let mut z2: [f32; L2] = l.l2_b[b * L2..(b + 1) * L2].try_into().unwrap();
+    for (j, &hj) in h1[..2 * N].iter().enumerate() {
+        let row: &[f32; L2] = w2[j * L2..(j + 1) * L2].try_into().unwrap();
+        for k in 0..L2 {
+            z2[k] += hj * row[k];
+        }
+    }
+    let n3 = 2 * N + 2 * L2;
+    let w3 = &l.l3_w[b * n3..(b + 1) * n3];
+    let mut sum = 0f32;
+    for j in 0..2 * N {
+        sum += h1[j] * w3[j];
+    }
+    for k in 0..L2 {
+        let c = z2[k].clamp(0.0, 1.0);
+        sum += c * c * w3[2 * N + k];
+    }
+    for k in 0..L2 {
+        sum += z2[k].clamp(0.0, 1.0) * w3[2 * N + L2 + k];
+    }
+    ((l.l3_b[b] + sum + lin) * SCALE as f32) as i32
 }
 
 /// For each 4-bit mask, the positions of its set bits as u16 lanes.
@@ -2145,7 +2196,7 @@ fn evalbench_stages<const H: usize, const N: usize>(
     });
     let tail = time(&mut || {
         for (z, &b) in zs.iter().zip(&bs) {
-            black_box(layered_tail::<N>(l, black_box(z), b));
+            black_box(if l.dual { layered_tail_dual::<N>(l, black_box(z), b) } else { layered_tail::<N>(l, black_box(z), b) });
         }
     });
     let nnz: usize = ss.iter().map(|s| (0..H / 4).filter(|&q| s[4 * q..4 * q + 4] != [0; 4]).count()).sum();

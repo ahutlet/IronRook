@@ -23,12 +23,13 @@ import ironrook  # noqa: E402
 B = 8
 
 
-def read_checkpoint(path, inputs, xrows=0, l1=ironrook.L1):
+def read_checkpoint(path, inputs, xrows=0, l1=ironrook.L1, dual=False):
     """(H, weights) of a checkpoint; with extra inputs (bullet's threats
     trainer) their rows [xrows][H] follow the feature bias and come last here."""
     raw = np.fromfile(os.path.join(path, "quantised.bin"), dtype="<f4")
     K = inputs.size
-    fixed = B * l1 + B * ironrook.L2 * l1 + B * ironrook.L2 + B * ironrook.L2 + B
+    l2_in, l3_in = (2 * l1, 2 * l1 + 2 * ironrook.L2) if dual else (l1, ironrook.L2)
+    fixed = B * l1 + B * ironrook.L2 * l2_in + B * ironrook.L2 + B * l3_in + B
     H = (len(raw) - fixed) // (K + 1 + xrows + B * l1)
     used = K * H + H + xrows * H + B * l1 * H + fixed
     # quantised.bin is padded to a multiple of 64 bytes (with filler bytes, not zeros).
@@ -47,9 +48,9 @@ def read_checkpoint(path, inputs, xrows=0, l1=ironrook.L1):
     x_w = take(xrows, H) if xrows else None
     l1_w = take(B, l1, H)
     l1_b = take(B, l1)
-    l2_w = take(B, ironrook.L2, l1)
+    l2_w = take(B, ironrook.L2, l2_in)
     l2_b = take(B, ironrook.L2)
-    l3_w = take(B, ironrook.L2)
+    l3_w = take(B, l3_in)
     l3_b = take(B)
     if xrows:
         return H, (ft_w, ft_b, l1_w, l1_b, l2_w, l2_b, l3_w, l3_b, x_w)
@@ -114,6 +115,7 @@ def main():
     ap.add_argument("--x", default="", help="extra inputs of a bullet `threats` checkpoint, e.g. threats,pairs,hm")
     ap.add_argument("--kb", type=int, default=16, choices=(16, 32), help="king buckets the net was trained with (bullet kb=)")
     ap.add_argument("--l1", type=int, default=16, choices=(16, 32), help="first hidden layer size (bullet l1=)")
+    ap.add_argument("--heads", default="plain", choices=("plain", "dual"), help="hidden layers' heads (bullet heads=)")
     args = ap.parse_args()
     inputs = ironrook.INPUT_SETS[f"kb{args.kb}"]
     if args.x:
@@ -121,9 +123,9 @@ def main():
         # so the float checks here are skipped; compare the engine's `eval`
         # with the `raw <fen> <value>` lines (x 400) of bullet's log instead.
         xflags, xrows = ironrook.x_flags(args.x)
-        H, w = read_checkpoint(args.checkpoint, inputs, xrows, args.l1)
+        H, w = read_checkpoint(args.checkpoint, inputs, xrows, args.l1, args.heads == "dual")
         print(f"hidden {H}, extra rows {xrows}, |ft| max {np.abs(w[0]).max():.3f}, |x| max {np.abs(w[8]).max():.3f}, |l1| max {np.abs(w[2]).max():.3f}")
-        ironrook.export_layered(args.out, *w[:8], inputs, ft8=args.ft8, x_w=w[8], xflags=xflags)
+        ironrook.export_layered(args.out, *w[:8], inputs, ft8=args.ft8, x_w=w[8], xflags=xflags, dual=args.heads == "dual")
         print(f"wrote {args.out}")
         return
     H, w = read_checkpoint(args.checkpoint, inputs, 0, args.l1)

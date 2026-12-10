@@ -15,7 +15,8 @@
 //!
 //! Options (key=value) as src/main.rs (data, hidden, superbatches, batches,
 //! lr, final_lr, wdl, schedule, out, save_rate, threads, seed, ft8, resume, start),
-//! plus x (threats,pairs,hm: which extra input sets), kb (16), l1 (16), map_threads (8) and
+//! plus x (threats,pairs,hm: which extra input sets), kb (16), l1 (16), heads (plain
+//! or dual: see the model below; engine flag V5_DUAL), map_threads (8) and
 //! debug (print the first n mapped samples).
 //!
 //! Which positions train (all off by default): filter=1 turns on the set
@@ -318,6 +319,7 @@ fn main() {
     let sets = get("x", "threats,pairs,hm");
     let kb: usize = get("kb", "16").parse().unwrap();
     let l1_size: usize = get("l1", "16").parse().unwrap();
+    let dual = get("heads", "plain") == "dual";
     assert!(kb == 16 || kb == 32, "kb must be 16 or 32");
     assert!(l1_size == 16 || l1_size == 32, "l1 must be 16 or 32");
     let layout = layout64(kb);
@@ -360,7 +362,7 @@ fn main() {
     let resume = args.get("resume").cloned();
     DEBUG_LEFT.store(get("debug", "0").parse().unwrap(), std::sync::atomic::Ordering::Relaxed);
     let files = data_files(&get("data", "data/g1"));
-    println!("hidden {hidden}, king buckets {kb}, l1 {l1_size}, extra inputs {sets} ({} rows), ft8 {ft8}, resume {resume:?}, data: {} files", x.rows, files.len());
+    println!("hidden {hidden}, king buckets {kb}, l1 {l1_size}, heads {}, extra inputs {sets} ({} rows), ft8 {ft8}, resume {resume:?}, data: {} files", if dual { "dual" } else { "plain" }, x.rows, files.len());
 
     let inputs = ModelInputs::default()
         .add_sparse("stm/psq", (psq_inputs, 1), MAX_PSQ)
@@ -391,9 +393,13 @@ fn main() {
             bias: builder.new_weights("l0xb", (hidden, 1), InitSettings::Zeroed),
         };
 
+        // heads=dual: each hidden layer feeds on both squared and plain clipped
+        // copies of the layer before (2N, then 2N + 64 inputs to the output, which
+        // reads both layers), and the last L1 output, unclipped, adds to the score.
+        let (l2_in, l3_in) = if dual { (2 * l1_size, 2 * l1_size + 2 * L2) } else { (l1_size, L2) };
         let l1 = builder.new_affine("l1", hidden, OUTPUT_BUCKETS * l1_size);
-        let l2 = builder.new_affine("l2", l1_size, OUTPUT_BUCKETS * L2);
-        let l3 = builder.new_affine("l3", L2, OUTPUT_BUCKETS);
+        let l2 = builder.new_affine("l2", l2_in, OUTPUT_BUCKETS * L2);
+        let l3 = builder.new_affine("l3", l3_in, OUTPUT_BUCKETS);
 
         // The extra rows scaled after the sparse product (threat_lr: as bucket_lr above).
         let ft = |psq, xin, start, end| {
@@ -408,9 +414,17 @@ fn main() {
         let ntm_hidden = ft(ntm_psq, ntm_x, 0, hidden / 2) * ft(ntm_psq, ntm_x, hidden / 2, hidden);
 
         let hl1 = stm_hidden.concat(ntm_hidden);
-        let hl2 = l1.forward(hl1).select(out_bucket).screlu();
-        let hl3 = l2.forward(hl2).select(out_bucket).screlu();
-        let output = l3.forward(hl3).select(out_bucket);
+        let z1 = l1.forward(hl1).select(out_bucket);
+        let output = if dual {
+            let h1 = z1.screlu().concat(z1.crelu());
+            let z2 = l2.forward(h1).select(out_bucket);
+            let h2 = z2.screlu().concat(z2.crelu());
+            l3.forward(h1.concat(h2)).select(out_bucket) + z1.slice_rows(l1_size - 1, l1_size)
+        } else {
+            let hl2 = z1.screlu();
+            let hl3 = l2.forward(hl2).select(out_bucket).screlu();
+            l3.forward(hl3).select(out_bucket)
+        };
         let loss = if opts.wdl_loss {
             // Expected score through our model: (1 + sig(z - a/b) - sig(-z - a/b)) / 2, z = 400 out / b.
             let z = output * curve.slice_rows(0, 1);

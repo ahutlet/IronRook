@@ -644,8 +644,10 @@ pub fn xcheck(ckpt: &str, net_path: &str, val_path: &str, n: usize) -> bool {
     const L2: usize = 32;
     #[allow(non_snake_case)]
     let L1 = net.layers.as_ref().map_or(16, |l| l.l1);
+    let dual = net.layers.as_ref().is_some_and(|l| l.dual);
+    let (l2_in, l3_in) = if dual { (2 * L1, 2 * L1 + 2 * L2) } else { (L1, L2) };
     let (k, xr) = (768 * kb, net.x.rows);
-    let fixed = B * L1 + B * L2 * L1 + B * L2 + B * L2 + B;
+    let fixed = B * L1 + B * L2 * l2_in + B * L2 + B * l3_in + B;
     let h = (w.len() - fixed) / (k + 1 + xr + B * L1);
     let used = k * h + h + xr * h + B * L1 * h + fixed;
     if h != net.hidden || w.len() - used >= 16 {
@@ -659,7 +661,7 @@ pub fn xcheck(ckpt: &str, net_path: &str, val_path: &str, n: usize) -> bool {
         a
     };
     let (ft_w, ft_b, x_w) = (take(k * h), take(h), take(xr * h));
-    let (l1_w, l1_b, l2_w, l2_b, l3_w, l3_b) = (take(B * L1 * h), take(B * L1), take(B * L2 * L1), take(B * L2), take(B * L2), take(B));
+    let (l1_w, l1_b, l2_w, l2_b, l3_w, l3_b) = (take(B * L1 * h), take(B * L1), take(B * L2 * l2_in), take(B * L2), take(B * l3_in), take(B));
     let float_eval = |pos: &Position, with_x: bool| -> f64 {
         let mut x = vec![0f32; h];
         for (side, persp) in [pos.stm, pos.stm ^ 1].into_iter().enumerate() {
@@ -683,11 +685,21 @@ pub fn xcheck(ckpt: &str, net_path: &str, val_path: &str, n: usize) -> bool {
             }
         }
         let b = bucket(pos.occ().count_ones(), B);
+        if dual {
+            // Squared and plain copies of each layer; the output reads both, plus the last L1 output unclipped.
+            let z1: Vec<f32> = (0..L1).map(|o| l1_b[b * L1 + o] + l1_w[(b * L1 + o) * h..][..h].iter().zip(&x).map(|(a, c)| a * c).sum::<f32>()).collect();
+            let h1: Vec<f32> = z1.iter().map(|v| v.clamp(0.0, 1.0).powi(2)).chain(z1.iter().map(|v| v.clamp(0.0, 1.0))).collect();
+            let z2: Vec<f32> = (0..L2).map(|p| l2_b[b * L2 + p] + l2_w[(b * L2 + p) * l2_in..][..l2_in].iter().zip(&h1).map(|(a, c)| a * c).sum::<f32>()).collect();
+            let h2 = z2.iter().map(|v| v.clamp(0.0, 1.0).powi(2)).chain(z2.iter().map(|v| v.clamp(0.0, 1.0)));
+            let all: Vec<f32> = h1.iter().copied().chain(h2).collect();
+            let out = l3_b[b] + l3_w[b * l3_in..][..l3_in].iter().zip(&all).map(|(a, c)| a * c).sum::<f32>() + z1[L1 - 1];
+            return f64::from(out) * 400.0;
+        }
         let y1: Vec<f32> = (0..L1)
             .map(|o| (l1_b[b * L1 + o] + l1_w[(b * L1 + o) * h..][..h].iter().zip(&x).map(|(a, c)| a * c).sum::<f32>()).clamp(0.0, 1.0).powi(2))
             .collect();
         let y2: Vec<f32> = (0..L2)
-            .map(|p| (l2_b[b * L2 + p] + l2_w[(b * L2 + p) * L1..][..L1].iter().zip(&y1).map(|(a, c)| a * c).sum::<f32>()).clamp(0.0, 1.0).powi(2))
+            .map(|p| (l2_b[b * L2 + p] + l2_w[(b * L2 + p) * l2_in..][..l2_in].iter().zip(&y1).map(|(a, c)| a * c).sum::<f32>()).clamp(0.0, 1.0).powi(2))
             .collect();
         f64::from(l3_b[b] + l3_w[b * L2..][..L2].iter().zip(&y2).map(|(a, c)| a * c).sum::<f32>()) * 400.0
     };

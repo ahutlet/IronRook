@@ -197,7 +197,7 @@ def export(path, ft_w, ft_b, out_w, out_b, inputs=PLAIN):
 
 # Version 5 flag bits (src/nnue.rs): 8-bit feature weights, then the extra
 # input sets, whose 8-bit rows follow the feature bias in this order.
-V5_FT8, V5_THREATS, V5_PAIRS, V5_HM, V5_L1S = 1, 2, 4, 8, 16
+V5_FT8, V5_THREATS, V5_PAIRS, V5_HM, V5_L1S, V5_DUAL = 1, 2, 4, 8, 16, 32
 X_ROWS = {V5_THREATS: 59808, V5_PAIRS: 96 * 95 // 2, V5_HM: 10}
 
 
@@ -212,7 +212,7 @@ def x_flags(sets):
     return flags, sum(X_ROWS[f] for f in X_ROWS if flags & f)
 
 
-def export_layered(path, ft_w, ft_b, l1_w, l1_b, l2_w, l2_b, l3_w, l3_b, inputs=PLAIN, ft8=False, x_w=None, xflags=0, l1s=True):
+def export_layered(path, ft_w, ft_b, l1_w, l1_b, l2_w, l2_b, l3_w, l3_b, inputs=PLAIN, ft8=False, x_w=None, xflags=0, l1s=True, dual=False):
     """Version 5 (see src/nnue.rs; version 4 with l1s=False and nothing
     else): optional 8-bit feature weights (ft8: train with them clipped to
     +-127/QA, bullet ft8=1), extra inputs (x_w [x rows][H], 8-bit, xflags:
@@ -221,7 +221,9 @@ def export_layered(path, ft_w, ft_b, l1_w, l1_b, l2_w, l2_b, l3_w, l3_b, inputs=
     l2_w, l2_b, l3_w, l3_b, L1 multipliers) int_eval_layered takes. Shapes:
     ft_w [inputs.size][H], ft_b [H], l1_w [B][L1][H] (side to move's
     pairwise half first), l1_b [B][L1], l2_w [B][L2][L1], l2_b [B][L2],
-    l3_w [B][L2], l3_b [B]."""
+    l3_w [B][L2], l3_b [B]. dual (V5_DUAL): l2_w [B][L2][2 L1] and l3_w
+    [B][2 L1 + 2 L2] (squared and plain copies of each layer; the output reads
+    both layers, plus the last L1 output unclipped)."""
     qi16 = lambda a, sc: np.clip(np.round(np.asarray(a, dtype=np.float64) * sc), -32768, 32767).astype("<i2")
     qw, qb = qi16(ft_w, QA), qi16(ft_b, QA)
     if ft8:
@@ -243,6 +245,8 @@ def export_layered(path, ft_w, ft_b, l1_w, l1_b, l2_w, l2_b, l3_w, l3_b, inputs=
     hidden, buckets = qw.shape[1], q[7].shape[0]
     l1 = q1.shape[1]
     assert qw.shape[0] == inputs.size and q1.shape == (buckets, l1, hidden) and l1 in (16, 32)
+    l2_in, l3_in = (2 * l1, 2 * l1 + 2 * L2) if dual else (l1, L2)
+    assert q[4].shape == (buckets, L2, l2_in) and q[6].shape == (buckets, l3_in), (q[4].shape, q[6].shape)
     qx = None
     if xflags:
         qx = np.round(np.asarray(x_w, dtype=np.float64) * QA)
@@ -251,7 +255,7 @@ def export_layered(path, ft_w, ft_b, l1_w, l1_b, l2_w, l2_b, l3_w, l3_b, inputs=
             print(f"export: {over} extra-input weights outside +-127 clamped")
         qx = np.clip(qx, -127, 127).astype("i1")
         assert qx.shape == (x_flags_rows(xflags), hidden), qx.shape
-    flags = (V5_FT8 if ft8 else 0) | xflags | (V5_L1S if l1s else 0)
+    flags = (V5_FT8 if ft8 else 0) | xflags | (V5_L1S if l1s else 0) | (V5_DUAL if dual else 0)
     with open(path + ".tmp", "wb") as fh:
         fh.write(b"HDXN" + struct.pack("<IIIII", 5 if flags else 4, hidden, buckets, int(inputs.mirror), inputs.k))
         fh.write(inputs.layout.astype(np.uint8).tobytes())
