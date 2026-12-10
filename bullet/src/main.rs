@@ -170,7 +170,7 @@ fn main() {
 
     let steps = TrainingSteps { batch_size: 16_384, batches_per_superbatch: batches, start_superbatch: 1, end_superbatch: superbatches };
     let settings = LocalSettings { threads, test_set: None, output_directory: &out, batch_queue_size: 64 };
-    let reader = RecordReader { files: Arc::new(files), seed, threads, convert };
+    let reader = RecordReader { files: Arc::new(files), seed, threads, convert, keep: None };
     let net_id = std::path::Path::new(&out).file_name().unwrap().to_string_lossy().to_string();
     if get("schedule", "exp") == "cosine" {
         let schedule = TrainingSchedule {

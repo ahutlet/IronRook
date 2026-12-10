@@ -21,13 +21,15 @@ impl Rng {
 /// Random sampling over memory-mapped .bin files (no shuffled copy needed):
 /// a buffer is filled with blocks of consecutive records from random places,
 /// shuffled, and handed out; repeated until the trainer stops.
-/// `convert` turns one record into what the trainer reads.
+/// `convert` turns one record into what the trainer reads; `keep`, when set,
+/// decides per record (given a random number) whether it is used at all.
 #[derive(Clone)]
 pub struct RecordReader<T> {
     pub files: Arc<Vec<PathBuf>>,
     pub seed: u64,
     pub threads: usize,
     pub convert: fn(&[u8]) -> T,
+    pub keep: Option<fn(&[u8], u64) -> bool>,
 }
 
 const BLOCK: u64 = 1024; // records read together (32 KB)
@@ -68,7 +70,13 @@ impl<T: Copy + Default + Send + Sync + 'static> DataReader<T> for RecordReader<T
                                     break;
                                 }
                                 let at = r as usize * RECORD;
-                                out[k] = (self.convert)(&maps[i][at..at + RECORD]);
+                                let rec = &maps[i][at..at + RECORD];
+                                if let Some(keep) = self.keep
+                                    && !keep(rec, rng.next())
+                                {
+                                    continue;
+                                }
+                                out[k] = (self.convert)(rec);
                                 k += 1;
                             }
                         }

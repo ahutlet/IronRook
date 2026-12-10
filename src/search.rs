@@ -754,7 +754,7 @@ pub fn format_score(s: i32) -> String {
 /// scored by TG13 at 5,000 nodes, search score against the game's result):
 /// the score that wins half the time is ~2.6 pawns of our units with a full
 /// board and ~4.4 with 8 pieces or fewer. (Previous fit, gen3: 1.5 and 5.1.)
-fn wdl_params(pieces: u32) -> (f64, f64) {
+pub fn wdl_params(pieces: u32) -> (f64, f64) {
     const P: [f64; 5] = [5.0, 11.5, 17.5, 23.5, 29.5];
     const A: [f64; 5] = [436.0, 370.0, 330.0, 304.0, 256.0];
     const B: [f64; 5] = [106.0, 118.0, 134.0, 162.0, 172.0];

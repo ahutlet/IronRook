@@ -16,7 +16,28 @@
 //! Options (key=value) as src/main.rs (data, hidden, superbatches, batches,
 //! lr, final_lr, wdl, schedule, out, save_rate, threads, seed, ft8, resume, start),
 //! plus x (threats,pairs,hm: which extra input sets), kb (16), l1 (16), map_threads (8) and
-//! debug (print the first n mapped samples). The last superbatch runs at
+//! debug (print the first n mapped samples).
+//!
+//! Which positions train (all off by default): filter=1 turns on the set
+//! below, each also settable alone: quiet=1 (skip positions in check or
+//! whose recorded move is a capture), agree=1 (keep a position with the
+//! probability our win/draw/loss model gives its actual result), skip=n (keep
+//! 1 in n+1 at random), open=a,b (records with a game ply: skip plies below
+//! a, ramp the kept share up to all by ply b), decided=s,k (keep a share k of
+//! positions whose |score| is at least s), balance=1 (thin over-represented
+//! piece counts toward a target mix).
+//!
+//! Loss: loss=mse (default: squared error of sigmoids, `wdl` result weight)
+//! or loss=wdl: net output and target both as expected scores through our
+//! win/draw/loss model (piece-count dependent, src/search.rs `wdl_params`),
+//! error to the power pow (2.5), plus asym (0.25) times that when the net is
+//! the more optimistic; the target mixes score and result as lambda (score
+//! weight) going lambda_start -> lambda_end (0.9 both) with a dip of
+//! lambda_dip (0.2) at mid-run.
+//!
+//! Learning rates per part (Adam: training c * v gives c times the rate on
+//! that part): bucket_lr (1.0) for the king-bucket rows, threat_lr (1.0) for
+//! the extra inputs' rows. Weight decay: ft_decay and dense_decay (0.01). The last superbatch runs at
 //! final_lr: a one-superbatch test needs final_lr=lr, or it learns nothing.
 //!
 //! Checked 2026-12-07 (256 wide, 50M positions): the engine's evaluation of
@@ -92,7 +113,120 @@ static DEBUG_LEFT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::
 #[derive(Clone, Copy, Default)]
 struct Rec([u8; 32]);
 
-type InputTy = (((((SparseInput, SparseInput), SparseInput), SparseInput), SparseInput), DenseInput<f32>);
+type InputTy = ((((((SparseInput, SparseInput), SparseInput), SparseInput), SparseInput), DenseInput<f32>), DenseInput<f32>);
+
+/// Training options read once at startup (see the module comment).
+#[derive(Clone, Copy)]
+struct Opts {
+    wdl_loss: bool,
+    lambda_start: f32,
+    lambda_end: f32,
+    lambda_dip: f32,
+    quiet: bool,
+    agree: bool,
+    skip: u64,
+    open: (u32, u32),
+    decided: (i32, f64),
+    balance: bool,
+}
+static OPTS: std::sync::OnceLock<Opts> = std::sync::OnceLock::new();
+
+/// A uniform number in [0, 1) from `r`, one of several independent draws (`salt`).
+fn uni(r: u64, salt: u64) -> f64 {
+    let mut z = r ^ salt.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    ((z ^ (z >> 31)) >> 11) as f64 / (1u64 << 53) as f64
+}
+
+/// Our expected score (win + draw / 2) for a score of the side to move, by piece count.
+fn expected(score: f64, pieces: u32) -> f64 {
+    let (a, b) = ironrook::search::wdl_params(pieces);
+    let w = 1.0 / (1.0 + ((a - score) / b).exp());
+    let l = 1.0 / (1.0 + ((a + score) / b).exp());
+    (1.0 + w - l) / 2.0
+}
+
+/// The share of positions to keep at each piece count (2..=32), relative:
+/// fewer in the opening and the barest endings, most in the middlegame.
+fn balance_target(pc: usize) -> f64 {
+    match pc {
+        0..=13 => 0.3 + 0.7 * (pc.saturating_sub(2) as f64 / 11.0),
+        14..=26 => 1.0,
+        _ => 1.0 - 0.3 * ((pc - 26) as f64 / 6.0),
+    }
+}
+
+thread_local! {
+    /// Piece-count balancing: positions seen per count, and the keep share per count.
+    static BALANCE: RefCell<([u64; 33], [f64; 33], u64)> = const { RefCell::new(([0; 33], [1.0; 33], 0)) };
+}
+
+/// The record filter (`RecordReader::keep`): which positions train.
+fn keep(rec: &[u8], r: u64) -> bool {
+    let o = OPTS.get().expect("options");
+    if o.skip > 0 && uni(r, 1) * (o.skip + 1) as f64 >= 1.0 {
+        return false;
+    }
+    let ply1 = rec[29] as u32;
+    if ply1 > 0 {
+        let ply = ply1 - 1;
+        if ply < o.open.0 {
+            return false;
+        }
+        if ply < o.open.1 && uni(r, 2) >= 0.1 + 0.9 * (ply - o.open.0) as f64 / (o.open.1 - o.open.0).max(1) as f64 {
+            return false;
+        }
+    }
+    let rd = unpack(rec);
+    let score = rd.score as i32;
+    if o.decided.0 > 0 && score.abs() >= o.decided.0 && uni(r, 3) >= o.decided.1 {
+        return false;
+    }
+    let pieces = rd.occ.count_ones();
+    if o.agree {
+        // The chance our model gives the game's actual result (white's view).
+        let (a, b) = ironrook::search::wdl_params(pieces);
+        let (w, l) = (1.0 / (1.0 + ((a - score as f64) / b).exp()), 1.0 / (1.0 + ((a + score as f64) / b).exp()));
+        let p = match rd.result {
+            2 => w,
+            0 => l,
+            _ => 1.0 - w - l,
+        };
+        if uni(r, 4) >= p {
+            return false;
+        }
+    }
+    if o.quiet {
+        let pos = rd.position();
+        if pos.in_check() || rd.best.is_capture() {
+            return false;
+        }
+    }
+    if o.balance {
+        let pc = (pieces as usize).min(32);
+        let k = BALANCE.with(|b| {
+            let (seen, share, n) = &mut *b.borrow_mut();
+            seen[pc] += 1;
+            *n += 1;
+            if n.is_multiple_of(4096) {
+                // Keep share per count: target / observed, the scarcest count at 1.
+                let total = *n as f64;
+                let tsum: f64 = (2..=32).map(balance_target).sum();
+                let ratio = |c: usize| (balance_target(c) / tsum) / (seen[c] as f64 / total);
+                let best = (2..=32).filter(|&c| seen[c] as f64 / total > 0.002).map(ratio).fold(0.0, f64::max);
+                for c in 2..=32 {
+                    share[c] = if seen[c] == 0 || best == 0.0 { 1.0 } else { (ratio(c) / best).clamp(0.025, 1.0) };
+                }
+            }
+            share[pc]
+        });
+        if uni(r, 5) >= k {
+            return false;
+        }
+    }
+    true
+}
 
 thread_local! {
     static BUF: RefCell<(Vec<u32>, Vec<u16>)> = RefCell::new((Vec::with_capacity(64), Vec::with_capacity(512)));
@@ -122,7 +256,7 @@ fn fill(pos: &Position, layout: &[u8; 64], x: &Layout, persp: usize, psq_out: &m
 }
 
 fn mapper(inputs: &ModelInputs<InputTy>, x: Layout, wdl: f32, layout: [u8; 64]) -> ModelInputsMapper<Rec> {
-    ModelInputsMapper::build(inputs, move |rec: &Rec, _step, (((((stm_psq, ntm_psq), stm_x), ntm_x), out_bucket), target)| {
+    ModelInputsMapper::build(inputs, move |rec: &Rec, step, ((((((stm_psq, ntm_psq), stm_x), ntm_x), out_bucket), target), curve)| {
         let r = unpack(&rec.0);
         let pos = r.position();
         let stm = pos.stm;
@@ -135,7 +269,21 @@ fn mapper(inputs: &ModelInputs<InputTy>, x: Layout, wdl: f32, layout: [u8; 64]) 
         } else {
             (-f32::from(r.score), 1.0 - f32::from(r.result) / 2.0)
         };
-        target[0] = wdl * result + (1.0 - wdl) / (1.0 + (-score / 400.0).exp());
+        let pieces = pos.occ().count_ones();
+        let o = OPTS.get().expect("options");
+        target[0] = if o.wdl_loss {
+            // Expected score from our model; score weight lambda on a schedule with a mid-run dip.
+            let done = step.total_batches() as f32 / (step.final_superbatch() * step.batches_per_superbatch()) as f32;
+            let t = done.clamp(0.0, 1.0);
+            let lambda = (o.lambda_start + (o.lambda_end - o.lambda_start) * t - o.lambda_dip * (std::f32::consts::PI * t).sin()).clamp(0.0, 1.0);
+            lambda * expected(f64::from(score), pieces) as f32 + (1.0 - lambda) * result
+        } else {
+            wdl * result + (1.0 - wdl) / (1.0 + (-score / 400.0).exp())
+        };
+        // The net's output (x 400 = our score units) through the same model: slope and offset.
+        let (a, b) = ironrook::search::wdl_params(pieces);
+        curve[0] = (400.0 / b) as f32;
+        curve[1] = (a / b) as f32;
         if DEBUG_LEFT.fetch_sub(1, std::sync::atomic::Ordering::Relaxed) > 0 {
             let n = |v: &[i32]| v.iter().take_while(|&&f| f >= 0).count();
             println!(
@@ -174,6 +322,40 @@ fn main() {
     assert!(l1_size == 16 || l1_size == 32, "l1 must be 16 or 32");
     let layout = layout64(kb);
     let psq_inputs = 768 * kb;
+    // Which positions train, and the loss (module comment); filter=1 sets every filter's default.
+    let all = get("filter", "0") == "1";
+    let flag = |k: &str| get(k, if all { "1" } else { "0" }) == "1";
+    let pair = |k: &str, d: &str| -> (f64, f64) {
+        let v = get(k, d);
+        let (a, b) = v.split_once(',').unwrap_or_else(|| panic!("{k}=a,b"));
+        (a.parse().unwrap(), b.parse().unwrap())
+    };
+    let open = pair("open", if all { "12,28" } else { "0,0" });
+    let decided = pair("decided", if all { "1200,0.25" } else { "0,1" });
+    let opts = Opts {
+        wdl_loss: get("loss", "mse") == "wdl",
+        lambda_start: get("lambda_start", "0.9").parse().unwrap(),
+        lambda_end: get("lambda_end", "0.9").parse().unwrap(),
+        lambda_dip: get("lambda_dip", "0.2").parse().unwrap(),
+        quiet: flag("quiet"),
+        agree: flag("agree"),
+        skip: get("skip", if all { "2" } else { "0" }).parse().unwrap(),
+        open: (open.0 as u32, open.1 as u32),
+        decided: (decided.0 as i32, decided.1),
+        balance: flag("balance"),
+    };
+    OPTS.set(opts).ok();
+    let filtering = opts.skip > 0 || opts.quiet || opts.agree || opts.open.1 > 0 || opts.decided.0 > 0 || opts.balance;
+    let pow: f32 = get("pow", "2.5").parse().unwrap();
+    let asym: f32 = get("asym", "0.25").parse().unwrap();
+    let bucket_lr: f32 = get("bucket_lr", "1.0").parse().unwrap();
+    let threat_lr: f32 = get("threat_lr", "1.0").parse().unwrap();
+    let ft_decay: f32 = get("ft_decay", "0.01").parse().unwrap();
+    let dense_decay: f32 = get("dense_decay", "0.01").parse().unwrap();
+    println!(
+        "loss {} (pow {pow}, asym {asym}, lambda {}->{} dip {}), filters: quiet {} agree {} skip {} open {:?} decided {:?} balance {}; lr x{bucket_lr} buckets, x{threat_lr} threats; decay ft {ft_decay} dense {dense_decay}",
+        if opts.wdl_loss { "wdl" } else { "mse" }, opts.lambda_start, opts.lambda_end, opts.lambda_dip, opts.quiet, opts.agree, opts.skip, opts.open, opts.decided, opts.balance
+    );
     let x = Layout::new(sets.contains("threats"), sets.contains("pairs"), sets.contains("hm"));
     let resume = args.get("resume").cloned();
     DEBUG_LEFT.store(get("debug", "0").parse().unwrap(), std::sync::atomic::Ordering::Relaxed);
@@ -186,12 +368,17 @@ fn main() {
         .add_sparse("stm/x", (x.rows, 1), MAX_X)
         .add_sparse("ntm/x", (x.rows, 1), MAX_X)
         .add_sparse("buckets", (OUTPUT_BUCKETS, 1), 1)
-        .add_dense("targets", (1, 1));
+        .add_dense("targets", (1, 1))
+        .add_dense("curve", (2, 1));
 
-    let defn = ModelDefinition::build(&inputs, |builder, (((((stm_psq, ntm_psq), stm_x), ntm_x), out_bucket), target)| {
+    let defn = ModelDefinition::build(&inputs, |builder, ((((((stm_psq, ntm_psq), stm_x), ntm_x), out_bucket), target), curve)| {
         let l0f = builder.new_weights("l0f", (hidden, 768), InitSettings::Zeroed);
-        let psq_init = InitSettings::Normal { mean: 0.0, stdev: (2.0f32 / 32.0).sqrt() };
+        // Trained as v with weight bucket_lr * v: Adam then moves these rows bucket_lr times as fast.
+        let psq_init = InitSettings::Normal { mean: 0.0, stdev: (2.0f32 / 32.0).sqrt() / bucket_lr };
         let mut l0w = builder.new_weights("l0w", (hidden, psq_inputs), psq_init);
+        if bucket_lr != 1.0 {
+            l0w = l0w * bucket_lr;
+        }
         l0w = l0w + l0f.repeat(kb);
         if ft8 {
             l0w = l0w.clip_pass_through_grad(-FT8_MAX, FT8_MAX);
@@ -208,7 +395,15 @@ fn main() {
         let l2 = builder.new_affine("l2", l1_size, OUTPUT_BUCKETS * L2);
         let l3 = builder.new_affine("l3", L2, OUTPUT_BUCKETS);
 
-        let ft = |psq, xin, start, end| (l0x.slice(start, end).forward(xin) + l0w.slice_rows(start, end).matmul(psq)).crelu();
+        // The extra rows scaled after the sparse product (threat_lr: as bucket_lr above).
+        let ft = |psq, xin, start, end| {
+            let xpart = if threat_lr == 1.0 {
+                l0x.slice(start, end).forward(xin)
+            } else {
+                l0x.weights.slice_rows(start, end).matmul(xin) * threat_lr + l0x.bias.slice_rows(start, end)
+            };
+            (xpart + l0w.slice_rows(start, end).matmul(psq)).crelu()
+        };
         let stm_hidden = ft(stm_psq, stm_x, 0, hidden / 2) * ft(stm_psq, stm_x, hidden / 2, hidden);
         let ntm_hidden = ft(ntm_psq, ntm_x, 0, hidden / 2) * ft(ntm_psq, ntm_x, hidden / 2, hidden);
 
@@ -216,7 +411,16 @@ fn main() {
         let hl2 = l1.forward(hl1).select(out_bucket).screlu();
         let hl3 = l2.forward(hl2).select(out_bucket).screlu();
         let output = l3.forward(hl3).select(out_bucket);
-        let loss = output.sigmoid().squared_error(target);
+        let loss = if opts.wdl_loss {
+            // Expected score through our model: (1 + sig(z - a/b) - sig(-z - a/b)) / 2, z = 400 out / b.
+            let z = output * curve.slice_rows(0, 1);
+            let k0 = curve.slice_rows(1, 2);
+            let e = ((z - k0).sigmoid() - ((-z) - k0).sigmoid() + 1.0) * 0.5;
+            let d = e - target;
+            d.abs_pow(pow) + d.relu().abs_pow(pow) * asym
+        } else {
+            output.sigmoid().squared_error(target)
+        };
         (Some(loss.reduce_sum_batch()), vec![("output".to_string(), output)])
     });
 
@@ -228,12 +432,14 @@ fn main() {
     // 16-bit piece-square weights: folded within +-1.98 (0.99 each for bucket
     // and factoriser); 8-bit extra-input rows within +-127/255; l1 within
     // +-1.98 (the default: 8 bits in the engine); the rest is f32 there.
-    let half = AdamWParams { max_weight: 0.99, min_weight: -0.99, ..Default::default() };
-    optimiser.set_params_for_weight("l0w", half);
+    // (Bounds of the scaled parts in their own units: the weight is lr x v.)
+    let half = AdamWParams { max_weight: 0.99, min_weight: -0.99, decay: ft_decay, ..Default::default() };
+    optimiser.set_params_for_weight("l0w", AdamWParams { max_weight: 0.99 / bucket_lr, min_weight: -0.99 / bucket_lr, ..half });
     optimiser.set_params_for_weight("l0f", half);
-    let x8 = AdamWParams { max_weight: FT8_MAX, min_weight: -FT8_MAX, ..Default::default() };
+    let x8 = AdamWParams { max_weight: FT8_MAX / threat_lr, min_weight: -FT8_MAX / threat_lr, decay: ft_decay, ..Default::default() };
     optimiser.set_params_for_weight("l0xw", x8);
-    let free = AdamWParams { max_weight: 1e4, min_weight: -1e4, ..Default::default() };
+    optimiser.set_params_for_weight("l1w", AdamWParams { decay: dense_decay, ..Default::default() });
+    let free = AdamWParams { max_weight: 1e4, min_weight: -1e4, decay: dense_decay, ..Default::default() };
     for w in ["l1b", "l2w", "l2b", "l3w", "l3b"] {
         optimiser.set_params_for_weight(w, free);
     }
@@ -246,10 +452,10 @@ fn main() {
         SavedFormat::id("l0w").transform(move |store, weights| {
             let factoriser = store.get("l0f").values.f32().repeat(kb);
             let lim = if ft8 { FT8_MAX } else { f32::MAX };
-            weights.into_iter().zip(factoriser).map(|(a, b)| (a + b).clamp(-lim, lim)).collect()
+            weights.into_iter().zip(factoriser).map(|(a, b)| (a * bucket_lr + b).clamp(-lim, lim)).collect()
         }),
         SavedFormat::id("l0xb"),
-        SavedFormat::id("l0xw"),
+        SavedFormat::id("l0xw").transform(move |_, weights| weights.into_iter().map(|w| w * threat_lr).collect()),
         SavedFormat::id("l1w").transpose(),
         SavedFormat::id("l1b"),
         SavedFormat::id("l2w").transpose(),
@@ -258,7 +464,7 @@ fn main() {
         SavedFormat::id("l3b"),
     ];
 
-    let reader = RecordReader { files: Arc::new(files), seed, threads, convert: |r| Rec(r.try_into().unwrap()) };
+    let reader = RecordReader { files: Arc::new(files), seed, threads, convert: |r| Rec(r.try_into().unwrap()), keep: if filtering { Some(keep) } else { None } };
     let net_id = std::path::Path::new(&out).file_name().unwrap().to_string_lossy().to_string();
     let lr_schedule = if get("schedule", "exp") == "cosine" {
         CosineDecayLR { initial_lr, final_lr, final_superbatch: superbatches }.boxed()

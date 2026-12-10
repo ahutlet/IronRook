@@ -8,7 +8,7 @@
 //! | 25     | halfmove clock (saturating at 255) |
 //! | 26..28 | search score in centipawns, white's point of view, i16 LE |
 //! | 28     | game result, white's point of view: 0 loss, 1 draw, 2 win |
-//! | 29     | reserved, 0 |
+//! | 29     | plies since the self-play game's recorded start + 1, saturating at 255 (0: unknown; records unpacked before 2026-12-10) |
 //! | 30..32 | the move the search chose, u16 LE (engine encoding) |
 
 use crate::position::Position;
@@ -25,6 +25,8 @@ pub struct Record {
     pub score: i16,
     pub result: u8,
     pub best: Move,
+    /// Plies since the game's recorded start + 1 (0: unknown).
+    pub ply1: u8,
 }
 
 /// Packs a position (result left as a draw until the game ends).
@@ -49,6 +51,11 @@ pub fn pack(pos: &Position, score_white: i16, best: Move) -> [u8; RECORD_SIZE] {
     r
 }
 
+/// Sets a record's ply (plies since its game's recorded start).
+pub fn set_ply(r: &mut [u8], ply: usize) {
+    r[29] = (ply + 1).min(255) as u8;
+}
+
 pub fn set_result(r: &mut [u8], result_white: u8) {
     r[28] = result_white;
 }
@@ -64,6 +71,7 @@ pub fn unpack(r: &[u8]) -> Record {
         score: i16::from_le_bytes([r[26], r[27]]),
         result: r[28],
         best: Move(u16::from_le_bytes([r[30], r[31]])),
+        ply1: r[29],
     }
 }
 

@@ -10,7 +10,7 @@
 //! Appends, so a stopped run can be restarted on the same file. Touch
 //! `<out>.stop` to make every thread finish its game and exit.
 
-use crate::data::{RECORD_SIZE, pack, set_result};
+use crate::data::{RECORD_SIZE, pack, set_ply, set_result};
 use crate::movegen::{MoveList, generate_all};
 use crate::params::{P, get};
 use crate::position::{Position, START_FEN};
@@ -206,10 +206,11 @@ impl GameData {
     pub fn records(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.positions() * RECORD_SIZE);
         let mut pos = self.start.clone();
-        for &(m, score) in &self.moves {
+        for (ply, &(m, score)) in self.moves.iter().enumerate() {
             if score != SKIP && game_ply(&pos) >= skip_plies() {
                 let mut rec = pack(&pos, score, m);
                 set_result(&mut rec, self.result);
+                set_ply(&mut rec, ply);
                 out.extend_from_slice(&rec);
             }
             pos.make(m);
@@ -241,12 +242,13 @@ impl GameData {
         let mut out = Vec::with_capacity(self.positions() * RECORD_SIZE);
         let mut changed = 0;
         let mut pos = self.start.clone();
-        for &(m, score) in &self.moves {
+        for (ply, &(m, score)) in self.moves.iter().enumerate() {
             if score != SKIP && game_ply(&pos) >= skip_plies() {
                 let label = if covered(&pos) { tb_result(&pos).unwrap_or(base) } else { base };
                 changed += (label != self.result) as usize;
                 let mut rec = pack(&pos, score, m);
                 set_result(&mut rec, label);
+                set_ply(&mut rec, ply);
                 out.extend_from_slice(&rec);
             }
             pos.make(m);
