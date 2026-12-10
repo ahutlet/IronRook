@@ -1221,8 +1221,9 @@ fn block_layout(l1_w: &[i8], buckets: usize, hidden: usize, l1: usize) -> Vec<i8
     out
 }
 
-/// L1's integer sums for all N outputs: N / 16 chunks of 16 (a block is
-/// 4·N bytes; chunk c starts 64·c bytes into it).
+/// L1's integer sums for all N outputs where no single-pass kernel exists:
+/// N / 16 chunks of 16 (a block is 4·N bytes; chunk c starts 64·c bytes into it).
+#[cfg(not(any(all(target_arch = "x86_64", target_feature = "avx2"), all(target_arch = "aarch64", target_feature = "dotprod"))))]
 #[inline(always)]
 fn l1_sums<const N: usize>(s: &[u8], blocks: &[i8], h: usize) -> [i32; N] {
     let mut z = [0i32; N];
@@ -1233,6 +1234,7 @@ fn l1_sums<const N: usize>(s: &[u8], blocks: &[i8], h: usize) -> [i32; N] {
 }
 
 /// The same over the listed non-zero blocks only.
+#[cfg(not(any(all(target_arch = "x86_64", target_feature = "avx2"), all(target_arch = "aarch64", target_feature = "dotprod"))))]
 #[inline(always)]
 fn l1_sparse<const N: usize>(s: &[u8], blocks: &[i8], nz: &[u16]) -> [i32; N] {
     let mut z = [0i32; N];
@@ -1250,27 +1252,36 @@ fn l1_sparse<const N: usize>(s: &[u8], blocks: &[i8], nz: &[u16]) -> [i32; N] {
 /// two a cycle: L1 was load-bound (102 ns for H = 1024 on Tiger Lake).
 /// 8 blocks per step into 8 independent sums hide the latency. Exact.
 #[cfg(all(target_arch = "x86_64", target_feature = "avx512vnni", target_feature = "avx512vl"))]
-fn l1_sums16(s: &[u8], blocks: &[i8], h: usize, stride: usize, off: usize) -> [i32; 16] {
+fn l1_sums<const N: usize>(s: &[u8], blocks: &[i8], h: usize) -> [i32; N] {
     use std::arch::x86_64::*;
-    let mut z = [0i32; 16];
-    assert!(h.is_multiple_of(32) && s.len() >= h && off + 64 <= stride && blocks.len() >= h / 4 * stride);
-    // SAFETY: AVX-512 VNNI is enabled; the reads stay inside `s` (h bytes)
-    // and `blocks` (h · L1 bytes); `z` holds 16 i32.
+    // One pass over the inputs for all N outputs: per block, one broadcast and
+    // one 64-byte load + `vpdpbusd` per 16 outputs. Eight accumulators in all
+    // (8 sets of 1 at N = 16, 4 sets of 2 at N = 32) hide the latency.
+    let (c_n, u_n) = (N / 16, 8 / (N / 16));
+    let mut z = [0i32; N];
+    assert!((N == 16 || N == 32) && h.is_multiple_of(32) && s.len() >= h && blocks.len() >= h * N);
+    // SAFETY: AVX-512 VNNI is enabled; block q's weights are bytes q·4N ..
+    // (q + 1)·4N of `blocks` (h/4 blocks), its inputs bytes 4q .. 4q + 4 of `s`.
     unsafe {
-        let mut a = [_mm512_setzero_si512(); 8];
-        for g in 0..h / 32 {
-            for (u, acc) in a.iter_mut().enumerate() {
-                let q = 8 * g + u;
-                let x = _mm512_set1_epi32(std::ptr::read_unaligned(s.as_ptr().add(4 * q) as *const i32));
-                let w = _mm512_loadu_si512(blocks.as_ptr().add(q * stride + off) as *const _);
-                *acc = _mm512_dpbusd_epi32(*acc, x, w);
+        let mut a = [[_mm512_setzero_si512(); 2]; 8];
+        let mut q = 0;
+        while q < h / 4 {
+            for (u, set) in a.iter_mut().enumerate().take(u_n) {
+                let x = _mm512_set1_epi32(std::ptr::read_unaligned(s.as_ptr().add(4 * (q + u)) as *const i32));
+                let w = blocks.as_ptr().add((q + u) * 4 * N);
+                for (c, acc) in set.iter_mut().enumerate().take(c_n) {
+                    *acc = _mm512_dpbusd_epi32(*acc, x, _mm512_loadu_si512(w.add(64 * c) as *const _));
+                }
             }
+            q += u_n;
         }
-        let r = _mm512_add_epi32(
-            _mm512_add_epi32(_mm512_add_epi32(a[0], a[1]), _mm512_add_epi32(a[2], a[3])),
-            _mm512_add_epi32(_mm512_add_epi32(a[4], a[5]), _mm512_add_epi32(a[6], a[7])),
-        );
-        _mm512_storeu_si512(z.as_mut_ptr() as *mut _, r);
+        for c in 0..c_n {
+            let mut r = a[0][c];
+            for set in a.iter().take(u_n).skip(1) {
+                r = _mm512_add_epi32(r, set[c]);
+            }
+            _mm512_storeu_si512(z.as_mut_ptr().add(16 * c) as *mut _, r);
+        }
     }
     z
 }
@@ -1278,28 +1289,33 @@ fn l1_sums16(s: &[u8], blocks: &[i8], h: usize, stride: usize, off: usize) -> [i
 /// x86 with AVX2, dense: per block of 4 inputs, `vpmaddubsw` + `vpmaddwd`
 /// give its dot products for 8 outputs per register. Exact integers.
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2", not(all(target_feature = "avx512vnni", target_feature = "avx512vl"))))]
-fn l1_sums16(s: &[u8], blocks: &[i8], h: usize, stride: usize, off: usize) -> [i32; 16] {
+fn l1_sums<const N: usize>(s: &[u8], blocks: &[i8], h: usize) -> [i32; N] {
     use std::arch::x86_64::*;
-    let mut z = [0i32; 16];
-    assert!(s.len() >= h && off + 64 <= stride && blocks.len() >= h / 4 * stride);
-    // SAFETY: compiled only with AVX2; the reads stay inside `s` (h bytes)
-    // and `blocks` (h · L1 bytes); `z` holds 16 i32.
+    // One pass over the inputs: per block, `vpmaddubsw` + `vpmaddwd` give
+    // 8 outputs per register (N / 8 registers); two blocks per step into two
+    // independent sets.
+    let r_n = N / 8;
+    let mut z = [0i32; N];
+    assert!((N == 16 || N == 32) && h.is_multiple_of(8) && s.len() >= h && blocks.len() >= h * N);
+    // SAFETY: AVX2 is enabled; block q's weights are bytes q·4N .. (q + 1)·4N
+    // of `blocks`, its inputs bytes 4q .. 4q + 4 of `s`.
     unsafe {
         let ones = _mm256_set1_epi16(1);
-        let mut a = [_mm256_setzero_si256(); 4];
+        let mut a = [[_mm256_setzero_si256(); 4]; 2];
         for g in 0..h / 8 {
-            for u in 0..2 {
+            for (u, set) in a.iter_mut().enumerate() {
                 let q = 2 * g + u;
                 let x = _mm256_set1_epi32(std::ptr::read_unaligned(s.as_ptr().add(4 * q) as *const i32));
-                let w = blocks.as_ptr().add(q * stride + off);
-                let p0 = _mm256_maddubs_epi16(x, _mm256_loadu_si256(w as *const __m256i));
-                let p1 = _mm256_maddubs_epi16(x, _mm256_loadu_si256(w.add(32) as *const __m256i));
-                a[2 * u] = _mm256_add_epi32(a[2 * u], _mm256_madd_epi16(p0, ones));
-                a[2 * u + 1] = _mm256_add_epi32(a[2 * u + 1], _mm256_madd_epi16(p1, ones));
+                let w = blocks.as_ptr().add(q * 4 * N);
+                for (r, acc) in set.iter_mut().enumerate().take(r_n) {
+                    let p = _mm256_maddubs_epi16(x, _mm256_loadu_si256(w.add(32 * r) as *const __m256i));
+                    *acc = _mm256_add_epi32(*acc, _mm256_madd_epi16(p, ones));
+                }
             }
         }
-        _mm256_storeu_si256(z.as_mut_ptr() as *mut __m256i, _mm256_add_epi32(a[0], a[2]));
-        _mm256_storeu_si256(z.as_mut_ptr().add(8) as *mut __m256i, _mm256_add_epi32(a[1], a[3]));
+        for r in 0..r_n {
+            _mm256_storeu_si256(z.as_mut_ptr().add(8 * r) as *mut __m256i, _mm256_add_epi32(a[0][r], a[1][r]));
+        }
     }
     z
 }
@@ -1311,40 +1327,39 @@ fn l1_sums16(s: &[u8], blocks: &[i8], h: usize, stride: usize, off: usize) -> [i
 /// that block's 4-term dot product to 4 outputs. 16 independent sums (4 per
 /// lane) keep the multiply units busy instead of waiting on each other. Exact.
 #[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
-fn l1_sums16(s: &[u8], blocks: &[i8], h: usize, stride: usize, off: usize) -> [i32; 16] {
+fn l1_sums<const N: usize>(s: &[u8], blocks: &[i8], h: usize) -> [i32; N] {
     use std::arch::aarch64::*;
-    let mut z = [0i32; 16];
-    assert!(h % 16 == 0 && s.len() >= h && off + 64 <= stride && blocks.len() >= h / 4 * stride);
-    // SAFETY: NEON and dotprod are enabled; h is a multiple of 16, `s` holds
-    // h bytes and `blocks` h * L1 bytes, so every 16- and 64-byte read is inside.
+    // One pass, 16 inputs (4 blocks, one per lane of `x`) per step: `sdot` by
+    // lane adds a block's 4-term products to 4 outputs; N / 4 output vectors.
+    // Lane k goes to set k % S (S = 4 at N = 16, 2 at N = 32: 16 accumulators).
+    let (v_n, sets) = (N / 4, 16 / (N / 4));
+    let mut z = [0i32; N];
+    assert!((N == 16 || N == 32) && h % 16 == 0 && s.len() >= h && blocks.len() >= h * N);
+    // SAFETY: NEON and dotprod are enabled; h is a multiple of 16; block q's
+    // weights are bytes q·4N .. (q + 1)·4N of `blocks`, every 16-byte read inside.
     unsafe {
-        let mut a = [vdupq_n_s32(0); 16];
+        let mut a = [[vdupq_n_s32(0); 8]; 4];
         for g in 0..h / 16 {
             let x = vld1q_s8(s.as_ptr().add(16 * g) as *const i8);
-            let w = blocks.as_ptr().add(4 * g * stride + off);
-            let w0 = vld1q_s8_x4(w);
-            let w1 = vld1q_s8_x4(w.add(stride));
-            let w2 = vld1q_s8_x4(w.add(2 * stride));
-            let w3 = vld1q_s8_x4(w.add(3 * stride));
-            a[0] = vdotq_laneq_s32::<0>(a[0], w0.0, x);
-            a[1] = vdotq_laneq_s32::<0>(a[1], w0.1, x);
-            a[2] = vdotq_laneq_s32::<0>(a[2], w0.2, x);
-            a[3] = vdotq_laneq_s32::<0>(a[3], w0.3, x);
-            a[4] = vdotq_laneq_s32::<1>(a[4], w1.0, x);
-            a[5] = vdotq_laneq_s32::<1>(a[5], w1.1, x);
-            a[6] = vdotq_laneq_s32::<1>(a[6], w1.2, x);
-            a[7] = vdotq_laneq_s32::<1>(a[7], w1.3, x);
-            a[8] = vdotq_laneq_s32::<2>(a[8], w2.0, x);
-            a[9] = vdotq_laneq_s32::<2>(a[9], w2.1, x);
-            a[10] = vdotq_laneq_s32::<2>(a[10], w2.2, x);
-            a[11] = vdotq_laneq_s32::<2>(a[11], w2.3, x);
-            a[12] = vdotq_laneq_s32::<3>(a[12], w3.0, x);
-            a[13] = vdotq_laneq_s32::<3>(a[13], w3.1, x);
-            a[14] = vdotq_laneq_s32::<3>(a[14], w3.2, x);
-            a[15] = vdotq_laneq_s32::<3>(a[15], w3.3, x);
+            let w = blocks.as_ptr().add(16 * g * N);
+            for v in 0..v_n {
+                a[0][v] = vdotq_laneq_s32::<0>(a[0][v], vld1q_s8(w.add(16 * v)), x);
+            }
+            for v in 0..v_n {
+                a[1 % sets][v] = vdotq_laneq_s32::<1>(a[1 % sets][v], vld1q_s8(w.add(4 * N + 16 * v)), x);
+            }
+            for v in 0..v_n {
+                a[2 % sets][v] = vdotq_laneq_s32::<2>(a[2 % sets][v], vld1q_s8(w.add(8 * N + 16 * v)), x);
+            }
+            for v in 0..v_n {
+                a[3 % sets][v] = vdotq_laneq_s32::<3>(a[3 % sets][v], vld1q_s8(w.add(12 * N + 16 * v)), x);
+            }
         }
-        for v in 0..4 {
-            let r = vaddq_s32(vaddq_s32(a[v], a[4 + v]), vaddq_s32(a[8 + v], a[12 + v]));
+        for v in 0..v_n {
+            let mut r = a[0][v];
+            for set in a.iter().take(sets).skip(1) {
+                r = vaddq_s32(r, set[v]);
+            }
             vst1q_s32(z.as_mut_ptr().add(4 * v), r);
         }
     }
@@ -1584,36 +1599,42 @@ fn find_nnz(s: &[u8], nz: &mut [u16; NZ_LEN]) -> usize {
 /// activations in every lane and one `sdot` per 4 outputs; 4 blocks per step
 /// into 16 independent sums. Exact.
 #[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
-fn l1_sparse16(s: &[u8], blocks: &[i8], nz: &[u16], stride: usize, off: usize) -> [i32; 16] {
+fn l1_sparse<const N: usize>(s: &[u8], blocks: &[i8], nz: &[u16]) -> [i32; N] {
     use std::arch::aarch64::*;
-    let mut z = [0i32; 16];
-    // Indices come from `find_nnz` over `s`; clamping them (one instruction)
-    // keeps every read in bounds whatever the list holds.
-    let last = (s.len() / 4).min(blocks.len() / stride).checked_sub(1).expect("empty L1 input");
+    // One pass over the listed blocks: the block's 4 activations in every lane
+    // and one `sdot` per 4 outputs (N / 4 vectors); blocks alternate between
+    // sets (4 at N = 16, 2 at N = 32: 16 accumulators).
+    let (v_n, sets) = (N / 4, 16 / (N / 4));
+    let mut z = [0i32; N];
+    // Indices come from `find_nnz` over `s`; clamping them keeps every read in bounds.
+    let last = (s.len() / 4).min(blocks.len() / (4 * N)).checked_sub(1).expect("empty L1 input");
     // SAFETY: NEON and dotprod are enabled; every block index is clamped to
-    // `last`, so its 4 inputs and 64 weight bytes are inside `s` and `blocks`.
+    // `last`, so its 4 inputs and 4N weight bytes are inside `s` and `blocks`.
     unsafe {
-        let mut a = [vdupq_n_s32(0); 16];
-        let step = |a: &mut [int32x4_t], q: usize| {
+        let mut a = [[vdupq_n_s32(0); 8]; 4];
+        let step = |set: &mut [int32x4_t; 8], q: u16| {
+            let q = (q as usize).min(last);
             let x = vreinterpretq_s8_u32(vld1q_dup_u32(s.as_ptr().add(4 * q) as *const u32));
-            let w = vld1q_s8_x4(blocks.as_ptr().add(q * stride + off));
-            a[0] = vdotq_s32(a[0], w.0, x);
-            a[1] = vdotq_s32(a[1], w.1, x);
-            a[2] = vdotq_s32(a[2], w.2, x);
-            a[3] = vdotq_s32(a[3], w.3, x);
+            let w = blocks.as_ptr().add(q * 4 * N);
+            for (v, acc) in set.iter_mut().enumerate().take(v_n) {
+                *acc = vdotq_s32(*acc, vld1q_s8(w.add(16 * v)), x);
+            }
         };
-        let chunks = nz.chunks_exact(4);
+        let chunks = nz.chunks_exact(sets);
         let rest = chunks.remainder();
         for c in chunks {
-            for (u, &q) in c.iter().enumerate() {
-                step(&mut a[4 * u..4 * u + 4], (q as usize).min(last));
+            for (set, &q) in a.iter_mut().zip(c) {
+                step(set, q);
             }
         }
-        for (u, &q) in rest.iter().enumerate() {
-            step(&mut a[4 * u..4 * u + 4], (q as usize).min(last));
+        for (set, &q) in a.iter_mut().zip(rest) {
+            step(set, q);
         }
-        for v in 0..4 {
-            let r = vaddq_s32(vaddq_s32(a[v], a[4 + v]), vaddq_s32(a[8 + v], a[12 + v]));
+        for v in 0..v_n {
+            let mut r = a[0][v];
+            for set in a.iter().take(sets).skip(1) {
+                r = vaddq_s32(r, set[v]);
+            }
             vst1q_s32(z.as_mut_ptr().add(4 * v), r);
         }
     }
@@ -1626,38 +1647,44 @@ fn l1_sparse16(s: &[u8], blocks: &[i8], nz: &[u16], stride: usize, off: usize) -
 /// (the dense kernel streams all 16 KB of the bucket's weights). 8 blocks per
 /// step into independent sums hide the latency. Exact.
 #[cfg(all(target_arch = "x86_64", target_feature = "avx512vnni", target_feature = "avx512vl"))]
-fn l1_sparse16(s: &[u8], blocks: &[i8], nz: &[u16], stride: usize, off: usize) -> [i32; 16] {
+fn l1_sparse<const N: usize>(s: &[u8], blocks: &[i8], nz: &[u16]) -> [i32; N] {
     use std::arch::x86_64::*;
-    let mut z = [0i32; 16];
-    // Indices come from `find_nnz` over `s`; clamping them (one instruction)
-    // keeps every read in bounds whatever the list holds.
-    let last = (s.len() / 4).min(blocks.len() / stride).checked_sub(1).expect("empty L1 input");
-    // SAFETY: AVX-512 VNNI is enabled; every block index is clamped to
-    // `last`, so its 4 inputs and 64 weight bytes are inside `s` and `blocks`;
-    // `z` holds 16 i32.
+    // One pass over the listed blocks: per block one broadcast and one 64-byte
+    // load + `vpdpbusd` per 16 outputs; blocks alternate between sets (8 sets
+    // of 1 at N = 16, 4 of 2 at N = 32).
+    let (c_n, u_n) = (N / 16, 8 / (N / 16));
+    let mut z = [0i32; N];
+    // Indices come from `find_nnz` over `s`; clamping them keeps every read in bounds.
+    let last = (s.len() / 4).min(blocks.len() / (4 * N)).checked_sub(1).expect("empty L1 input");
+    // SAFETY: AVX-512 VNNI is enabled; every block index is clamped to `last`,
+    // so its 4 inputs and 4N weight bytes are inside `s` and `blocks`.
     unsafe {
-        let mut a = [_mm512_setzero_si512(); 8];
-        let step = |acc: &mut __m512i, q: u16| {
+        let mut a = [[_mm512_setzero_si512(); 2]; 8];
+        let step = |set: &mut [__m512i; 2], q: u16| {
             let q = (q as usize).min(last);
             let x = _mm512_set1_epi32(std::ptr::read_unaligned(s.as_ptr().add(4 * q) as *const i32));
-            let w = _mm512_loadu_si512(blocks.as_ptr().add(q * stride + off) as *const _);
-            *acc = _mm512_dpbusd_epi32(*acc, x, w);
+            let w = blocks.as_ptr().add(q * 4 * N);
+            for (c, acc) in set.iter_mut().enumerate().take(c_n) {
+                *acc = _mm512_dpbusd_epi32(*acc, x, _mm512_loadu_si512(w.add(64 * c) as *const _));
+            }
         };
-        let chunks = nz.chunks_exact(8);
+        let chunks = nz.chunks_exact(u_n);
         let rest = chunks.remainder();
         for c in chunks {
-            for (acc, &q) in a.iter_mut().zip(c) {
-                step(acc, q);
+            for (set, &q) in a.iter_mut().zip(c) {
+                step(set, q);
             }
         }
-        for (acc, &q) in a.iter_mut().zip(rest) {
-            step(acc, q);
+        for (set, &q) in a.iter_mut().zip(rest) {
+            step(set, q);
         }
-        let r = _mm512_add_epi32(
-            _mm512_add_epi32(_mm512_add_epi32(a[0], a[1]), _mm512_add_epi32(a[2], a[3])),
-            _mm512_add_epi32(_mm512_add_epi32(a[4], a[5]), _mm512_add_epi32(a[6], a[7])),
-        );
-        _mm512_storeu_si512(z.as_mut_ptr() as *mut _, r);
+        for c in 0..c_n {
+            let mut r = a[0][c];
+            for set in a.iter().take(u_n).skip(1) {
+                r = _mm512_add_epi32(r, set[c]);
+            }
+            _mm512_storeu_si512(z.as_mut_ptr().add(16 * c) as *mut _, r);
+        }
     }
     z
 }
@@ -1670,39 +1697,45 @@ fn l1_sparse16(s: &[u8], blocks: &[i8], nz: &[u16], stride: usize, off: usize) -
     target_feature = "avx2",
     not(all(target_feature = "avx512vnni", target_feature = "avx512vl"))
 ))]
-fn l1_sparse16(s: &[u8], blocks: &[i8], nz: &[u16], stride: usize, off: usize) -> [i32; 16] {
+fn l1_sparse<const N: usize>(s: &[u8], blocks: &[i8], nz: &[u16]) -> [i32; N] {
     use std::arch::x86_64::*;
-    let mut z = [0i32; 16];
-    // Indices come from `find_nnz` over `s`; clamping them (one instruction)
-    // keeps every read in bounds whatever the list holds.
-    let last = (s.len() / 4).min(blocks.len() / stride).checked_sub(1).expect("empty L1 input");
+    // One pass over the listed blocks: `vpmaddubsw` + `vpmaddwd`, 8 outputs
+    // per register (N / 8); blocks alternate between sets (4 at N = 16, 2 at N = 32).
+    let (r_n, sets) = (N / 8, 8 / (N / 8));
+    let mut z = [0i32; N];
+    // Indices come from `find_nnz` over `s`; clamping them keeps every read in bounds.
+    let last = (s.len() / 4).min(blocks.len() / (4 * N)).checked_sub(1).expect("empty L1 input");
     // SAFETY: AVX2 is enabled; every block index is clamped to `last`, so its
-    // 4 inputs and 64 weight bytes are inside `s` and `blocks`; `z` holds 16 i32.
+    // 4 inputs and 4N weight bytes are inside `s` and `blocks`.
     unsafe {
         let ones = _mm256_set1_epi16(1);
-        let mut a = [_mm256_setzero_si256(); 8];
-        let step = |a: &mut [__m256i], q: usize| {
+        let mut a = [[_mm256_setzero_si256(); 4]; 4];
+        let step = |set: &mut [__m256i; 4], q: u16| {
+            let q = (q as usize).min(last);
             let x = _mm256_set1_epi32(std::ptr::read_unaligned(s.as_ptr().add(4 * q) as *const i32));
-            let w = blocks.as_ptr().add(q * stride + off);
-            let p0 = _mm256_maddubs_epi16(x, _mm256_loadu_si256(w as *const __m256i));
-            let p1 = _mm256_maddubs_epi16(x, _mm256_loadu_si256(w.add(32) as *const __m256i));
-            a[0] = _mm256_add_epi32(a[0], _mm256_madd_epi16(p0, ones));
-            a[1] = _mm256_add_epi32(a[1], _mm256_madd_epi16(p1, ones));
+            let w = blocks.as_ptr().add(q * 4 * N);
+            for (r, acc) in set.iter_mut().enumerate().take(r_n) {
+                let p = _mm256_maddubs_epi16(x, _mm256_loadu_si256(w.add(32 * r) as *const __m256i));
+                *acc = _mm256_add_epi32(*acc, _mm256_madd_epi16(p, ones));
+            }
         };
-        let chunks = nz.chunks_exact(4);
+        let chunks = nz.chunks_exact(sets);
         let rest = chunks.remainder();
         for c in chunks {
-            for (u, &q) in c.iter().enumerate() {
-                step(&mut a[2 * u..2 * u + 2], (q as usize).min(last));
+            for (set, &q) in a.iter_mut().zip(c) {
+                step(set, q);
             }
         }
-        for (u, &q) in rest.iter().enumerate() {
-            step(&mut a[2 * u..2 * u + 2], (q as usize).min(last));
+        for (set, &q) in a.iter_mut().zip(rest) {
+            step(set, q);
         }
-        let lo = _mm256_add_epi32(_mm256_add_epi32(a[0], a[2]), _mm256_add_epi32(a[4], a[6]));
-        let hi = _mm256_add_epi32(_mm256_add_epi32(a[1], a[3]), _mm256_add_epi32(a[5], a[7]));
-        _mm256_storeu_si256(z.as_mut_ptr() as *mut __m256i, lo);
-        _mm256_storeu_si256(z.as_mut_ptr().add(8) as *mut __m256i, hi);
+        for r in 0..r_n {
+            let mut v = a[0][r];
+            for set in a.iter().take(sets).skip(1) {
+                v = _mm256_add_epi32(v, set[r]);
+            }
+            _mm256_storeu_si256(z.as_mut_ptr().add(8 * r) as *mut __m256i, v);
+        }
     }
     z
 }
