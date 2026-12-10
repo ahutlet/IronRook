@@ -124,8 +124,11 @@ elif os.environ.get("SPSA_SET") == "v2":
     rs_path = os.environ.get("SPSA_PARAMS_RS") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src", "params.rs")
     rs = open(rs_path).read()
     spec = {m[0]: tuple(int(x) for x in m[1:]) for m in re.findall(r'= "(\w+)", (-?\d+), (-?\d+), (-?\d+);', rs)}
-    PARAMS = {n: (d, lo, hi, max(0.75, (hi - lo) / 25), 0.002) for n, (d, lo, hi) in spec.items() if n.startswith("V2")}
-    FIXED = ["SearchV2=1"]
+    # SPSA_FIX="Name=v,...": held at v on both sides and not tuned (e.g. a value
+    # that buys strength with tree size when speed is the constraint).
+    fix = dict(kv.split("=") for kv in os.environ.get("SPSA_FIX", "").split(",") if kv)
+    PARAMS = {n: (d, lo, hi, max(0.75, (hi - lo) / 25), 0.002) for n, (d, lo, hi) in spec.items() if n.startswith("V2") and n not in fix}
+    FIXED = ["SearchV2=1"] + [f"{n}={v}" for n, v in fix.items()]
 A_FRAC, ALPHA, GAMMA = 0.1, 0.602, 0.101
 
 state = {"k": 0, "theta": {n: float(p[0]) for n, p in PARAMS.items()}}
