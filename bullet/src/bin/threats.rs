@@ -3,10 +3,11 @@
 //! Every input comes from the engine's own code (`ironrook::nnue::inputs_of`
 //! on the record's position), so trainer and engine cannot disagree on them.
 //!
-//! Net: 16 mirrored king buckets x 768 piece-square inputs (+ a shared
-//! factoriser) and the extra inputs' rows, summed into one H-wide feature
-//! layer (the engine's combined accumulator), CReLU, pairwise products (H/2
-//! per side) -> 16 -> 32 -> 1 with SCReLU, 8 material output buckets; loss =
+//! Net: 16 (kb=16) or 32 (kb=32) mirrored king buckets x 768 piece-square
+//! inputs (+ a shared factoriser) and the extra inputs' rows, summed into one
+//! H-wide feature layer (the engine's combined accumulator), CReLU, pairwise
+//! products (H/2 per side) -> L1 (l1=16 or 32) -> 32 -> 1 with SCReLU, 8
+//! material output buckets; loss =
 //! (sigmoid(out) - target)^2, target = (1 - wdl) * sigmoid(score / 400) + wdl
 //! * result, as src/main.rs.
 //!
@@ -14,7 +15,7 @@
 //!
 //! Options (key=value) as src/main.rs (data, hidden, superbatches, batches,
 //! lr, final_lr, wdl, schedule, out, save_rate, threads, seed, ft8, resume, start),
-//! plus x (threats,pairs,hm: which extra input sets), map_threads (8) and
+//! plus x (threats,pairs,hm: which extra input sets), kb (16), l1 (16), map_threads (8) and
 //! debug (print the first n mapped samples). The last superbatch runs at
 //! final_lr: a one-superbatch test needs final_lr=lr, or it learns nothing.
 //!
@@ -22,7 +23,7 @@
 //! the exported net follows bullet's `raw` lines within quantisation error,
 //! while zeroing the extra rows moves it by 205 cp on average.
 //! Saved as f32 (quantised.bin): ft [psq inputs][H] (factoriser folded), ft
-//! bias [H], x [x rows][H], l1 [B][16][H], l1 bias [B][16], l2 [B][32][16],
+//! bias [H], x [x rows][H], l1 [B][L1][H], l1 bias [B][L1], l2 [B][32][L1],
 //! l2 bias [B][32], l3 [B][32], l3 bias [B]; `train/from_bullet.py --x ...`
 //! turns it into an engine net.
 use std::{cell::RefCell, collections::HashMap, sync::Arc};
@@ -53,12 +54,10 @@ use ironrook::{
 };
 
 const OUTPUT_BUCKETS: usize = 8;
-const L1: usize = 16;
 const L2: usize = 32;
-const KBUCKETS: usize = 16;
 /// Our kb16 layout (train/ironrook.py `_kb16`), by rank, files a-d (mirrored).
 #[rustfmt::skip]
-const BUCKET_LAYOUT: [u8; 32] = [
+const BUCKET_LAYOUT_16: [u8; 32] = [
      0,  1,  2,  3,
      4,  5,  6,  7,
      8,  8,  9,  9,
@@ -68,7 +67,6 @@ const BUCKET_LAYOUT: [u8; 32] = [
     14, 14, 15, 15,
     14, 14, 15, 15,
 ];
-const PSQ_INPUTS: usize = 768 * KBUCKETS;
 const MAX_PSQ: usize = 32;
 /// Active extra inputs per side: at most 8 attacks per non-king piece
 /// (240), pawn pairs and one fifty-move bucket stay well below this in
@@ -77,11 +75,13 @@ const MAX_X: usize = 384;
 /// The largest folded feature weight an 8-bit row can hold (127 at QA = 255).
 const FT8_MAX: f32 = 127.0 / 255.0;
 
-/// The king layout over all 64 squares, as net headers store it.
-fn layout64() -> [u8; 64] {
+/// The king layout over all 64 squares, as net headers store it: kb16, or
+/// with 32 buckets every square of the mirrored half its own.
+fn layout64(kb: usize) -> [u8; 64] {
     std::array::from_fn(|sq| {
         let (r, f) = (sq / 8, sq % 8);
-        BUCKET_LAYOUT[r * 4 + if f < 4 { f } else { 7 - f }]
+        let i = r * 4 + if f < 4 { f } else { 7 - f };
+        if kb == 32 { i as u8 } else { BUCKET_LAYOUT_16[i] }
     })
 }
 
@@ -121,8 +121,7 @@ fn fill(pos: &Position, layout: &[u8; 64], x: &Layout, persp: usize, psq_out: &m
     });
 }
 
-fn mapper(inputs: &ModelInputs<InputTy>, x: Layout, wdl: f32) -> ModelInputsMapper<Rec> {
-    let layout = layout64();
+fn mapper(inputs: &ModelInputs<InputTy>, x: Layout, wdl: f32, layout: [u8; 64]) -> ModelInputsMapper<Rec> {
     ModelInputsMapper::build(inputs, move |rec: &Rec, _step, (((((stm_psq, ntm_psq), stm_x), ntm_x), out_bucket), target)| {
         let r = unpack(&rec.0);
         let pos = r.position();
@@ -169,15 +168,21 @@ fn main() {
     let seed: u64 = get("seed", "1").parse().unwrap();
     let ft8 = get("ft8", "0") == "1";
     let sets = get("x", "threats,pairs,hm");
+    let kb: usize = get("kb", "16").parse().unwrap();
+    let l1_size: usize = get("l1", "16").parse().unwrap();
+    assert!(kb == 16 || kb == 32, "kb must be 16 or 32");
+    assert!(l1_size == 16 || l1_size == 32, "l1 must be 16 or 32");
+    let layout = layout64(kb);
+    let psq_inputs = 768 * kb;
     let x = Layout::new(sets.contains("threats"), sets.contains("pairs"), sets.contains("hm"));
     let resume = args.get("resume").cloned();
     DEBUG_LEFT.store(get("debug", "0").parse().unwrap(), std::sync::atomic::Ordering::Relaxed);
     let files = data_files(&get("data", "data/g1"));
-    println!("hidden {hidden}, extra inputs {sets} ({} rows), ft8 {ft8}, resume {resume:?}, data: {} files", x.rows, files.len());
+    println!("hidden {hidden}, king buckets {kb}, l1 {l1_size}, extra inputs {sets} ({} rows), ft8 {ft8}, resume {resume:?}, data: {} files", x.rows, files.len());
 
     let inputs = ModelInputs::default()
-        .add_sparse("stm/psq", (PSQ_INPUTS, 1), MAX_PSQ)
-        .add_sparse("ntm/psq", (PSQ_INPUTS, 1), MAX_PSQ)
+        .add_sparse("stm/psq", (psq_inputs, 1), MAX_PSQ)
+        .add_sparse("ntm/psq", (psq_inputs, 1), MAX_PSQ)
         .add_sparse("stm/x", (x.rows, 1), MAX_X)
         .add_sparse("ntm/x", (x.rows, 1), MAX_X)
         .add_sparse("buckets", (OUTPUT_BUCKETS, 1), 1)
@@ -186,8 +191,8 @@ fn main() {
     let defn = ModelDefinition::build(&inputs, |builder, (((((stm_psq, ntm_psq), stm_x), ntm_x), out_bucket), target)| {
         let l0f = builder.new_weights("l0f", (hidden, 768), InitSettings::Zeroed);
         let psq_init = InitSettings::Normal { mean: 0.0, stdev: (2.0f32 / 32.0).sqrt() };
-        let mut l0w = builder.new_weights("l0w", (hidden, PSQ_INPUTS), psq_init);
-        l0w = l0w + l0f.repeat(KBUCKETS);
+        let mut l0w = builder.new_weights("l0w", (hidden, psq_inputs), psq_init);
+        l0w = l0w + l0f.repeat(kb);
         if ft8 {
             l0w = l0w.clip_pass_through_grad(-FT8_MAX, FT8_MAX);
         }
@@ -199,8 +204,8 @@ fn main() {
             bias: builder.new_weights("l0xb", (hidden, 1), InitSettings::Zeroed),
         };
 
-        let l1 = builder.new_affine("l1", hidden, OUTPUT_BUCKETS * L1);
-        let l2 = builder.new_affine("l2", L1, OUTPUT_BUCKETS * L2);
+        let l1 = builder.new_affine("l1", hidden, OUTPUT_BUCKETS * l1_size);
+        let l2 = builder.new_affine("l2", l1_size, OUTPUT_BUCKETS * L2);
         let l3 = builder.new_affine("l3", L2, OUTPUT_BUCKETS);
 
         let ft = |psq, xin, start, end| (l0x.slice(start, end).forward(xin) + l0w.slice_rows(start, end).matmul(psq)).crelu();
@@ -239,7 +244,7 @@ fn main() {
 
     let saved_format = vec![
         SavedFormat::id("l0w").transform(move |store, weights| {
-            let factoriser = store.get("l0f").values.f32().repeat(KBUCKETS);
+            let factoriser = store.get("l0f").values.f32().repeat(kb);
             let lim = if ft8 { FT8_MAX } else { f32::MAX };
             weights.into_iter().zip(factoriser).map(|(a, b)| (a + b).clamp(-lim, lim)).collect()
         }),
@@ -268,7 +273,7 @@ fn main() {
             log_rate: 128,
             track_grad_norms: false,
         },
-        ReadMapLoader::new(reader, mapper(&inputs, x, wdl), map_threads),
+        ReadMapLoader::new(reader, mapper(&inputs, x, wdl, layout), map_threads),
         |_, _, _| {},
         |optimiser, step| {
             let sb = step.superbatch();
@@ -284,7 +289,7 @@ fn main() {
 
     // Raw outputs (x 400 = centipawns) to compare with the engine's evaluation of the exported net.
     evaluator.load_device_weights(optimiser.weights()).unwrap();
-    let eval_mapper = mapper(&inputs, x, 0.0);
+    let eval_mapper = mapper(&inputs, x, 0.0, layout);
     let pool = HostPool::new(device.clone());
     for fen in ironrook::bench::POSITIONS {
         let pos = Position::from_fen(fen).unwrap();

@@ -31,7 +31,7 @@ QA = 255
 QB = 64
 SCALE = 400
 CLIP = 1.98  # |weight| limit so quantised values fit the engine's 16-bit maths
-L1, L2 = 16, 32  # layered nets (version 4): pairwise(H) -> L1 -> L2 -> 1 per output bucket
+L1, L2 = 16, 32  # layered nets (version 4): pairwise(H) -> L1 -> L2 -> 1 per output bucket (L1 16 or 32; 16 is the default)
 QL1 = 64
 L1_SCALE = np.float32(512.0 / (255.0 * 255.0 * QL1))  # pairwise products >> 9: 0..127
 PIECE_CHARS = "PNBRQK"
@@ -77,11 +77,17 @@ def _kb16():
     return [by_rank[sq // 8][min(sq % 8, 7 - sq % 8)] for sq in range(64)]
 
 
+def _kb32():
+    """32 buckets, mirrored onto files a-d: every square of that half its own."""
+    return [(sq // 8) * 4 + min(sq % 8, 7 - sq % 8) for sq in range(64)]
+
+
 INPUT_SETS = {
     "plain": Inputs("plain", False, [0] * 64),
     "mirror": Inputs("mirror", True, [0] * 64),
     "kb4": Inputs("kb4", True, _kb4()),
     "kb16": Inputs("kb16", True, _kb16()),
+    "kb32": Inputs("kb32", True, _kb32()),
 }
 PLAIN = INPUT_SETS["plain"]
 
@@ -235,7 +241,8 @@ def export_layered(path, ft_w, ft_b, l1_w, l1_b, l2_w, l2_b, l3_w, l3_b, inputs=
     f = lambda a: np.ascontiguousarray(np.asarray(a, dtype="<f4"))
     q = (qw, qb, q1, f(l1_b), f(l2_w), f(l2_b), f(l3_w), f(l3_b), mult)
     hidden, buckets = qw.shape[1], q[7].shape[0]
-    assert qw.shape[0] == inputs.size and q1.shape == (buckets, L1, hidden)
+    l1 = q1.shape[1]
+    assert qw.shape[0] == inputs.size and q1.shape == (buckets, l1, hidden) and l1 in (16, 32)
     qx = None
     if xflags:
         qx = np.round(np.asarray(x_w, dtype=np.float64) * QA)
@@ -248,7 +255,7 @@ def export_layered(path, ft_w, ft_b, l1_w, l1_b, l2_w, l2_b, l3_w, l3_b, inputs=
     with open(path + ".tmp", "wb") as fh:
         fh.write(b"HDXN" + struct.pack("<IIIII", 5 if flags else 4, hidden, buckets, int(inputs.mirror), inputs.k))
         fh.write(inputs.layout.astype(np.uint8).tobytes())
-        fh.write(struct.pack("<II", L1, L2))
+        fh.write(struct.pack("<II", l1, L2))
         if flags:
             fh.write(struct.pack("<II", flags, 0))
         for i, a in enumerate(q[:8]):
@@ -284,10 +291,11 @@ def load_layered(path):
     qw = take("i1" if ft8 else "<i2", inputs.size * hidden).reshape(inputs.size, hidden)
     qb = take("<i2", hidden)
     take("i1", xrows * hidden)  # extra inputs' rows (not evaluated here)
-    q1 = take("i1", buckets * L1 * hidden).reshape(buckets, L1, hidden)
-    l1_b = take("<f4", buckets * L1).reshape(buckets, L1)
-    mult = take("<f4", buckets * L1).reshape(buckets, L1) if l1s else np.full((buckets, L1), L1_SCALE, dtype="<f4")
-    l2_w = take("<f4", buckets * L2 * L1).reshape(buckets, L2, L1)
+    l1 = struct.unpack("<I", b[88:92])[0]
+    q1 = take("i1", buckets * l1 * hidden).reshape(buckets, l1, hidden)
+    l1_b = take("<f4", buckets * l1).reshape(buckets, l1)
+    mult = take("<f4", buckets * l1).reshape(buckets, l1) if l1s else np.full((buckets, l1), L1_SCALE, dtype="<f4")
+    l2_w = take("<f4", buckets * L2 * l1).reshape(buckets, L2, l1)
     l2_b = take("<f4", buckets * L2).reshape(buckets, L2)
     l3_w = take("<f4", buckets * L2).reshape(buckets, L2)
     l3_b = take("<f4", buckets)
@@ -319,7 +327,7 @@ def int_eval_layered(q, batch, inputs=PLAIN):
     t = np.empty((n, L2), dtype=np.float32)
     for k in range(L2):
         z = l2_b[b, k].copy()
-        for j in range(L1):
+        for j in range(l2_w.shape[2]):
             z = z + h1[:, j] * l2_w[b, k, j]
         c = np.clip(z, np.float32(0), np.float32(1))
         t[:, k] = (c * c) * l3_w[b, k]

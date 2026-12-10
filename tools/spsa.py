@@ -118,6 +118,14 @@ if os.environ.get("SPSA_SET") == "sf":
         new[n] = (d, lo, hi, c_end, 0.002)
     PARAMS = new
     FIXED = ["RfpSf=1", "NmpSf=1"]
+elif os.environ.get("SPSA_SET") == "v2":
+    # SearchV2: every V2 value at once (SearchV2=1 on both sides), from the
+    # defaults in src/params.rs; perturbation 1/25 of each range.
+    rs_path = os.environ.get("SPSA_PARAMS_RS") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src", "params.rs")
+    rs = open(rs_path).read()
+    spec = {m[0]: tuple(int(x) for x in m[1:]) for m in re.findall(r'= "(\w+)", (-?\d+), (-?\d+), (-?\d+);', rs)}
+    PARAMS = {n: (d, lo, hi, max(0.75, (hi - lo) / 25), 0.002) for n, (d, lo, hi) in spec.items() if n.startswith("V2")}
+    FIXED = ["SearchV2=1"]
 A_FRAC, ALPHA, GAMMA = 0.1, 0.602, 0.101
 
 state = {"k": 0, "theta": {n: float(p[0]) for n, p in PARAMS.items()}}

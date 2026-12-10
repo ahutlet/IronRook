@@ -612,12 +612,9 @@ pub fn checknet(net_path: &str, check_path: &str) -> bool {
 pub fn xcheck(ckpt: &str, net_path: &str, val_path: &str, n: usize) -> bool {
     use crate::nnue::{bucket, inputs_of, Accumulator, Network};
     crate::attacks::init();
-    // The trainer's king buckets (bullet/src/bin/threats.rs BUCKET_LAYOUT, train/ironrook.py _kb16).
+    // The trainer's king buckets (bullet/src/bin/threats.rs layout64, train/ironrook.py
+    // _kb16 / _kb32): kb16, or with 32 buckets each square of the mirrored half.
     const KB16: [u8; 32] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13, 12, 12, 13, 13, 14, 14, 15, 15, 14, 14, 15, 15];
-    let layout: [u8; 64] = std::array::from_fn(|sq| {
-        let (r, f) = (sq / 8, sq % 8);
-        KB16[r * 4 + if f < 4 { f } else { 7 - f }]
-    });
     let net = match Network::load(net_path) {
         Ok(n) => n,
         Err(e) => {
@@ -625,6 +622,12 @@ pub fn xcheck(ckpt: &str, net_path: &str, val_path: &str, n: usize) -> bool {
             return false;
         }
     };
+    let kb = net.kbuckets;
+    let layout: [u8; 64] = std::array::from_fn(|sq| {
+        let (r, f) = (sq / 8, sq % 8);
+        let i = r * 4 + if f < 4 { f } else { 7 - f };
+        if kb == 32 { i as u8 } else { KB16[i] }
+    });
     if net.layout != layout {
         println!("xcheck: the net's king-bucket layout differs from the trainer's");
         return false;
@@ -636,9 +639,10 @@ pub fn xcheck(ckpt: &str, net_path: &str, val_path: &str, n: usize) -> bool {
     let bytes = std::fs::read(format!("{ckpt}/quantised.bin")).expect("read quantised.bin");
     let w: Vec<f32> = bytes.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
     const B: usize = 8;
-    const L1: usize = 16;
     const L2: usize = 32;
-    let (k, xr) = (768 * 16, net.x.rows);
+    #[allow(non_snake_case)]
+    let L1 = net.layers.as_ref().map_or(16, |l| l.l1);
+    let (k, xr) = (768 * kb, net.x.rows);
     let fixed = B * L1 + B * L2 * L1 + B * L2 + B * L2 + B;
     let h = (w.len() - fixed) / (k + 1 + xr + B * L1);
     let used = k * h + h + xr * h + B * L1 * h + fixed;

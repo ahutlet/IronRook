@@ -135,7 +135,8 @@ struct CacheEntry {
 }
 
 
-pub const L1: usize = 16;
+/// First hidden layer sizes a layered net may have (outputs per bucket).
+pub const L1_SIZES: [usize; 2] = [16, 32];
 /// Nets whose L1 input has fewer non-zero 4-input blocks than this share
 /// (measured after `regroup`) use the sparse L1. With AVX-512 VNNI a sparse
 /// block costs what a dense one does and only non-zero blocks' weights are
@@ -156,6 +157,8 @@ const QL1: f64 = 64.0;
 
 /// Version 4's small per-bucket network (see the module comment).
 pub struct Layers {
+    /// Outputs of the first hidden layer per bucket (16 or 32): `L1` below.
+    pub l1: usize,
     /// [buckets][L1][hidden]
     pub l1_w: Vec<i8>,
     /// The same weights in blocks of 4 inputs for the sparse product:
@@ -592,8 +595,9 @@ impl Network {
         }
         let inputs = kbuckets * INPUTS;
         if version == 4 || version == 5 {
-            if (word(88) as usize, word(92) as usize) != (L1, L2) {
-                return Err(format!("unsupported layer sizes {} and {} (supported: {L1}, {L2})", word(88), word(92)));
+            let l1 = word(88) as usize;
+            if !L1_SIZES.contains(&l1) || word(92) as usize != L2 {
+                return Err(format!("unsupported layer sizes {l1} and {} (supported: {L1_SIZES:?}, {L2})", word(92)));
             }
             let flags = if version == 5 { word(96) } else { 0 };
             if flags & !(V5_FT8 | V5_THREATS | V5_PAIRS | V5_HM | V5_L1S) != 0 {
@@ -604,7 +608,7 @@ impl Network {
             let ft0 = if ft8 { inputs * hidden + 2 * hidden } else { 2 * (inputs * hidden + hidden) };
             let ft = ft0 + x.rows * hidden;
             let l1s = flags & V5_L1S != 0;
-            let want = header + ft + buckets * L1 * hidden + 4 * buckets * (L1 + L2 * L1 + L2 + L2 + 1) + if l1s { 4 * buckets * L1 } else { 0 };
+            let want = header + ft + buckets * l1 * hidden + 4 * buckets * (l1 + L2 * l1 + L2 + L2 + 1) + if l1s { 4 * buckets * l1 } else { 0 };
             if b.len() != want {
                 return Err(format!("network file is {} bytes, expected {want}", b.len()));
             }
@@ -619,32 +623,32 @@ impl Network {
             };
             let x_w = b[header + ft0..header + ft].iter().map(|&v| v as i8).collect::<Vec<i8>>();
             let mut at = header + ft;
-            let l1_w = b[at..at + buckets * L1 * hidden].iter().map(|&x| x as i8).collect::<Vec<i8>>();
-            at += buckets * L1 * hidden;
+            let l1_w = b[at..at + buckets * l1 * hidden].iter().map(|&x| x as i8).collect::<Vec<i8>>();
+            at += buckets * l1 * hidden;
             let mut f32s = |n: usize| {
                 let v = b[at..at + 4 * n].chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect::<Vec<f32>>();
                 at += 4 * n;
                 v
             };
-            let l1_b = f32s(buckets * L1);
-            let l1_s = if l1s { f32s(buckets * L1) } else { vec![L1_SCALE; buckets * L1] };
+            let l1_b = f32s(buckets * l1);
+            let l1_s = if l1s { f32s(buckets * l1) } else { vec![L1_SCALE; buckets * l1] };
             if !l1_s.iter().all(|s| s.is_finite() && *s > 0.0) {
                 return Err("bad L1 scales".into());
             }
-            let l2_w = f32s(buckets * L2 * L1);
+            let l2_w = f32s(buckets * L2 * l1);
             let l2_b = f32s(buckets * L2);
             let l3_w = f32s(buckets * L2);
             let l3_b = f32s(buckets);
-            let l1_blocks = block_layout(&l1_w, buckets, hidden);
-            let mut l2_wt = vec![0f32; buckets * L1 * L2];
+            let l1_blocks = block_layout(&l1_w, buckets, hidden, l1);
+            let mut l2_wt = vec![0f32; buckets * l1 * L2];
             for bb in 0..buckets {
                 for k in 0..L2 {
-                    for j in 0..L1 {
-                        l2_wt[(bb * L1 + j) * L2 + k] = l2_w[(bb * L2 + k) * L1 + j];
+                    for j in 0..l1 {
+                        l2_wt[(bb * l1 + j) * L2 + k] = l2_w[(bb * L2 + k) * l1 + j];
                     }
                 }
             }
-            let layers = Some(Box::new(Layers { l1_w, l1_blocks: l1_blocks.into(), l1_b, l1_s, l2_w, l2_wt, l2_b, l3_w, l3_b, sparse: false }));
+            let layers = Some(Box::new(Layers { l1, l1_w, l1_blocks: l1_blocks.into(), l1_b, l1_s, l2_w, l2_wt, l2_b, l3_w, l3_b, sparse: false }));
             let mut net = Box::new(Network {
                 hidden, buckets, mirror, kbuckets, layout, ft_w: ft_w.into(), ft_w8: ft_w8.into(), x, x_w: x_w.into(), ft_b, out_w: Vec::new(), out_b: Vec::new(), layers,
                 id: next_net_id(),
@@ -763,7 +767,7 @@ impl Network {
         let buckets = self.buckets;
         let l = self.layers.as_mut().expect("layered");
         l.l1_w = perm(&l.l1_w, h, &order);
-        l.l1_blocks = block_layout(&l.l1_w, buckets, h).into();
+        l.l1_blocks = block_layout(&l.l1_w, buckets, h, l.l1).into();
     }
 
     pub fn load(path: &str) -> Result<Box<Network>, String> {
@@ -779,7 +783,7 @@ impl Network {
         };
         if let Some(l) = &self.layers {
             let kind = if l.sparse { "sparse" } else { "dense" };
-            return format!("({inputs} -> {})x2 -> pairwise -> {L1} ({kind}) -> {L2} -> 1, {} buckets", self.hidden, self.buckets);
+            return format!("({inputs} -> {})x2 -> pairwise -> {} ({kind}) -> {L2} -> 1, {} buckets", self.hidden, l.l1, self.buckets);
         }
         format!("({inputs} -> {})x2 -> {}", self.hidden, self.buckets)
     }
@@ -1145,15 +1149,24 @@ impl Network {
     fn evaluate_core(&self, acc: &Accumulator, x: Option<&XAcc>, pos: &Position) -> i32 {
         let b = bucket(pos.occ().count_ones(), self.buckets);
         if let Some(l) = &self.layers {
-            return match (x, self.hidden) {
-                (None, 256) => eval_layered::<256, false>(l, acc, std::ptr::null(), pos.stm, b),
-                (None, 512) => eval_layered::<512, false>(l, acc, std::ptr::null(), pos.stm, b),
-                (None, 768) => eval_layered::<768, false>(l, acc, std::ptr::null(), pos.stm, b),
-                (None, _) => eval_layered::<1024, false>(l, acc, std::ptr::null(), pos.stm, b),
-                (Some(x), 256) => eval_layered::<256, true>(l, acc, x, pos.stm, b),
-                (Some(x), 512) => eval_layered::<512, true>(l, acc, x, pos.stm, b),
-                (Some(x), 768) => eval_layered::<768, true>(l, acc, x, pos.stm, b),
-                (Some(x), _) => eval_layered::<1024, true>(l, acc, x, pos.stm, b),
+            let xp: *const XAcc = x.map_or(std::ptr::null(), |x| x as *const XAcc);
+            return match (x.is_some(), self.hidden, l.l1) {
+                (false, 256, 16) => eval_layered::<256, false, 16>(l, acc, xp, pos.stm, b),
+                (false, 512, 16) => eval_layered::<512, false, 16>(l, acc, xp, pos.stm, b),
+                (false, 768, 16) => eval_layered::<768, false, 16>(l, acc, xp, pos.stm, b),
+                (false, _, 16) => eval_layered::<1024, false, 16>(l, acc, xp, pos.stm, b),
+                (true, 256, 16) => eval_layered::<256, true, 16>(l, acc, xp, pos.stm, b),
+                (true, 512, 16) => eval_layered::<512, true, 16>(l, acc, xp, pos.stm, b),
+                (true, 768, 16) => eval_layered::<768, true, 16>(l, acc, xp, pos.stm, b),
+                (true, _, 16) => eval_layered::<1024, true, 16>(l, acc, xp, pos.stm, b),
+                (false, 256, _) => eval_layered::<256, false, 32>(l, acc, xp, pos.stm, b),
+                (false, 512, _) => eval_layered::<512, false, 32>(l, acc, xp, pos.stm, b),
+                (false, 768, _) => eval_layered::<768, false, 32>(l, acc, xp, pos.stm, b),
+                (false, _, _) => eval_layered::<1024, false, 32>(l, acc, xp, pos.stm, b),
+                (true, 256, _) => eval_layered::<256, true, 32>(l, acc, xp, pos.stm, b),
+                (true, 512, _) => eval_layered::<512, true, 32>(l, acc, xp, pos.stm, b),
+                (true, 768, _) => eval_layered::<768, true, 32>(l, acc, xp, pos.stm, b),
+                (true, _, _) => eval_layered::<1024, true, 32>(l, acc, xp, pos.stm, b),
             };
         }
         match self.hidden {
@@ -1173,17 +1186,40 @@ impl Network {
     }
 }
 
-/// L1 weights [buckets][L1][hidden] -> [buckets][hidden / 4][L1][4].
-fn block_layout(l1_w: &[i8], buckets: usize, hidden: usize) -> Vec<i8> {
-    let mut out = vec![0i8; buckets * hidden * L1];
+/// L1 weights [buckets][l1][hidden] -> [buckets][hidden / 4][l1][4]: a
+/// block of 4 inputs holds its weights for every output, 16 outputs (64
+/// bytes) after another; the kernels below work on one such 16-output chunk.
+fn block_layout(l1_w: &[i8], buckets: usize, hidden: usize, l1: usize) -> Vec<i8> {
+    let mut out = vec![0i8; buckets * hidden * l1];
     for b in 0..buckets {
         for i in 0..hidden {
-            for j in 0..L1 {
-                out[((b * hidden / 4 + i / 4) * L1 + j) * 4 + i % 4] = l1_w[(b * L1 + j) * hidden + i];
+            for j in 0..l1 {
+                out[((b * hidden / 4 + i / 4) * l1 + j) * 4 + i % 4] = l1_w[(b * l1 + j) * hidden + i];
             }
         }
     }
     out
+}
+
+/// L1's integer sums for all N outputs: N / 16 chunks of 16 (a block is
+/// 4·N bytes; chunk c starts 64·c bytes into it).
+#[inline(always)]
+fn l1_sums<const N: usize>(s: &[u8], blocks: &[i8], h: usize) -> [i32; N] {
+    let mut z = [0i32; N];
+    for c in 0..N / 16 {
+        z[16 * c..16 * c + 16].copy_from_slice(&l1_sums16(s, blocks, h, 4 * N, 64 * c));
+    }
+    z
+}
+
+/// The same over the listed non-zero blocks only.
+#[inline(always)]
+fn l1_sparse<const N: usize>(s: &[u8], blocks: &[i8], nz: &[u16]) -> [i32; N] {
+    let mut z = [0i32; N];
+    for c in 0..N / 16 {
+        z[16 * c..16 * c + 16].copy_from_slice(&l1_sparse16(s, blocks, nz, 4 * N, 64 * c));
+    }
+    z
 }
 
 /// x86 with AVX-512 VNNI (Zen 4+, Intel Ice Lake+), dense (BG1-1024 leaves
@@ -1194,10 +1230,10 @@ fn block_layout(l1_w: &[i8], buckets: usize, hidden: usize) -> Vec<i8> {
 /// two a cycle: L1 was load-bound (102 ns for H = 1024 on Tiger Lake).
 /// 8 blocks per step into 8 independent sums hide the latency. Exact.
 #[cfg(all(target_arch = "x86_64", target_feature = "avx512vnni", target_feature = "avx512vl"))]
-fn l1_sums(s: &[u8], blocks: &[i8], h: usize) -> [i32; L1] {
+fn l1_sums16(s: &[u8], blocks: &[i8], h: usize, stride: usize, off: usize) -> [i32; 16] {
     use std::arch::x86_64::*;
-    let mut z = [0i32; L1];
-    assert!(h.is_multiple_of(32) && s.len() >= h && blocks.len() >= h * L1);
+    let mut z = [0i32; 16];
+    assert!(h.is_multiple_of(32) && s.len() >= h && off + 64 <= stride && blocks.len() >= h / 4 * stride);
     // SAFETY: AVX-512 VNNI is enabled; the reads stay inside `s` (h bytes)
     // and `blocks` (h · L1 bytes); `z` holds 16 i32.
     unsafe {
@@ -1206,7 +1242,7 @@ fn l1_sums(s: &[u8], blocks: &[i8], h: usize) -> [i32; L1] {
             for (u, acc) in a.iter_mut().enumerate() {
                 let q = 8 * g + u;
                 let x = _mm512_set1_epi32(std::ptr::read_unaligned(s.as_ptr().add(4 * q) as *const i32));
-                let w = _mm512_loadu_si512(blocks.as_ptr().add(q * 4 * L1) as *const _);
+                let w = _mm512_loadu_si512(blocks.as_ptr().add(q * stride + off) as *const _);
                 *acc = _mm512_dpbusd_epi32(*acc, x, w);
             }
         }
@@ -1222,10 +1258,10 @@ fn l1_sums(s: &[u8], blocks: &[i8], h: usize) -> [i32; L1] {
 /// x86 with AVX2, dense: per block of 4 inputs, `vpmaddubsw` + `vpmaddwd`
 /// give its dot products for 8 outputs per register. Exact integers.
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2", not(all(target_feature = "avx512vnni", target_feature = "avx512vl"))))]
-fn l1_sums(s: &[u8], blocks: &[i8], h: usize) -> [i32; L1] {
+fn l1_sums16(s: &[u8], blocks: &[i8], h: usize, stride: usize, off: usize) -> [i32; 16] {
     use std::arch::x86_64::*;
-    let mut z = [0i32; L1];
-    assert!(s.len() >= h && blocks.len() >= h * L1);
+    let mut z = [0i32; 16];
+    assert!(s.len() >= h && off + 64 <= stride && blocks.len() >= h / 4 * stride);
     // SAFETY: compiled only with AVX2; the reads stay inside `s` (h bytes)
     // and `blocks` (h · L1 bytes); `z` holds 16 i32.
     unsafe {
@@ -1235,7 +1271,7 @@ fn l1_sums(s: &[u8], blocks: &[i8], h: usize) -> [i32; L1] {
             for u in 0..2 {
                 let q = 2 * g + u;
                 let x = _mm256_set1_epi32(std::ptr::read_unaligned(s.as_ptr().add(4 * q) as *const i32));
-                let w = blocks.as_ptr().add(q * 4 * L1);
+                let w = blocks.as_ptr().add(q * stride + off);
                 let p0 = _mm256_maddubs_epi16(x, _mm256_loadu_si256(w as *const __m256i));
                 let p1 = _mm256_maddubs_epi16(x, _mm256_loadu_si256(w.add(32) as *const __m256i));
                 a[2 * u] = _mm256_add_epi32(a[2 * u], _mm256_madd_epi16(p0, ones));
@@ -1255,21 +1291,21 @@ fn l1_sums(s: &[u8], blocks: &[i8], h: usize) -> [i32; L1] {
 /// that block's 4-term dot product to 4 outputs. 16 independent sums (4 per
 /// lane) keep the multiply units busy instead of waiting on each other. Exact.
 #[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
-fn l1_sums(s: &[u8], blocks: &[i8], h: usize) -> [i32; L1] {
+fn l1_sums16(s: &[u8], blocks: &[i8], h: usize, stride: usize, off: usize) -> [i32; 16] {
     use std::arch::aarch64::*;
-    let mut z = [0i32; L1];
-    debug_assert!(h % 16 == 0 && s.len() >= h && blocks.len() >= h * L1);
+    let mut z = [0i32; 16];
+    assert!(h % 16 == 0 && s.len() >= h && off + 64 <= stride && blocks.len() >= h / 4 * stride);
     // SAFETY: NEON and dotprod are enabled; h is a multiple of 16, `s` holds
     // h bytes and `blocks` h * L1 bytes, so every 16- and 64-byte read is inside.
     unsafe {
         let mut a = [vdupq_n_s32(0); 16];
         for g in 0..h / 16 {
             let x = vld1q_s8(s.as_ptr().add(16 * g) as *const i8);
-            let w = blocks.as_ptr().add(g * 16 * L1);
+            let w = blocks.as_ptr().add(4 * g * stride + off);
             let w0 = vld1q_s8_x4(w);
-            let w1 = vld1q_s8_x4(w.add(64));
-            let w2 = vld1q_s8_x4(w.add(128));
-            let w3 = vld1q_s8_x4(w.add(192));
+            let w1 = vld1q_s8_x4(w.add(stride));
+            let w2 = vld1q_s8_x4(w.add(2 * stride));
+            let w3 = vld1q_s8_x4(w.add(3 * stride));
             a[0] = vdotq_laneq_s32::<0>(a[0], w0.0, x);
             a[1] = vdotq_laneq_s32::<0>(a[1], w0.1, x);
             a[2] = vdotq_laneq_s32::<0>(a[2], w0.2, x);
@@ -1298,9 +1334,9 @@ fn l1_sums(s: &[u8], blocks: &[i8], h: usize) -> [i32; L1] {
 /// NEON without the dot-product extension: 8-bit widening multiplies and
 /// pairwise accumulation into i32. Exact integers.
 #[cfg(all(target_arch = "aarch64", not(target_feature = "dotprod")))]
-fn l1_sums(s: &[u8], blocks: &[i8], h: usize) -> [i32; L1] {
+fn l1_sums16(s: &[u8], blocks: &[i8], h: usize, stride: usize, off: usize) -> [i32; 16] {
     use std::arch::aarch64::*;
-    let mut z = [0i32; L1];
+    let mut z = [0i32; 16];
     // SAFETY: NEON is always present on aarch64; every block's 64 weight
     // bytes are inside `blocks` and every 4-byte input read inside `s`.
     unsafe {
@@ -1312,7 +1348,7 @@ fn l1_sums(s: &[u8], blocks: &[i8], h: usize) -> [i32; L1] {
                 continue;
             }
             let x = vreinterpretq_s8_u32(vdupq_n_u32(xw));
-            let w = blocks.as_ptr().add(q * 4 * L1);
+            let w = blocks.as_ptr().add(q * stride + off);
             for v in 0..4 {
                 // 16 weight bytes: outputs 4v..4v+3, 4 inputs each.
                 let wv = vld1q_s8(w.add(16 * v));
@@ -1330,15 +1366,15 @@ fn l1_sums(s: &[u8], blocks: &[i8], h: usize) -> [i32; L1] {
 }
 
 #[cfg(not(any(all(target_arch = "x86_64", target_feature = "avx2"), target_arch = "aarch64")))]
-fn l1_sums(s: &[u8], blocks: &[i8], h: usize) -> [i32; L1] {
-    let mut z = [0i32; L1];
+fn l1_sums16(s: &[u8], blocks: &[i8], h: usize, stride: usize, off: usize) -> [i32; 16] {
+    let mut z = [0i32; 16];
     for q in 0..h / 4 {
         let x = &s[4 * q..4 * q + 4];
         if x == [0, 0, 0, 0] {
             continue;
         }
-        let w = &blocks[q * 4 * L1..(q + 1) * 4 * L1];
-        for j in 0..L1 {
+        let w = &blocks[q * stride + off..q * stride + off + 64];
+        for j in 0..16 {
             for k in 0..4 {
                 z[j] += x[k] as i32 * w[j * 4 + k] as i32;
             }
@@ -1350,28 +1386,34 @@ fn l1_sums(s: &[u8], blocks: &[i8], h: usize) -> [i32; L1] {
 /// Version 4's evaluation (see the module comment).
 #[inline(always)]
 /// `X`: add the extra inputs' accumulator `x` (else `x` is null and unused).
-fn eval_layered<const H: usize, const X: bool>(l: &Layers, acc: &Accumulator, x: *const XAcc, stm: usize, b: usize) -> i32 {
-    let blocks = &l.l1_blocks[b * H * L1..(b + 1) * H * L1];
+fn eval_layered<const H: usize, const X: bool, const N: usize>(l: &Layers, acc: &Accumulator, x: *const XAcc, stm: usize, b: usize) -> i32 {
+    let blocks = &l.l1_blocks[b * H * N..(b + 1) * H * N];
     // Exact integer sums: the order does not matter, so dense and sparse agree.
-    let z = if l.sparse {
+    let z: [i32; N] = if l.sparse {
         let mut s = [0u8; H];
         pairwise::<H, X>(acc, x, stm, &mut s);
         let mut nz = [0u16; NZ_LEN];
         let n = find_nnz(&s, &mut nz);
-        l1_sparse(&s, blocks, &nz[..n])
+        l1_sparse::<N>(&s, blocks, &nz[..n])
     } else {
         #[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
-        {
-            l1_fused_neon::<H, X>(acc, x, stm, blocks)
+        if N == 16 {
+            let mut z = [0i32; N];
+            z[..16].copy_from_slice(&l1_fused_neon::<H, X>(acc, x, stm, blocks));
+            z
+        } else {
+            let mut s = [0u8; H];
+            pairwise::<H, X>(acc, x, stm, &mut s);
+            l1_sums::<N>(&s, blocks, H)
         }
         #[cfg(not(all(target_arch = "aarch64", target_feature = "dotprod")))]
         {
             let mut s = [0u8; H];
             pairwise::<H, X>(acc, x, stm, &mut s);
-            l1_sums(&s, blocks, H)
+            l1_sums::<N>(&s, blocks, H)
         }
     };
-    layered_tail(l, &z, b)
+    layered_tail::<N>(l, &z, b)
 }
 
 /// For each 4-bit mask, the positions of its set bits as u16 lanes.
@@ -1476,19 +1518,19 @@ fn find_nnz(s: &[u8], nz: &mut [u16; NZ_LEN]) -> usize {
 /// activations in every lane and one `sdot` per 4 outputs; 4 blocks per step
 /// into 16 independent sums. Exact.
 #[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
-fn l1_sparse(s: &[u8], blocks: &[i8], nz: &[u16]) -> [i32; L1] {
+fn l1_sparse16(s: &[u8], blocks: &[i8], nz: &[u16], stride: usize, off: usize) -> [i32; 16] {
     use std::arch::aarch64::*;
-    let mut z = [0i32; L1];
+    let mut z = [0i32; 16];
     // Indices come from `find_nnz` over `s`; clamping them (one instruction)
     // keeps every read in bounds whatever the list holds.
-    let last = (s.len() / 4).min(blocks.len() / (4 * L1)).checked_sub(1).expect("empty L1 input");
+    let last = (s.len() / 4).min(blocks.len() / stride).checked_sub(1).expect("empty L1 input");
     // SAFETY: NEON and dotprod are enabled; every block index is clamped to
     // `last`, so its 4 inputs and 64 weight bytes are inside `s` and `blocks`.
     unsafe {
         let mut a = [vdupq_n_s32(0); 16];
         let step = |a: &mut [int32x4_t], q: usize| {
             let x = vreinterpretq_s8_u32(vld1q_dup_u32(s.as_ptr().add(4 * q) as *const u32));
-            let w = vld1q_s8_x4(blocks.as_ptr().add(q * 4 * L1));
+            let w = vld1q_s8_x4(blocks.as_ptr().add(q * stride + off));
             a[0] = vdotq_s32(a[0], w.0, x);
             a[1] = vdotq_s32(a[1], w.1, x);
             a[2] = vdotq_s32(a[2], w.2, x);
@@ -1518,12 +1560,12 @@ fn l1_sparse(s: &[u8], blocks: &[i8], nz: &[u16]) -> [i32; L1] {
 /// (the dense kernel streams all 16 KB of the bucket's weights). 8 blocks per
 /// step into independent sums hide the latency. Exact.
 #[cfg(all(target_arch = "x86_64", target_feature = "avx512vnni", target_feature = "avx512vl"))]
-fn l1_sparse(s: &[u8], blocks: &[i8], nz: &[u16]) -> [i32; L1] {
+fn l1_sparse16(s: &[u8], blocks: &[i8], nz: &[u16], stride: usize, off: usize) -> [i32; 16] {
     use std::arch::x86_64::*;
-    let mut z = [0i32; L1];
+    let mut z = [0i32; 16];
     // Indices come from `find_nnz` over `s`; clamping them (one instruction)
     // keeps every read in bounds whatever the list holds.
-    let last = (s.len() / 4).min(blocks.len() / (4 * L1)).checked_sub(1).expect("empty L1 input");
+    let last = (s.len() / 4).min(blocks.len() / stride).checked_sub(1).expect("empty L1 input");
     // SAFETY: AVX-512 VNNI is enabled; every block index is clamped to
     // `last`, so its 4 inputs and 64 weight bytes are inside `s` and `blocks`;
     // `z` holds 16 i32.
@@ -1532,7 +1574,7 @@ fn l1_sparse(s: &[u8], blocks: &[i8], nz: &[u16]) -> [i32; L1] {
         let step = |acc: &mut __m512i, q: u16| {
             let q = (q as usize).min(last);
             let x = _mm512_set1_epi32(std::ptr::read_unaligned(s.as_ptr().add(4 * q) as *const i32));
-            let w = _mm512_loadu_si512(blocks.as_ptr().add(q * 4 * L1) as *const _);
+            let w = _mm512_loadu_si512(blocks.as_ptr().add(q * stride + off) as *const _);
             *acc = _mm512_dpbusd_epi32(*acc, x, w);
         };
         let chunks = nz.chunks_exact(8);
@@ -1562,12 +1604,12 @@ fn l1_sparse(s: &[u8], blocks: &[i8], nz: &[u16]) -> [i32; L1] {
     target_feature = "avx2",
     not(all(target_feature = "avx512vnni", target_feature = "avx512vl"))
 ))]
-fn l1_sparse(s: &[u8], blocks: &[i8], nz: &[u16]) -> [i32; L1] {
+fn l1_sparse16(s: &[u8], blocks: &[i8], nz: &[u16], stride: usize, off: usize) -> [i32; 16] {
     use std::arch::x86_64::*;
-    let mut z = [0i32; L1];
+    let mut z = [0i32; 16];
     // Indices come from `find_nnz` over `s`; clamping them (one instruction)
     // keeps every read in bounds whatever the list holds.
-    let last = (s.len() / 4).min(blocks.len() / (4 * L1)).checked_sub(1).expect("empty L1 input");
+    let last = (s.len() / 4).min(blocks.len() / stride).checked_sub(1).expect("empty L1 input");
     // SAFETY: AVX2 is enabled; every block index is clamped to `last`, so its
     // 4 inputs and 64 weight bytes are inside `s` and `blocks`; `z` holds 16 i32.
     unsafe {
@@ -1575,7 +1617,7 @@ fn l1_sparse(s: &[u8], blocks: &[i8], nz: &[u16]) -> [i32; L1] {
         let mut a = [_mm256_setzero_si256(); 8];
         let step = |a: &mut [__m256i], q: usize| {
             let x = _mm256_set1_epi32(std::ptr::read_unaligned(s.as_ptr().add(4 * q) as *const i32));
-            let w = blocks.as_ptr().add(q * 4 * L1);
+            let w = blocks.as_ptr().add(q * stride + off);
             let p0 = _mm256_maddubs_epi16(x, _mm256_loadu_si256(w as *const __m256i));
             let p1 = _mm256_maddubs_epi16(x, _mm256_loadu_si256(w.add(32) as *const __m256i));
             a[0] = _mm256_add_epi32(a[0], _mm256_madd_epi16(p0, ones));
@@ -1600,13 +1642,13 @@ fn l1_sparse(s: &[u8], blocks: &[i8], nz: &[u16]) -> [i32; L1] {
 }
 
 #[cfg(not(any(all(target_arch = "aarch64", target_feature = "dotprod"), all(target_arch = "x86_64", target_feature = "avx2"))))]
-fn l1_sparse(s: &[u8], blocks: &[i8], nz: &[u16]) -> [i32; L1] {
-    let mut z = [0i32; L1];
+fn l1_sparse16(s: &[u8], blocks: &[i8], nz: &[u16], stride: usize, off: usize) -> [i32; 16] {
+    let mut z = [0i32; 16];
     for &q in nz {
         let q = q as usize;
-        for j in 0..L1 {
+        for j in 0..16 {
             for k in 0..4 {
-                z[j] += s[4 * q + k] as i32 * blocks[(q * L1 + j) * 4 + k] as i32;
+                z[j] += s[4 * q + k] as i32 * blocks[q * stride + off + j * 4 + k] as i32;
             }
         }
     }
@@ -1620,11 +1662,11 @@ fn l1_sparse(s: &[u8], blocks: &[i8], nz: &[u16]) -> [i32; L1] {
 /// saturates to 0, as clamping y would). Exact; same sums as `l1_sums`.
 #[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
 #[inline(always)]
-fn l1_fused_neon<const H: usize, const X: bool>(acc: &Accumulator, xa: *const XAcc, stm: usize, blocks: &[i8]) -> [i32; L1] {
+fn l1_fused_neon<const H: usize, const X: bool>(acc: &Accumulator, xa: *const XAcc, stm: usize, blocks: &[i8]) -> [i32; 16] {
     use std::arch::aarch64::*;
     let half = H / 2;
-    let mut z = [0i32; L1];
-    assert!(blocks.len() >= H * L1 && half % 16 == 0);
+    let mut z = [0i32; 16];
+    assert!(blocks.len() >= H * 16 && half % 16 == 0);
     // SAFETY: NEON and dotprod are enabled; each perspective's row holds H
     // i16 (16-element reads at g·16 and half + g·16 stay below H) and
     // `blocks` holds H · L1 bytes (256-byte reads at (k·half + 16g) · L1).
@@ -1644,7 +1686,7 @@ fn l1_fused_neon<const H: usize, const X: bool>(acc: &Accumulator, xa: *const XA
                 let y1 = vminq_s16(ld(half + 16 * g + 8), top);
                 let p = vqmovun_high_s16(vqmovun_s16(vqrdmulhq_s16(x0, y0)), vqrdmulhq_s16(x1, y1));
                 let x = vreinterpretq_s8_u8(p);
-                let w = blocks.as_ptr().add((k * half + 16 * g) * L1);
+                let w = blocks.as_ptr().add((k * half + 16 * g) * 16);
                 let w0 = vld1q_s8_x4(w);
                 let w1 = vld1q_s8_x4(w.add(64));
                 let w2 = vld1q_s8_x4(w.add(128));
@@ -1776,19 +1818,19 @@ fn pairwise<const H: usize, const X: bool>(acc: &Accumulator, xa: *const XAcc, s
 /// fused multiply-add; the output summed as a tree).
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
-fn layered_tail(l: &Layers, z: &[i32; L1], b: usize) -> i32 {
+fn layered_tail<const N: usize>(l: &Layers, z: &[i32; N], b: usize) -> i32 {
     use std::arch::aarch64::*;
-    let l1b: &[f32; L1] = l.l1_b[b * L1..(b + 1) * L1].try_into().unwrap();
-    let l1s: &[f32; L1] = l.l1_s[b * L1..(b + 1) * L1].try_into().unwrap();
+    let l1b: &[f32; N] = l.l1_b[b * N..(b + 1) * N].try_into().unwrap();
+    let l1s: &[f32; N] = l.l1_s[b * N..(b + 1) * N].try_into().unwrap();
     let l2b: &[f32; L2] = l.l2_b[b * L2..(b + 1) * L2].try_into().unwrap();
-    let l2wt: &[f32; L1 * L2] = l.l2_wt[b * L1 * L2..(b + 1) * L1 * L2].try_into().unwrap();
+    let l2wt: &[f32] = &l.l2_wt[b * N * L2..(b + 1) * N * L2];
     let l3w: &[f32; L2] = l.l3_w[b * L2..(b + 1) * L2].try_into().unwrap();
     // SAFETY: NEON is always present on aarch64; every read is inside the
-    // fixed-size arrays above (L1 = 16, L2 = 32).
+    // arrays above (N and L2 = 32 floats; `l2wt` holds N · L2).
     unsafe {
         let (f0, f1) = (vdupq_n_f32(0.0), vdupq_n_f32(1.0));
-        let mut h1 = [0f32; L1];
-        for v in 0..L1 / 4 {
+        let mut h1 = [0f32; N];
+        for v in 0..N / 4 {
             let zf = vcvtq_f32_s32(vld1q_s32(z.as_ptr().add(4 * v)));
             let c = vaddq_f32(vmulq_f32(zf, vld1q_f32(l1s.as_ptr().add(4 * v))), vld1q_f32(l1b.as_ptr().add(4 * v)));
             let c = vminq_f32(vmaxq_f32(c, f0), f1);
@@ -1824,19 +1866,19 @@ fn layered_tail(l: &Layers, z: &[i32; L1], b: usize) -> i32 {
 /// multiply-add; the output summed as a tree).
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
 #[inline(always)]
-fn layered_tail(l: &Layers, z: &[i32; L1], b: usize) -> i32 {
+fn layered_tail<const N: usize>(l: &Layers, z: &[i32; N], b: usize) -> i32 {
     use std::arch::x86_64::*;
-    let l1b: &[f32; L1] = l.l1_b[b * L1..(b + 1) * L1].try_into().unwrap();
-    let l1s: &[f32; L1] = l.l1_s[b * L1..(b + 1) * L1].try_into().unwrap();
+    let l1b: &[f32; N] = l.l1_b[b * N..(b + 1) * N].try_into().unwrap();
+    let l1s: &[f32; N] = l.l1_s[b * N..(b + 1) * N].try_into().unwrap();
     let l2b: &[f32; L2] = l.l2_b[b * L2..(b + 1) * L2].try_into().unwrap();
-    let l2wt: &[f32; L1 * L2] = l.l2_wt[b * L1 * L2..(b + 1) * L1 * L2].try_into().unwrap();
+    let l2wt: &[f32] = &l.l2_wt[b * N * L2..(b + 1) * N * L2];
     let l3w: &[f32; L2] = l.l3_w[b * L2..(b + 1) * L2].try_into().unwrap();
     // SAFETY: AVX2 is enabled; every read is inside the fixed-size arrays
-    // above (L1 = 16, L2 = 32).
+    // above (N and L2 = 32 floats; `l2wt` holds N · L2).
     unsafe {
         let (f0, f1) = (_mm256_setzero_ps(), _mm256_set1_ps(1.0));
-        let mut h1 = [0f32; L1];
-        for v in 0..L1 / 8 {
+        let mut h1 = [0f32; N];
+        for v in 0..N / 8 {
             let zf = _mm256_cvtepi32_ps(_mm256_loadu_si256(z.as_ptr().add(8 * v) as *const __m256i));
             let c = _mm256_add_ps(_mm256_mul_ps(zf, _mm256_loadu_ps(l1s.as_ptr().add(8 * v))), _mm256_loadu_ps(l1b.as_ptr().add(8 * v)));
             let c = _mm256_min_ps(_mm256_max_ps(c, f0), f1);
@@ -1870,17 +1912,17 @@ fn layered_tail(l: &Layers, z: &[i32; L1], b: usize) -> i32 {
 /// L1's activation, L2 and the output.
 #[cfg(not(any(target_arch = "aarch64", all(target_arch = "x86_64", target_feature = "avx2"))))]
 #[inline(always)]
-fn layered_tail(l: &Layers, z: &[i32; L1], b: usize) -> i32 {
-    let mut h1 = [0f32; L1];
+fn layered_tail<const N: usize>(l: &Layers, z: &[i32; N], b: usize) -> i32 {
+    let mut h1 = [0f32; N];
     for (j, h) in h1.iter_mut().enumerate() {
-        let c = (z[j] as f32 * l.l1_s[b * L1 + j] + l.l1_b[b * L1 + j]).clamp(0.0, 1.0);
+        let c = (z[j] as f32 * l.l1_s[b * N + j] + l.l1_b[b * N + j]).clamp(0.0, 1.0);
         *h = c * c;
     }
     // L2 over all 32 outputs at once (vector lanes); each output still sums
     // bias + h1[0]·w + h1[1]·w + ... in that order, as the trainer does.
     let mut z2: [f32; L2] = l.l2_b[b * L2..(b + 1) * L2].try_into().unwrap();
     for (j, &hj) in h1.iter().enumerate() {
-        let row: &[f32; L2] = l.l2_wt[(b * L1 + j) * L2..(b * L1 + j + 1) * L2].try_into().unwrap();
+        let row: &[f32; L2] = l.l2_wt[(b * N + j) * L2..(b * N + j + 1) * L2].try_into().unwrap();
         for k in 0..L2 {
             z2[k] += hj * row[k];
         }
@@ -2028,8 +2070,10 @@ pub fn evalbench(net_path: &str, check_path: &str) {
     println!("{}: {} positions, full evaluation {:.1} ns", net.describe(), n, full);
     let Some(l) = &net.layers else { return };
     match net.hidden {
-        512 => evalbench_stages::<512>(l, &items, net.buckets, &time),
-        1024 => evalbench_stages::<1024>(l, &items, net.buckets, &time),
+        512 if l.l1 == 16 => evalbench_stages::<512, 16>(l, &items, net.buckets, &time),
+        512 => evalbench_stages::<512, 32>(l, &items, net.buckets, &time),
+        1024 if l.l1 == 16 => evalbench_stages::<1024, 16>(l, &items, net.buckets, &time),
+        1024 => evalbench_stages::<1024, 32>(l, &items, net.buckets, &time),
         _ => {}
     }
 
@@ -2076,7 +2120,7 @@ fn evalbench_sparsity<const H: usize>(items: &[(Position, Box<Accumulator>)]) {
 }
 
 /// Times the stages of a layered evaluation separately (no threat inputs).
-fn evalbench_stages<const H: usize>(
+fn evalbench_stages<const H: usize, const N: usize>(
     l: &Layers,
     items: &[(Position, Box<Accumulator>)],
     buckets: usize,
@@ -2092,16 +2136,16 @@ fn evalbench_stages<const H: usize>(
         }
     });
     let bs: Vec<usize> = items.iter().map(|(p, _)| bucket(p.occ().count_ones(), buckets)).collect();
-    let mut zs = vec![[0i32; L1]; n];
+    let mut zs = vec![[0i32; N]; n];
     let l1t = time(&mut || {
         for ((s, &b), z) in ss.iter().zip(&bs).zip(zs.iter_mut()) {
-            *z = l1_sums(black_box(&s[..]), &l.l1_blocks[b * H * L1..(b + 1) * H * L1], H);
+            *z = l1_sums::<N>(black_box(&s[..]), &l.l1_blocks[b * H * N..(b + 1) * H * N], H);
             black_box(&*z);
         }
     });
     let tail = time(&mut || {
         for (z, &b) in zs.iter().zip(&bs) {
-            black_box(layered_tail(l, black_box(z), b));
+            black_box(layered_tail::<N>(l, black_box(z), b));
         }
     });
     let nnz: usize = ss.iter().map(|s| (0..H / 4).filter(|&q| s[4 * q..4 * q + 4] != [0; 4]).count()).sum();
@@ -2261,21 +2305,26 @@ mod tests {
                         }
                     }
                 }
-                let blocks: Vec<i8> = (0..h * L1).map(|_| (next() % 256) as u8 as i8).collect();
-                let mut want = [0i32; L1];
-                for q in 0..h / 4 {
-                    for j in 0..L1 {
-                        for k in 0..4 {
-                            want[j] += s[4 * q + k] as i32 * blocks[(q * L1 + j) * 4 + k] as i32;
-                        }
-                    }
-                }
                 let mut nz = [0u16; NZ_LEN];
                 let n = find_nnz(&s, &mut nz);
                 let expect_n = (0..h / 4).filter(|&q| s[4 * q..4 * q + 4] != [0; 4]).count();
                 assert_eq!(n, expect_n, "h {h} density {density}");
-                assert_eq!(l1_sparse(&s, &blocks, &nz[..n]), want, "sparse, h {h} density {density}");
-                assert_eq!(l1_sums(&s, &blocks, h), want, "dense, h {h} density {density}");
+                fn check<const N: usize>(s: &[u8], h: usize, nz: &[u16], next: &mut dyn FnMut() -> u64, what: &str) {
+                    let blocks: Vec<i8> = (0..h * N).map(|_| (next() % 256) as u8 as i8).collect();
+                    let mut want = [0i32; N];
+                    for q in 0..h / 4 {
+                        for j in 0..N {
+                            for k in 0..4 {
+                                want[j] += s[4 * q + k] as i32 * blocks[(q * N + j) * 4 + k] as i32;
+                            }
+                        }
+                    }
+                    assert_eq!(l1_sparse::<N>(s, &blocks, nz), want, "sparse, {N} outputs, {what}");
+                    assert_eq!(l1_sums::<N>(s, &blocks, h), want, "dense, {N} outputs, {what}");
+                }
+                let what = format!("h {h} density {density}");
+                check::<16>(&s, h, &nz[..n], &mut next, &what);
+                check::<32>(&s, h, &nz[..n], &mut next, &what);
             }
         }
     }
