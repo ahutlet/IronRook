@@ -163,6 +163,8 @@ pub struct Layers {
     pub dual: bool,
     /// Dual heads: l3_w per bucket padded with zeros to DUAL_OUT lanes.
     pub l3_pad: Vec<f32>,
+    /// Integer dual heads (V5_INT); the float fields are then empty.
+    pub int: Option<IntHeads>,
     /// [buckets][L1][hidden]
     pub l1_w: Vec<i8>,
     /// The same weights in blocks of 4 inputs for the sparse product:
@@ -186,6 +188,22 @@ pub struct Layers {
     /// activation penalty): L1 then runs over the non-zero blocks only.
     /// Measured when the net is loaded.
     pub sparse: bool,
+}
+
+/// The dual heads in integers (V5_INT; see there).
+pub struct IntHeads {
+    /// [buckets][L1]: L1 sum z -> (z·m + c) >> 16 at scale INT_K.
+    pub l1_m: Vec<i32>,
+    pub l1_c: Vec<i32>,
+    /// [buckets][2·L1 / 4][L2][4] i8 (x64): L1's block layout, so L2 runs
+    /// on the same single-pass kernels (`l1_sums`) as L1 itself.
+    pub l2_blocks: Vec<i8>,
+    /// [buckets][L2] (x INT_K).
+    pub l2_bq: Vec<i32>,
+    /// [buckets][DUAL_OUT] i16 (x1024), zero past 2·L1 + 2·L2.
+    pub l3_q: Vec<i16>,
+    /// [buckets] (x 127·1024).
+    pub l3_bq: Vec<i32>,
 }
 
 /// Dequantisation of L1's integer sums: pairwise products are (255a·255b)/512,
@@ -569,6 +587,14 @@ const V5_DUAL: u32 = 32;
 /// Lanes of the dual heads' output sum: 2·L1 + 2·L2 = 128 at L1 = 32 (96 at
 /// L1 = 16, the rest zero-weighted).
 const DUAL_OUT: usize = 128;
+/// Version 5 flag: the dual heads in integers (with V5_DUAL and V5_L1S). L1's
+/// sums become X = (z·M + C) >> 16 at scale INT_K = 127·64 (M, C per output);
+/// activations 0..127 (plain X >> 6, squared X² >> 19, X clamped to 0..INT_K);
+/// L2: i8 weights (x64), i32 biases (x INT_K), back to INT_K; the output:
+/// i16 weights (x1024) over the 2·L1 + 64 activations, i32 bias (x127·1024),
+/// plus the last L1 output's X x16; score = that x SCALE / (127·1024).
+const V5_INT: u32 = 64;
+const INT_K: i32 = 127 * 64;
 
 impl Network {
     pub fn from_bytes(b: &[u8]) -> Result<Box<Network>, String> {
@@ -611,7 +637,7 @@ impl Network {
                 return Err(format!("unsupported layer sizes {l1} and {} (supported: {L1_SIZES:?}, {L2})", word(92)));
             }
             let flags = if version == 5 { word(96) } else { 0 };
-            if flags & !(V5_FT8 | V5_THREATS | V5_PAIRS | V5_HM | V5_L1S | V5_DUAL) != 0 {
+            if flags & !(V5_FT8 | V5_THREATS | V5_PAIRS | V5_HM | V5_L1S | V5_DUAL | V5_INT) != 0 {
                 return Err(format!("unsupported network features (flags {flags:#x})"));
             }
             let ft8 = flags & V5_FT8 != 0;
@@ -621,7 +647,15 @@ impl Network {
             let l1s = flags & V5_L1S != 0;
             let dual = flags & V5_DUAL != 0;
             let (l2_in, l3_in) = if dual { (2 * l1, 2 * l1 + 2 * L2) } else { (l1, L2) };
-            let want = header + ft + buckets * l1 * hidden + 4 * buckets * (l1 + L2 * l2_in + L2 + l3_in + 1) + if l1s { 4 * buckets * l1 } else { 0 };
+            let int = flags & V5_INT != 0;
+            if int && !(dual && l1s) {
+                return Err("integer heads need dual heads and L1 scales".into());
+            }
+            let want = header + ft + buckets * l1 * hidden + if int {
+                buckets * (8 * l1 + L2 * l2_in + 4 * L2 + 2 * l3_in + 4)
+            } else {
+                4 * buckets * (l1 + L2 * l2_in + L2 + l3_in + 1) + if l1s { 4 * buckets * l1 } else { 0 }
+            };
             if b.len() != want {
                 return Err(format!("network file is {} bytes, expected {want}", b.len()));
             }
@@ -638,6 +672,48 @@ impl Network {
             let mut at = header + ft;
             let l1_w = b[at..at + buckets * l1 * hidden].iter().map(|&x| x as i8).collect::<Vec<i8>>();
             at += buckets * l1 * hidden;
+            if int {
+                let mut i32s = |n: usize| {
+                    let v = b[at..at + 4 * n].chunks_exact(4).map(|c| i32::from_le_bytes(c.try_into().unwrap())).collect::<Vec<i32>>();
+                    at += 4 * n;
+                    v
+                };
+                let l1_m = i32s(buckets * l1);
+                let l1_c = i32s(buckets * l1);
+                let w2 = b[at..at + buckets * L2 * l2_in].iter().map(|&v| v as i8).collect::<Vec<i8>>();
+                at += buckets * L2 * l2_in;
+                let mut i32s = |n: usize| {
+                    let v = b[at..at + 4 * n].chunks_exact(4).map(|c| i32::from_le_bytes(c.try_into().unwrap())).collect::<Vec<i32>>();
+                    at += 4 * n;
+                    v
+                };
+                let l2_bq = i32s(buckets * L2);
+                let w3 = b[at..at + 2 * buckets * l3_in].chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect::<Vec<i16>>();
+                at += 2 * buckets * l3_in;
+                let l3_bq = b[at..at + 4 * buckets].chunks_exact(4).map(|c| i32::from_le_bytes(c.try_into().unwrap())).collect::<Vec<i32>>();
+                // L2 in L1's block layout; the output weights padded to DUAL_OUT lanes.
+                let l2_blocks = block_layout(&w2, buckets, l2_in, L2);
+                let mut l3_q = vec![0i16; buckets * DUAL_OUT];
+                for bb in 0..buckets {
+                    l3_q[bb * DUAL_OUT..bb * DUAL_OUT + l3_in].copy_from_slice(&w3[bb * l3_in..(bb + 1) * l3_in]);
+                }
+                let l1_blocks = block_layout(&l1_w, buckets, hidden, l1);
+                let ints = IntHeads { l1_m, l1_c, l2_blocks, l2_bq, l3_q, l3_bq };
+                let layers = Some(Box::new(Layers {
+                    l1, dual, int: Some(ints), l3_pad: Vec::new(), l1_w, l1_blocks: l1_blocks.into(), l1_b: Vec::new(), l1_s: Vec::new(),
+                    l2_w: Vec::new(), l2_wt: Vec::new(), l2_b: Vec::new(), l3_w: Vec::new(), l3_b: Vec::new(), sparse: false,
+                }));
+                let mut net = Box::new(Network {
+                    hidden, buckets, mirror, kbuckets, layout, ft_w: ft_w.into(), ft_w8: ft_w8.into(), x, x_w: x_w.into(), ft_b, out_w: Vec::new(), out_b: Vec::new(), layers,
+                    id: next_net_id(),
+                });
+                net.regroup();
+                let share = net.nonzero_block_share();
+                if let Some(l) = net.layers.as_mut() {
+                    l.sparse = share < SPARSE_BELOW;
+                }
+                return Ok(net);
+            }
             let mut f32s = |n: usize| {
                 let v = b[at..at + 4 * n].chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect::<Vec<f32>>();
                 at += 4 * n;
@@ -667,7 +743,7 @@ impl Network {
                     l3_pad[bb * DUAL_OUT..bb * DUAL_OUT + l3_in].copy_from_slice(&l3_w[bb * l3_in..(bb + 1) * l3_in]);
                 }
             }
-            let layers = Some(Box::new(Layers { l1, dual, l3_pad, l1_w, l1_blocks: l1_blocks.into(), l1_b, l1_s, l2_w, l2_wt, l2_b, l3_w, l3_b, sparse: false }));
+            let layers = Some(Box::new(Layers { l1, dual, int: None, l3_pad, l1_w, l1_blocks: l1_blocks.into(), l1_b, l1_s, l2_w, l2_wt, l2_b, l3_w, l3_b, sparse: false }));
             let mut net = Box::new(Network {
                 hidden, buckets, mirror, kbuckets, layout, ft_w: ft_w.into(), ft_w8: ft_w8.into(), x, x_w: x_w.into(), ft_b, out_w: Vec::new(), out_b: Vec::new(), layers,
                 id: next_net_id(),
@@ -802,7 +878,11 @@ impl Network {
         };
         if let Some(l) = &self.layers {
             let kind = if l.sparse { "sparse" } else { "dense" };
-            let heads = if l.dual { ", dual heads" } else { "" };
+            let heads = match (&l.int, l.dual) {
+                (Some(_), _) => ", integer dual heads",
+                (None, true) => ", dual heads",
+                _ => "",
+            };
             return format!("({inputs} -> {})x2 -> pairwise -> {} ({kind}) -> {L2} -> 1, {} buckets{heads}", self.hidden, l.l1, self.buckets);
         }
         format!("({inputs} -> {})x2 -> {}", self.hidden, self.buckets)
@@ -1448,7 +1528,46 @@ fn eval_layered<const H: usize, const X: bool, const N: usize>(l: &Layers, acc: 
             l1_sums::<N>(&s, blocks, H)
         }
     };
-    if l.dual { layered_tail_dual::<N>(l, &z, b) } else { layered_tail::<N>(l, &z, b) }
+    if let Some(ints) = &l.int {
+        layered_tail_int::<N>(ints, &z, b)
+    } else if l.dual {
+        layered_tail_dual::<N>(l, &z, b)
+    } else {
+        layered_tail::<N>(l, &z, b)
+    }
+}
+
+/// The dual heads in integers (V5_INT): every step is integer arithmetic,
+/// so any order the compiler vectorises in gives the same score everywhere.
+#[inline(always)]
+fn layered_tail_int<const N: usize>(q: &IntHeads, z: &[i32; N], b: usize) -> i32 {
+    let m: &[i32; N] = q.l1_m[b * N..(b + 1) * N].try_into().unwrap();
+    let c: &[i32; N] = q.l1_c[b * N..(b + 1) * N].try_into().unwrap();
+    let mut x = [0i32; N];
+    for j in 0..N {
+        x[j] = ((z[j] as i64 * m[j] as i64 + c[j] as i64) >> 16) as i32;
+    }
+    let mut act = [0u8; DUAL_OUT];
+    for j in 0..N {
+        let v = x[j].clamp(0, INT_K);
+        act[j] = ((v * v) >> 19) as u8;
+        act[N + j] = (v >> 6) as u8;
+    }
+    // L2: the 2·L1 activations x i8 weights on L1's single-pass kernel.
+    let z2 = l1_sums::<L2>(&act[..2 * N], &q.l2_blocks[b * 2 * N * L2..(b + 1) * 2 * N * L2], 2 * N);
+    let b2: &[i32; L2] = q.l2_bq[b * L2..(b + 1) * L2].try_into().unwrap();
+    for k in 0..L2 {
+        let v = (z2[k] + b2[k]).clamp(0, INT_K);
+        act[2 * N + k] = ((v * v) >> 19) as u8;
+        act[2 * N + L2 + k] = (v >> 6) as u8;
+    }
+    let w3: &[i16; DUAL_OUT] = q.l3_q[b * DUAL_OUT..(b + 1) * DUAL_OUT].try_into().unwrap();
+    let mut sum = 0i32;
+    for i in 0..DUAL_OUT {
+        sum += act[i] as i32 * w3[i] as i32;
+    }
+    let out = q.l3_bq[b] as i64 + sum as i64 + x[N - 1] as i64 * 16;
+    (out * SCALE as i64 / (127 * 1024)) as i32
 }
 
 /// The dual heads (V5_DUAL) after L1's integer sums: squared and plain
@@ -2244,7 +2363,11 @@ fn evalbench_stages<const H: usize, const N: usize>(
     });
     let tail = time(&mut || {
         for (z, &b) in zs.iter().zip(&bs) {
-            black_box(if l.dual { layered_tail_dual::<N>(l, black_box(z), b) } else { layered_tail::<N>(l, black_box(z), b) });
+            black_box(match &l.int {
+                Some(ints) => layered_tail_int::<N>(ints, black_box(z), b),
+                None if l.dual => layered_tail_dual::<N>(l, black_box(z), b),
+                None => layered_tail::<N>(l, black_box(z), b),
+            });
         }
     });
     let nnz: usize = ss.iter().map(|s| (0..H / 4).filter(|&q| s[4 * q..4 * q + 4] != [0; 4]).count()).sum();

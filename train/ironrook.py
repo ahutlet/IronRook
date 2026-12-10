@@ -197,7 +197,11 @@ def export(path, ft_w, ft_b, out_w, out_b, inputs=PLAIN):
 
 # Version 5 flag bits (src/nnue.rs): 8-bit feature weights, then the extra
 # input sets, whose 8-bit rows follow the feature bias in this order.
-V5_FT8, V5_THREATS, V5_PAIRS, V5_HM, V5_L1S, V5_DUAL = 1, 2, 4, 8, 16, 32
+V5_FT8, V5_THREATS, V5_PAIRS, V5_HM, V5_L1S, V5_DUAL, V5_INT = 1, 2, 4, 8, 16, 32, 64
+# Integer dual heads (V5_INT): L1 outputs rescaled to K = 127 x 64 by a per-output
+# multiplier M (>> 16); activations 0..127; L2 weights x 64 (i8), biases x K
+# (i32); output weights x 1024 (i16), bias x 127 x 1024 (i32).
+INT_K, INT_W2, INT_W3 = 127 * 64, 64, 1024
 X_ROWS = {V5_THREATS: 59808, V5_PAIRS: 96 * 95 // 2, V5_HM: 10}
 
 
@@ -212,7 +216,7 @@ def x_flags(sets):
     return flags, sum(X_ROWS[f] for f in X_ROWS if flags & f)
 
 
-def export_layered(path, ft_w, ft_b, l1_w, l1_b, l2_w, l2_b, l3_w, l3_b, inputs=PLAIN, ft8=False, x_w=None, xflags=0, l1s=True, dual=False):
+def export_layered(path, ft_w, ft_b, l1_w, l1_b, l2_w, l2_b, l3_w, l3_b, inputs=PLAIN, ft8=False, x_w=None, xflags=0, l1s=True, dual=False, int_heads=False):
     """Version 5 (see src/nnue.rs; version 4 with l1s=False and nothing
     else): optional 8-bit feature weights (ft8: train with them clipped to
     +-127/QA, bullet ft8=1), extra inputs (x_w [x rows][H], 8-bit, xflags:
@@ -255,19 +259,39 @@ def export_layered(path, ft_w, ft_b, l1_w, l1_b, l2_w, l2_b, l3_w, l3_b, inputs=
             print(f"export: {over} extra-input weights outside +-127 clamped")
         qx = np.clip(qx, -127, 127).astype("i1")
         assert qx.shape == (x_flags_rows(xflags), hidden), qx.shape
-    flags = (V5_FT8 if ft8 else 0) | xflags | (V5_L1S if l1s else 0) | (V5_DUAL if dual else 0)
+    assert not int_heads or (dual and l1s), "integer heads need dual heads and per-output L1 scales"
+    flags = (V5_FT8 if ft8 else 0) | xflags | (V5_L1S if l1s else 0) | (V5_DUAL if dual else 0) | (V5_INT if int_heads else 0)
     with open(path + ".tmp", "wb") as fh:
         fh.write(b"HDXN" + struct.pack("<IIIII", 5 if flags else 4, hidden, buckets, int(inputs.mirror), inputs.k))
         fh.write(inputs.layout.astype(np.uint8).tobytes())
         fh.write(struct.pack("<II", l1, L2))
         if flags:
             fh.write(struct.pack("<II", flags, 0))
-        for i, a in enumerate(q[:8]):
-            fh.write(np.ascontiguousarray(a).tobytes())
-            if i == 1 and qx is not None:
+        if int_heads:
+            # ft weights, ft bias, extra rows, L1 weights; then the integer heads.
+            fh.write(np.ascontiguousarray(q[0]).tobytes())
+            fh.write(np.ascontiguousarray(q[1]).tobytes())
+            if qx is not None:
                 fh.write(np.ascontiguousarray(qx).tobytes())
-            if i == 3 and l1s:
-                fh.write(np.ascontiguousarray(mult).tobytes())
+            fh.write(np.ascontiguousarray(q[2]).tobytes())
+            m64 = np.asarray(mult, dtype=np.float64)
+            r = lambda a: np.round(np.asarray(a, dtype=np.float64))
+            fh.write(r(m64 * INT_K * 65536).astype("<i4").tobytes())                                  # M [B][L1]
+            fh.write(r(np.asarray(l1_b, dtype=np.float64) * INT_K * 65536).astype("<i4").tobytes())   # C [B][L1]
+            w2 = r(np.asarray(l2_w, dtype=np.float64) * INT_W2)
+            w3 = r(np.asarray(l3_w, dtype=np.float64) * INT_W3)
+            print(f"export: integer heads, {int((np.abs(w2) > 127).sum())} L2 weights and {int((np.abs(w3) > 32767).sum())} output weights clipped")
+            fh.write(np.clip(w2, -127, 127).astype("i1").tobytes())                                     # [B][L2][2 L1]
+            fh.write(r(np.asarray(l2_b, dtype=np.float64) * INT_K).astype("<i4").tobytes())           # [B][L2]
+            fh.write(np.clip(w3, -32767, 32767).astype("<i2").tobytes())                                # [B][2 L1 + 2 L2]
+            fh.write(r(np.asarray(l3_b, dtype=np.float64) * 127 * INT_W3).astype("<i4").tobytes())    # [B]
+        else:
+            for i, a in enumerate(q[:8]):
+                fh.write(np.ascontiguousarray(a).tobytes())
+                if i == 1 and qx is not None:
+                    fh.write(np.ascontiguousarray(qx).tobytes())
+                if i == 3 and l1s:
+                    fh.write(np.ascontiguousarray(mult).tobytes())
     os.replace(path + ".tmp", path)
     return q
 

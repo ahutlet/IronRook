@@ -116,6 +116,7 @@ def main():
     ap.add_argument("--kb", type=int, default=16, choices=(16, 32), help="king buckets the net was trained with (bullet kb=)")
     ap.add_argument("--l1", type=int, default=16, choices=(16, 32), help="first hidden layer size (bullet l1=)")
     ap.add_argument("--heads", default="plain", choices=("plain", "dual"), help="hidden layers' heads (bullet heads=)")
+    ap.add_argument("--int-heads", action="store_true", help="write the dual heads as integers (net flag 64)")
     args = ap.parse_args()
     inputs = ironrook.INPUT_SETS[f"kb{args.kb}"]
     if args.x:
@@ -125,7 +126,7 @@ def main():
         xflags, xrows = ironrook.x_flags(args.x)
         H, w = read_checkpoint(args.checkpoint, inputs, xrows, args.l1, args.heads == "dual")
         print(f"hidden {H}, extra rows {xrows}, |ft| max {np.abs(w[0]).max():.3f}, |x| max {np.abs(w[8]).max():.3f}, |l1| max {np.abs(w[2]).max():.3f}")
-        ironrook.export_layered(args.out, *w[:8], inputs, ft8=args.ft8, x_w=w[8], xflags=xflags, dual=args.heads == "dual")
+        ironrook.export_layered(args.out, *w[:8], inputs, ft8=args.ft8, x_w=w[8], xflags=xflags, dual=args.heads == "dual", int_heads=args.int_heads)
         print(f"wrote {args.out}")
         return
     H, w = read_checkpoint(args.checkpoint, inputs, 0, args.l1)
