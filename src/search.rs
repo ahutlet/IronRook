@@ -663,6 +663,10 @@ pub struct Searcher {
     tt_hit: [bool; MAX_PLY + 2],
     /// SearchV2: the root window's width in this aspiration step.
     root_delta: i32,
+    /// TmCarry: the time scale the previous search stopped at, and its score
+    /// (i32::MIN: none this game).
+    last_scale: f64,
+    last_score: i32,
     /// SearchV2: ln(depth) x ln(moves) x V2LmrMult, in 1/1024 ply.
     lmr2: Box<[[i32; 64]; 64]>,
     /// `cutstats`: RfpSf is off from this ply down (a verification search).
@@ -1098,6 +1102,8 @@ impl Searcher {
             stat_score: [0; MAX_PLY + 2],
             tt_hit: [false; MAX_PLY + 2],
             root_delta: 1,
+            last_scale: 1.0,
+            last_score: i32::MIN,
             lmr2: Box::new([[0; 64]; 64]),
             #[cfg(feature = "cutstats")]
             cs_skip: usize::MAX,
@@ -1143,6 +1149,8 @@ impl Searcher {
         self.csf_cont.iter_mut().for_each(|v| *v = 0);
         self.killers = [[Move::NULL; 2]; MAX_PLY + 2];
         *self.low_ply = [[0; 4096]; LOW_PLY];
+        self.last_scale = 1.0;
+        self.last_score = i32::MIN;
     }
 
     fn set_time(&mut self, limits: &Limits, fullmove: u32, stm: usize) {
@@ -1353,6 +1361,7 @@ impl Searcher {
         let mut stability = 0usize;
         let mut score_steady = 0usize;
         let mut prev_score = 0;
+        let mut last_scale = 1.0f64;
 
         // MultiPV: after the best line, search again without the moves already
         // shown (main thread only; helpers keep searching the best line).
@@ -1440,6 +1449,14 @@ impl Searcher {
             if get(P::TmScoreStab) != 0 && depth >= 4 {
                 scale *= [1.25, 1.15, 1.0, 0.95, 0.9][score_steady.min(4)];
             }
+            last_scale = scale;
+            if get(P::TmCarry) != 0 && limits.time.is_some() {
+                // Saved time from a stable previous move, and the score against where it ended.
+                scale *= (1.0 + (1.0 - self.last_scale).max(0.0) * get(P::TmCarryW) as f64 / 100.0).min(1.4);
+                if self.last_score != i32::MIN && depth >= 4 && score.abs() < MATE_BOUND && self.last_score.abs() < MATE_BOUND {
+                    scale *= (1.0 + (self.last_score - score) as f64 * get(P::TmPrevW) as f64 / 10000.0).clamp(0.85, 1.5);
+                }
+            }
             scale = scale.min(get(P::TmScaleMax) as f64 / 1000.0);
             // Effort: when the best move took most of the nodes the choice is
             // clear; when the search was spread out, think longer.
@@ -1462,6 +1479,10 @@ impl Searcher {
             {
                 break;
             }
+        }
+        if limits.time.is_some() {
+            self.last_scale = last_scale;
+            self.last_score = prev_score;
         }
         // UCI: no bestmove while pondering, even with nothing left to search.
         while self.is_main && self.pondering && !shared.stop.load(Relaxed) && !shared.ponderhit.load(Relaxed) {

@@ -349,6 +349,13 @@ params! {
     // with a mate score loses a ply each time a write to it is refused, so
     // stale mate bounds give way.
     TtRules = "TtRules", 0, 0, 1;
+    // TmCarry: part of the time a stable previous move left unused goes to
+    // this move (TmCarryW % of the saving, at most +40%), and a score below
+    // where the previous move's search ended takes longer (TmPrevW per
+    // 10000 per centipawn of the drop; x0.85 to x1.5).
+    TmCarry = "TmCarry", 0, 0, 1;
+    TmCarryW = "TmCarryW", 50, 0, 100;
+    TmPrevW = "TmPrevW", 30, 0, 100;
     TmShareBase = "TmShareBase", 10, 0, 60;
     TmShareSlope = "TmShareSlope", 25, 0, 100;
     TmShareMax = "TmShareMax", 60, 10, 200;
