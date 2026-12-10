@@ -19,8 +19,8 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  NET: TG1-1024.nnue
-  BENCH: "787997"
+  NET: TF14-1024.nnue
+  BENCH: "881040"
   TAG: ${{ github.event.inputs.tag || github.ref_name }}
   GH_TOKEN: ${{ github.token }}
 

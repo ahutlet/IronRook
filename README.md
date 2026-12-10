@@ -60,7 +60,7 @@ too (`src/params.rs`), so one binary serves for tests and tuning.
   inputs, into a 1024-wide feature layer per side; clipped pairwise products
   -> 16 -> 32 -> 1, eight material output buckets. Accumulators are updated
   incrementally (with a refresh cache for king moves); for nets with threat
-  inputs, lazily, one combined accumulator per ply. The current net, TG1-1024,
+  inputs, lazily, one combined accumulator per ply. The current net, TF14-1024,
   uses threat inputs.
 - **Move generation** (`src/movegen.rs`): fully legal, with pin and check
   masks; copy-make positions.
