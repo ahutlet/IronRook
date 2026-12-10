@@ -165,6 +165,33 @@ impl Searcher {
         }
     }
 
+    /// V2TtVerifyDepth: a deep hash cutoff also needs the hash move's child
+    /// entry to agree (no entry there: trusted). Below that depth, or for
+    /// mate scores, always true.
+    #[allow(clippy::too_many_arguments)]
+    fn tt_cut_holds(&self, pos: &Position, depth: i32, tt_move: Move, tt_score: i32, beta: i32, ply: usize, shared: &Shared) -> bool {
+        let from = get(P::V2TtVerifyDepth);
+        if from == 0 || depth < from || tt_move.is_null() || tt_score.abs() >= MATE_BOUND || !is_legal(pos, tt_move) {
+            return true;
+        }
+        let mut child = pos.clone();
+        child.make(tt_move);
+        match shared.tt.probe(tt_key(&child, self.hm_key)) {
+            Some(e) if e.bound != BOUND_NONE => (tt_score >= beta) == (-score_from_tt(e.score, ply + 1) >= beta),
+            _ => true,
+        }
+    }
+
+    /// A quiet piece going back where it came from, late in a long run of
+    /// reversible moves: such lines are not worth extending.
+    fn shuffling(&self, pos: &Position, m: Move, ply: usize) -> bool {
+        if m.is_noisy() || pos.halfmove < 10 || ply < 20 || self.plies_from_null[ply] < 6 {
+            return false;
+        }
+        let (prev2, prev4) = (self.moves[ply - 1], self.moves[ply - 3]);
+        !prev2.is_null() && !prev4.is_null() && m.from() == prev2.to() && prev2.from() == prev4.to()
+    }
+
     /// The planned reduction of the `n`th move (1-based), in 1/1024 ply.
     #[inline(always)]
     fn reduction2(&self, depth: i32, n: usize, improving: bool, delta: i32) -> i32 {
@@ -246,6 +273,7 @@ impl Searcher {
             && (tt_bound & if tt_score >= beta { BOUND_LOWER } else { BOUND_UPPER }) != 0
             && (cut_node == (tt_score >= beta) || depth > 4)
             && pos.halfmove < 96
+            && self.tt_cut_holds(pos, depth, tt_move, tt_score, beta, ply, shared)
         {
             if tt_score >= beta && !tt_move.is_null() && !tt_move.is_noisy() && is_legal(pos, tt_move) {
                 self.set_threats(pos, ply);
@@ -574,6 +602,7 @@ impl Searcher {
             if !root
                 && m == tt_move
                 && excluded.is_null()
+                && !(get(P::V2NoShuffle) != 0 && self.shuffling(pos, m, ply))
                 && depth >= get(P::V2SeDepth) + tt_pv as i32
                 && ply < 2 * self.root_depth as usize
                 && tt_valid

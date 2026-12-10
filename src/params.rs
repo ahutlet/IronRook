@@ -477,6 +477,12 @@ params! {
     V2QsMcp = "V2QsMoveCount", 2, 0, 6;
     V2QsSee = "V2QsSee", 50, 0, 200;
     V2QsBlend = "V2QsBlend", 512, 0, 1024;
+    // Off by default (added after the 2026-12-10 tune started): a hash cutoff
+    // from this depth up is trusted only if the hash move's child entry agrees
+    // (0: never checked); no singular extension for a quiet piece moving
+    // back and forth late in a fifty-move sequence.
+    V2TtVerifyDepth = "V2TtVerifyDepth", 0, 0, 20;
+    V2NoShuffle = "V2NoShuffle", 0, 0, 1;
 }
 
 #[inline(always)]
