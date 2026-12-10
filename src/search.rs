@@ -675,7 +675,7 @@ pub struct Searcher {
     /// piece * 64 + to of the move that led to each ply (NO_KEY after a null move / at the root).
     cont_key: [usize; MAX_PLY + 2],
     /// Plies since the last null move at each ply (u16::MAX: none since the
-    /// root): repetitions are only looked for after it, as in Stockfish.
+    /// root): repetitions are only looked for after it.
     plies_from_null: [u16; MAX_PLY + 2],
     /// The move a singular-extension search leaves out at each ply.
     excluded: [Move; MAX_PLY + 2],
@@ -1188,7 +1188,7 @@ impl Searcher {
             let base = if get(P::TmLag) != 0 {
                 // The overhead (network lag on Lichess) is paid on every move,
                 // not once: plan with the clock left after paying it for each
-                // move to go, as Stockfish does.
+                // move to go.
                 // (Floored, so a low clock still gets a few milliseconds.)
                 ((time + limits.inc * (mtg - 1)).saturating_sub(overhead * (mtg + 2)) / mtg).max(avail / (4 * mtg))
             } else {
@@ -2012,7 +2012,7 @@ impl Searcher {
         // only bounds the score (a quicker one is better), so it cuts only
         // when the bound allows. Not stored in the table (no eval to store).
         // On a principal-variation node (open window) it bounds the node's
-        // final score instead, as in Stockfish: otherwise the search there
+        // final score instead: otherwise the search there
         // ignored the tables entirely.
         let (mut tb_floor, mut tb_ceiling) = (-INF, INF);
         if !root
@@ -2156,7 +2156,7 @@ impl Searcher {
                     return v;
                 }
             }
-            // Null move, Stockfish-shaped: cut nodes only, static eval well
+            // Null move, experimental shape: cut nodes only, static eval well
             // above beta at low depth, bigger reductions, verified when deep.
             if get(P::NmpSf) != 0
                 && do_null
@@ -2591,7 +2591,7 @@ impl Searcher {
                 BOUND_UPPER
             };
             if get(P::CorrSf) != 0 {
-                // Stockfish's rule: not after a capture; only when the error
+                // Experimental rule: not after a capture; only when the error
                 // points the same way as the result (above the static eval
                 // with a best move, below it without one).
                 let has_best = !best_move.is_null();

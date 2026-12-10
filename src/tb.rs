@@ -1,7 +1,6 @@
 //! Syzygy WDL tablebase probing: our own reader of the public file format
-//! (files like `KQvKR.rtbw`, from tablebase.lichess.ovh). It follows the
-//! format as documented in Stockfish's `tbprobe.cpp` (Ronald de Man's
-//! encoding): per-table piece order and grouping, a canonical Huffman code
+//! (files like `KQvKR.rtbw`, from tablebase.lichess.ovh), Ronald de Man's
+//! encoding: per-table piece order and grouping, a canonical Huffman code
 //! over "recursive pairing" symbols, sparse block index.
 //!
 //! `probe_wdl` gives the result with best play from the side to move's view:

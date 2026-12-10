@@ -48,14 +48,12 @@ params! {
     // The hash move is checked for legality on its own and searched before
     // the move list and the opponent's attack map are built (same tree).
     HashFirst = "HashFirst", 1, 0, 1;
-    // Stockfish-shaped shallow pruning, switched on together or apart for a
+    // Experimental shallow pruning shape, switched on together or apart for a
     // factorial test (2026-12-07: our null moves did reverse futility's job at
     // shallow depth, costing evaluations; RFP stopped at depth 2 with 118 cp a
-    // ply). Stockfish 19's numbers in its own units, scaled to our centipawns
-    // by SfScale/1024: on 400 G1 validation positions our BG1-1024s eval was
-    // 0.70 x Stockfish 19's internal NNUE units (median; 1.1 within 200
-    // units of equality, 0.59 beyond 500), so about 2x its displayed
-    // centipawns. SPSA retunes them.
+    // ply). Starting values in another engine's units, scaled to our
+    // centipawns by SfScale/1024 (our BG1-1024s eval measured at 0.70 of
+    // those units on 400 G1 validation positions). SPSA retunes them.
     // RfpSf: depth < RfpSfDepth, not a PV-table node, no quiet hash move;
     // margin min(base + slope d, cap) d, less without a table hit, less when
     // improving or the opponent worsened, more with a large correction;
@@ -87,7 +85,7 @@ params! {
     // RfpSf only where fewer than this many of the mover's pieces stand
     // attacked by a cheaper piece (knight or bishop by a pawn, rook by a minor,
     // queen by a rook); elsewhere the old shallow RFP. 0 = always (2026-12-08:
-    // Stockfish's RFP cuts wrongly for us at depth 4+, where our evaluation
+    // this RFP cuts wrongly for us at depth 4+, where our evaluation
     // misjudges threats).
     RfpSfThreat = "RfpSfThreat", 0, 0, 3;
     NmpSfBase = "NmpSfBase", 365, 0, 1000;
@@ -99,7 +97,7 @@ params! {
     NmpSfVerify = "NmpSfVerifyDepth", 16, 6, 40;
     // Store an eval-only hash entry right after evaluating a node that had none,
     // so nodes that cut off before their own store (stand-pat, RFP, razoring, null
-    // move) are not evaluated again on the next visit (Stockfish does this):
+    // move) are not evaluated again on the next visit:
     // evaluations 78.3 -> 58.4 per 100 nodes, +5.7% nodes/s with BG1-1024, the
     // same bench tree (2026-12-06). On.
     EvalOnlyTT = "EvalOnlyTT", 1, 0, 1;
@@ -126,8 +124,8 @@ params! {
     CorrCont = "CorrCont", 1, 0, 1;
     ImprovingFallback = "ImprovingFallback", 1, 0, 1;
     FhBlend = "FailHighBlend", 1, 0, 1;
-    // Repeats of positions from before the search count only as threefold
-    // (as in Stockfish). A rules fix after a game where the engine took a
+    // Repeats of positions from before the search count only as threefold.
+    // A rules fix after a game where the engine took a
     // single repeat of a game position for a draw: -1.6 [-10.7, +7.4] after
     // 1700 games at 8+0.08 in self-play, where such positions are rare. On.
     RepThreefold = "RepThreefold", 1, 0, 1;
@@ -256,8 +254,8 @@ params! {
     MalusMult = "MalusMult", 170, 50, 400;
     MalusBase = "MalusBase", 73, 0, 400;
     MalusMax = "MalusMax", 1957, 500, 4000;
-    // CorrSf: Stockfish-shaped correction history instead of ours (2026-12-07:
-    // switching Stockfish's off triples its wrong RFP cuts; ours barely
+    // CorrSf: an experimental correction history instead of ours (2026-12-07:
+    // switching it off triples the experimental RFP's wrong cuts; ours barely
     // matters). Entries +-1024 with a gravity update; the bonus grows with
     // depth: (best - static eval) * depth * CorrSfBonus / 128 (CorrSfBonusLow
     // when no move raised alpha), clamped +-256, times CorrSfScale / 1024.

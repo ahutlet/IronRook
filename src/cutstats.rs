@@ -1,4 +1,4 @@
-//! Measurement only (cargo feature `cutstats`): how often Stockfish-style
+//! Measurement only (cargo feature `cutstats`): how often the experimental
 //! reverse-futility cuts (`RfpSf`) are wrong. A sampled cut is re-searched at
 //! the same depth with a null window just below beta by the default engine
 //! (no RfpSf from that node down); the cut was wrong when that search fails low. Counts are

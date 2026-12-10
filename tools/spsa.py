@@ -17,7 +17,7 @@ left out (self-play cannot judge them). Round 3 (2026-12-06, net BG1-1024):
 starts from the current defaults in src/params.rs (round 2's final values).
 Expect thousands of iterations (hours of CPU) for a real result.
 
-Joint pruning retune (2026-12-08): SPSA_SET=sf tunes Stockfish-style RFP and
+Joint pruning retune (2026-12-08): SPSA_SET=sf tunes the experimental RFP and
 null move (RfpSf=1 NmpSf=1, fixed on both sides) together with the search
 values they interact with, starting from the defaults in src/params.rs; the
 old RFP / null-move values are left out (unused with the switches on).

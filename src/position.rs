@@ -516,7 +516,7 @@ impl Position {
     }
 
     /// Passes the move (null-move pruning). Never call while in check. The
-    /// fifty-move clock is left alone, as in Stockfish: a pass is not a move.
+    /// fifty-move clock is left alone: a pass is not a move.
     pub fn make_null(&mut self) {
         self.hash ^= ZOBRIST.side;
         if self.ep != NO_SQ {
