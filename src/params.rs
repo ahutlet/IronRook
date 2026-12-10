@@ -340,8 +340,9 @@ params! {
     // (after the per-move overhead, as TmLag) that grows with the game's ply:
     // (TmShareBase + TmShareSlope x sqrt(ply + 4)) / 1000, so the opening is
     // played fast and the time goes to the middlegame. Off: the share falls
-    // as the game goes on (a growing moves-to-go horizon).
-    TmPlyShare = "TmPlyShare", 0, 0, 1;
+    // as the game goes on (a growing moves-to-go horizon). 2026-12-10: +16.1
+    // [+6.7, +25.5] at 1+0 after 626 games (H1), on.
+    TmPlyShare = "TmPlyShare", 1, 0, 1;
     // TtRules: a principal-variation entry counts two plies deeper when
     // deciding whether it may replace a deeper one; and a deep, inexact entry
     // with a mate score loses a ply each time a write to it is refused, so
