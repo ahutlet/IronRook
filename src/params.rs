@@ -338,6 +338,21 @@ params! {
     // history updates meant to be tuned together. Off by default; the values
     // below are starting points for that joint tune (margins in centipawns,
     // reductions in 1/1024 ply, history weights in 1/1024 unless noted).
+    // TmPlyShare: without moves-to-go, each move gets a share of the clock
+    // (after the per-move overhead, as TmLag) that grows with the game's ply:
+    // (TmShareBase + TmShareSlope x sqrt(ply + 4)) / 1000, so the opening is
+    // played fast and the time goes to the middlegame. Off: the share falls
+    // as the game goes on (a growing moves-to-go horizon).
+    TmPlyShare = "TmPlyShare", 0, 0, 1;
+    // TtRules: a principal-variation entry counts two plies deeper when
+    // deciding whether it may replace a deeper one; and a deep, inexact entry
+    // with a mate score loses a ply each time a write to it is refused, so
+    // stale mate bounds give way.
+    TtRules = "TtRules", 0, 0, 1;
+    TmShareBase = "TmShareBase", 10, 0, 60;
+    TmShareSlope = "TmShareSlope", 25, 0, 100;
+    TmShareMax = "TmShareMax", 60, 10, 200;
+
     SearchV2 = "SearchV2", 0, 0, 1;
     V2RazBase = "V2RazorBase", 400, 0, 2000;
     V2RazMult = "V2RazorMult", 300, 0, 1000;

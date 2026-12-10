@@ -1145,7 +1145,7 @@ impl Searcher {
         *self.low_ply = [[0; 4096]; LOW_PLY];
     }
 
-    fn set_time(&mut self, limits: &Limits, fullmove: u32) {
+    fn set_time(&mut self, limits: &Limits, fullmove: u32, stm: usize) {
         self.soft_ms = u64::MAX;
         self.hard_ms = u64::MAX;
         self.node_limit = limits.nodes.unwrap_or(u64::MAX);
@@ -1187,6 +1187,15 @@ impl Searcher {
                 avail / mtg + if reserve { limits.inc * 2 / 4 } else { limits.inc * get(P::TmIncPct) as u64 / 100 }
             }
             .max(1);
+            // TmPlyShare: the share grows with the game's ply (per mille, slope in tenths).
+            let base = if get(P::TmPlyShare) != 0 && limits.movestogo.is_none() {
+                let ply = (u64::from(fullmove.max(1)) - 1) * 2 + stm as u64;
+                let share = (get(P::TmShareBase) as f64 + get(P::TmShareSlope) as f64 / 10.0 * ((ply + 4) as f64).sqrt()).min(get(P::TmShareMax) as f64);
+                let left = (time + limits.inc * 49).saturating_sub(overhead * 52);
+                ((left as f64 * share / 1000.0) as u64).max(avail / 200).max(1)
+            } else {
+                base
+            };
             self.hard_ms = if get(P::TmHardClock) != 0 {
                 avail * get(P::TmHardClockPct) as u64 / 100
             } else {
@@ -1300,7 +1309,7 @@ impl Searcher {
         }
         // Low-ply history describes this search's root only.
         *self.low_ply = [[0; 4096]; LOW_PLY];
-        self.set_time(limits, u32::from(pos.fullmove));
+        self.set_time(limits, u32::from(pos.fullmove), pos.stm);
         self.nodes = 0;
         self.synced_nodes = 0;
         self.root_nodes.fill(0);

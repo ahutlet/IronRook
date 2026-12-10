@@ -153,7 +153,15 @@ impl TT {
                 if mv.is_null() {
                     mv = old.mv;
                 }
-                if bound != BOUND_EXACT && depth + 4 <= old.depth && old_age == age {
+                let rules = crate::params::get(crate::params::P::TtRules) != 0;
+                let bonus = if rules { 2 * pv as i32 } else { 0 };
+                if bound != BOUND_EXACT && depth + bonus + 4 <= old.depth && old_age == age {
+                    if rules && old.depth >= 5 && old.bound != BOUND_EXACT && old.score.abs() >= crate::search::MATE_BOUND {
+                        // Refused: a deep mate bound ages by a ply.
+                        let aged = pack(old.mv, old.score, old.eval, old.depth - 1, old.bound, old.pv, old_age);
+                        s.data.store(aged, Relaxed);
+                        s.key.store(hash ^ aged, Relaxed);
+                    }
                     return;
                 }
                 target = i;
