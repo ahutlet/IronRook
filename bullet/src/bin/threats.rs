@@ -16,7 +16,8 @@
 //! Options (key=value) as src/main.rs (data, hidden, superbatches, batches,
 //! lr, final_lr, wdl, schedule, out, save_rate, threads, seed, ft8, resume, start),
 //! plus x (threats,pairs,hm: which extra input sets), kb (16), l1 (16), heads (plain
-//! or dual: see the model below; engine flag V5_DUAL), map_threads (8) and
+//! or dual: see the model below; engine flag V5_DUAL), int_heads (1: train for the
+//! engine's integer dual heads, export with --int-heads), map_threads (8) and
 //! debug (print the first n mapped samples).
 //!
 //! Which positions train (all off by default): filter=1 turns on the set
@@ -56,7 +57,7 @@ use bullet_lib::{
 };
 use bullet_trainer::{
     model::{
-        Affine, DenseInput, InitSettings, ModelDefinition, ModelEvaluator, ModelInputs, ModelInputsMapper, ModelWeights,
+        Affine, DenseInput, InitSettings, ModelDefinition, ModelEvaluator, ModelInputs, ModelInputsMapper, ModelNode, ModelWeights,
         SavedFormat, SparseInput,
     },
     optimiser::{
@@ -324,6 +325,8 @@ fn main() {
     let kb: usize = get("kb", "16").parse().unwrap();
     let l1_size: usize = get("l1", "16").parse().unwrap();
     let dual = get("heads", "plain") == "dual";
+    let int_heads = get("int_heads", "0") == "1";
+    assert!(!int_heads || dual, "int_heads=1 needs heads=dual");
     assert!(kb == 16 || kb == 32, "kb must be 16 or 32");
     assert!(l1_size == 16 || l1_size == 32, "l1 must be 16 or 32");
     let layout = layout64(kb);
@@ -420,9 +423,20 @@ fn main() {
         let hl1 = stm_hidden.concat(ntm_hidden);
         let z1 = l1.forward(hl1).select(out_bucket);
         let output = if dual {
-            let h1 = z1.screlu().concat(z1.crelu());
+            // int_heads: round as the engine's integer heads do (activations to
+            // 1/128 by truncation, L2 weights to 1/64, output weights to 1/1024;
+            // gradients pass straight through), so the net learns to live with it.
+            fn act<'a>(v: ModelNode<'a>, int_heads: bool) -> ModelNode<'a> {
+                if int_heads { v.faux_quantise(128.0, false) } else { v }
+            }
+            let (l2, l3) = if int_heads {
+                (Affine { weights: l2.weights.faux_quantise(64.0, true), bias: l2.bias }, Affine { weights: l3.weights.faux_quantise(1024.0, true), bias: l3.bias })
+            } else {
+                (l2, l3)
+            };
+            let h1 = act(z1.screlu(), int_heads).concat(act(z1.crelu(), int_heads));
             let z2 = l2.forward(h1).select(out_bucket);
-            let h2 = z2.screlu().concat(z2.crelu());
+            let h2 = act(z2.screlu(), int_heads).concat(act(z2.crelu(), int_heads));
             l3.forward(h1.concat(h2)).select(out_bucket) + z1.slice_rows(l1_size - 1, l1_size)
         } else {
             let hl2 = z1.screlu();
@@ -460,6 +474,11 @@ fn main() {
     let free = AdamWParams { max_weight: 1e4, min_weight: -1e4, decay: dense_decay, ..Default::default() };
     for w in ["l1b", "l2w", "l2b", "l3w", "l3b"] {
         optimiser.set_params_for_weight(w, free);
+    }
+    if int_heads {
+        // What the engine's 8-bit L2 (x64) and 16-bit output (x1024) weights hold.
+        optimiser.set_params_for_weight("l2w", AdamWParams { max_weight: 127.0 / 64.0, min_weight: -127.0 / 64.0, decay: dense_decay, ..Default::default() });
+        optimiser.set_params_for_weight("l3w", AdamWParams { max_weight: 31.9, min_weight: -31.9, decay: dense_decay, ..Default::default() });
     }
     if let Some(dir) = &resume {
         optimiser.load_from_checkpoint(&format!("{dir}/optimiser_state")).unwrap();

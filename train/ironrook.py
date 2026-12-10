@@ -198,10 +198,10 @@ def export(path, ft_w, ft_b, out_w, out_b, inputs=PLAIN):
 # Version 5 flag bits (src/nnue.rs): 8-bit feature weights, then the extra
 # input sets, whose 8-bit rows follow the feature bias in this order.
 V5_FT8, V5_THREATS, V5_PAIRS, V5_HM, V5_L1S, V5_DUAL, V5_INT = 1, 2, 4, 8, 16, 32, 64
-# Integer dual heads (V5_INT): L1 outputs rescaled to K = 127 x 64 by a per-output
-# multiplier M (>> 16); activations 0..127; L2 weights x 64 (i8), biases x K
-# (i32); output weights x 1024 (i16), bias x 127 x 1024 (i32).
-INT_K, INT_W2, INT_W3 = 127 * 64, 64, 1024
+# Integer dual heads (V5_INT): L1 outputs rescaled to K = 128 x 64 by a per-output
+# multiplier M (>> 16); activations 0..128; L2 weights x 64 (i8), biases x K
+# (i32); output weights x 1024 (i16), bias x 128 x 1024 (i32).
+INT_K, INT_W2, INT_W3 = 128 * 64, 64, 1024
 X_ROWS = {V5_THREATS: 59808, V5_PAIRS: 96 * 95 // 2, V5_HM: 10}
 
 
@@ -284,7 +284,7 @@ def export_layered(path, ft_w, ft_b, l1_w, l1_b, l2_w, l2_b, l3_w, l3_b, inputs=
             fh.write(np.clip(w2, -127, 127).astype("i1").tobytes())                                     # [B][L2][2 L1]
             fh.write(r(np.asarray(l2_b, dtype=np.float64) * INT_K).astype("<i4").tobytes())           # [B][L2]
             fh.write(np.clip(w3, -32767, 32767).astype("<i2").tobytes())                                # [B][2 L1 + 2 L2]
-            fh.write(r(np.asarray(l3_b, dtype=np.float64) * 127 * INT_W3).astype("<i4").tobytes())    # [B]
+            fh.write(r(np.asarray(l3_b, dtype=np.float64) * 128 * INT_W3).astype("<i4").tobytes())    # [B]
         else:
             for i, a in enumerate(q[:8]):
                 fh.write(np.ascontiguousarray(a).tobytes())

@@ -202,7 +202,7 @@ pub struct IntHeads {
     pub l2_bq: Vec<i32>,
     /// [buckets][DUAL_OUT] i16 (x1024), zero past 2·L1 + 2·L2.
     pub l3_q: Vec<i16>,
-    /// [buckets] (x 127·1024).
+    /// [buckets] (x 128·1024).
     pub l3_bq: Vec<i32>,
 }
 
@@ -588,13 +588,14 @@ const V5_DUAL: u32 = 32;
 /// L1 = 16, the rest zero-weighted).
 const DUAL_OUT: usize = 128;
 /// Version 5 flag: the dual heads in integers (with V5_DUAL and V5_L1S). L1's
-/// sums become X = (z·M + C) >> 16 at scale INT_K = 127·64 (M, C per output);
-/// activations 0..127 (plain X >> 6, squared X² >> 19, X clamped to 0..INT_K);
-/// L2: i8 weights (x64), i32 biases (x INT_K), back to INT_K; the output:
-/// i16 weights (x1024) over the 2·L1 + 64 activations, i32 bias (x127·1024),
-/// plus the last L1 output's X x16; score = that x SCALE / (127·1024).
+/// sums become X = (z·M + C) >> 16 at scale INT_K = 128·64 (M, C per output);
+/// activations 0..128 (X clamped to 0..INT_K; plain X >> 6, squared X² >> 19,
+/// both exactly x128); L2: i8 weights (x64), i32 biases (x INT_K), back to
+/// INT_K; the output: i16 weights (x1024) over the 2·L1 + 64 activations, i32
+/// bias (x128·1024), plus the last L1 output's X x16; score = that x SCALE /
+/// (128·1024). (128 x 127 still fits `vpmaddubsw`'s 16-bit pair sums.)
 const V5_INT: u32 = 64;
-const INT_K: i32 = 127 * 64;
+const INT_K: i32 = 128 * 64;
 
 impl Network {
     pub fn from_bytes(b: &[u8]) -> Result<Box<Network>, String> {
@@ -1567,7 +1568,7 @@ fn layered_tail_int<const N: usize>(q: &IntHeads, z: &[i32; N], b: usize) -> i32
         sum += act[i] as i32 * w3[i] as i32;
     }
     let out = q.l3_bq[b] as i64 + sum as i64 + x[N - 1] as i64 * 16;
-    (out * SCALE as i64 / (127 * 1024)) as i32
+    (out * SCALE as i64 / (128 * 1024)) as i32
 }
 
 /// The dual heads (V5_DUAL) after L1's integer sums: squared and plain
