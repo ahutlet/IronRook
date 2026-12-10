@@ -40,6 +40,10 @@ const HIST_MAX: i32 = 16_384;
 const PIECE_SQ: usize = 12 * 64;
 const NO_KEY: usize = usize::MAX;
 const PAWN_HIST: usize = 512;
+/// Plies near the root with their own quiet history (SearchV2).
+const LOW_PLY: usize = 4;
+
+mod v2;
 
 /// Cuckoo tables of every reversible piece move (Zobrist difference of the
 /// piece on its two squares plus the side to move), as in Stockfish: a
@@ -651,6 +655,16 @@ pub struct Searcher {
     reductions: [i32; MAX_PLY + 2],
     /// Each ply's node is on, or was once on, a principal variation (`TtPvProp`).
     pv_flag: [bool; MAX_PLY + 2],
+    /// SearchV2: quiet history near the root [ply][from * 64 + to].
+    low_ply: Box<[[i16; 4096]; LOW_PLY]>,
+    /// SearchV2: the history score of the move that led to each ply.
+    stat_score: [i32; MAX_PLY + 2],
+    /// SearchV2: each ply's node found a hash entry.
+    tt_hit: [bool; MAX_PLY + 2],
+    /// SearchV2: the root window's width in this aspiration step.
+    root_delta: i32,
+    /// SearchV2: ln(depth) x ln(moves) x V2LmrMult, in 1/1024 ply.
+    lmr2: Box<[[i32; 64]; 64]>,
     /// `cutstats`: RfpSf is off from this ply down (a verification search).
     #[cfg(feature = "cutstats")]
     cs_skip: usize,
@@ -1080,6 +1094,11 @@ impl Searcher {
             raw_evals: [0; MAX_PLY + 2],
             reductions: [0; MAX_PLY + 2],
             pv_flag: [false; MAX_PLY + 2],
+            low_ply: Box::new([[0; 4096]; LOW_PLY]),
+            stat_score: [0; MAX_PLY + 2],
+            tt_hit: [false; MAX_PLY + 2],
+            root_delta: 1,
+            lmr2: Box::new([[0; 64]; 64]),
             #[cfg(feature = "cutstats")]
             cs_skip: usize::MAX,
             cont_key: [NO_KEY; MAX_PLY + 2],
@@ -1123,6 +1142,7 @@ impl Searcher {
         self.csf_np.iter_mut().for_each(|v| *v = 0);
         self.csf_cont.iter_mut().for_each(|v| *v = 0);
         self.killers = [[Move::NULL; 2]; MAX_PLY + 2];
+        *self.low_ply = [[0; 4096]; LOW_PLY];
     }
 
     fn set_time(&mut self, limits: &Limits, fullmove: u32) {
@@ -1273,6 +1293,13 @@ impl Searcher {
                 *r = lmr_formula(d as i32, m);
             }
         }
+        for (d, row) in self.lmr2.iter_mut().enumerate() {
+            for (m, r) in row.iter_mut().enumerate() {
+                *r = (LN[d.max(1)] * LN[m.max(1)] * get(P::V2LmrMult) as f64) as i32;
+            }
+        }
+        // Low-ply history describes this search's root only.
+        *self.low_ply = [[0; 4096]; LOW_PLY];
         self.set_time(limits, u32::from(pos.fullmove));
         self.nodes = 0;
         self.synced_nodes = 0;
@@ -1443,7 +1470,12 @@ impl Searcher {
             if depth >= 5 { ((prev - delta).max(-INF), (prev + delta).min(INF)) } else { (-INF, INF) };
         let mut d = depth;
         loop {
-            let score = self.negamax(pos, d, 0, alpha, beta, false, false, shared);
+            let score = if get(P::SearchV2) != 0 {
+                self.root_delta = (beta - alpha).max(1);
+                self.search2(pos, d, 0, alpha, beta, false, shared)
+            } else {
+                self.negamax(pos, d, 0, alpha, beta, false, false, shared)
+            };
             if self.stopped {
                 return score;
             }

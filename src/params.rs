@@ -332,6 +332,129 @@ params! {
     NegExt = "NegExt", 0, 0, 1;
     NegExtTt = "NegExtTt", 2, 1, 3;
     NegExtCut = "NegExtCut", 2, 0, 3;
+
+    // SearchV2 (src/search/v2.rs): a second main and quiescence search written
+    // as one design: selection, move ordering, reductions, extensions and
+    // history updates meant to be tuned together. Off by default; the values
+    // below are starting points for that joint tune (margins in centipawns,
+    // reductions in 1/1024 ply, history weights in 1/1024 unless noted).
+    SearchV2 = "SearchV2", 0, 0, 1;
+    V2RazBase = "V2RazorBase", 400, 0, 2000;
+    V2RazMult = "V2RazorMult", 300, 0, 1000;
+    V2RfpDepth = "V2RfpDepth", 18, 3, 30;
+    V2RfpBase = "V2RfpBase", 35, 10, 100;
+    V2RfpSlope = "V2RfpSlope", 4, 0, 10;
+    V2RfpCap = "V2RfpCap", 77, 20, 150;
+    V2RfpNoTt = "V2RfpNoTt", 14, 0, 50;
+    V2RfpImp = "V2RfpImproving", 2816, 0, 5000;
+    V2RfpOw = "V2RfpOppWorse", 384, 0, 2000;
+    V2RfpCorr = "V2RfpCorr", 704, 0, 2000;
+    V2RfpBlend = "V2RfpBlend", 640, 0, 1024;
+    V2NmpBase = "V2NmpBase", 200, 0, 800;
+    V2NmpDepthW = "V2NmpDepthW", 9, 0, 30;
+    V2NmpImp = "V2NmpImproving", 36, 0, 150;
+    V2NmpR = "V2NmpR", 7, 3, 10;
+    V2NmpRDiv = "V2NmpRDepthDiv", 3, 2, 6;
+    V2NmpEvalDiv = "V2NmpEvalDiv", 180, 60, 600;
+    V2NmpVerify = "V2NmpVerifyDepth", 16, 6, 40;
+    V2HindRed = "V2HindsightRedMargin", 120, -200, 600;
+    V2IirDepth = "V2IirDepth", 6, 2, 10;
+    V2PcMargin = "V2ProbCutMargin", 180, 50, 400;
+    V2PcImp = "V2ProbCutImproving", 45, 0, 150;
+    V2PcDepth = "V2ProbCutDepth", 3, 2, 8;
+    V2PcRed = "V2ProbCutReduction", 4, 2, 6;
+    V2SmallPc = "V2SmallProbCut", 300, 100, 1000;
+    V2SmallPcDepth = "V2SmallProbCutDepth", 4, 1, 8;
+    // Move ordering (history units; a single table saturates at 16384).
+    V2CapVictim = "V2CaptureVictim", 64, 0, 256;
+    V2GoodCapDiv = "V2GoodCaptureDiv", 16, 4, 64;
+    V2CheckBonus = "V2CheckBonus", 12000, 0, 40000;
+    V2GoodQuiet = "V2GoodQuiet", -12000, -60000, 20000;
+    V2LowPlyW = "V2LowPlyWeight", 4, 0, 16;
+    // Per-move pruning.
+    V2LmpBase = "V2LmpBase", 3, 0, 10;
+    V2CapFutBase = "V2CapFutBase", 160, 0, 500;
+    V2CapFutMult = "V2CapFutMult", 170, 50, 400;
+    V2CapFutHist = "V2CapFutHist", 96, 0, 512;
+    V2SeeCap = "V2SeeCapture", 120, 40, 300;
+    V2SeeCapHist = "V2SeeCaptureHist", 24, 0, 128;
+    V2ContPrune = "V2ContPrune", 3000, 500, 8000;
+    V2HistDiv = "V2HistDiv", 3500, 1000, 12000;
+    V2FutBase = "V2FutBase", 100, 0, 400;
+    V2FutMult = "V2FutMult", 80, 30, 250;
+    V2FutAlpha = "V2FutAlpha", 60, 0, 200;
+    V2FutDepth = "V2FutDepth", 12, 4, 20;
+    V2SeeQuiet = "V2SeeQuiet", 16, 4, 60;
+    // Extensions (singular margins in centipawns; the base per depth in 1/64 cp).
+    V2SeDepth = "V2SeDepth", 6, 4, 10;
+    V2SeMargin = "V2SeMargin", 147, 32, 400;
+    V2SeTtPv = "V2SeTtPv", 64, 0, 256;
+    V2SeDouble = "V2SeDouble", 20, -50, 300;
+    V2SeDoublePv = "V2SeDoublePv", 200, 0, 500;
+    V2SeTriple = "V2SeTriple", 400, 0, 400;
+    V2SeTriplePv = "V2SeTriplePv", 250, 0, 600;
+    V2SeNoisy = "V2SeNoisy", 100, 0, 300;
+    V2SeNodeExt = "V2SeNodeExt", 0, 0, 1;
+    V2NegExt = "V2NegExt", 2, 0, 3;
+    // Reductions, in 1/1024 ply.
+    V2LmrBase = "V2LmrBase", 1024, 0, 3000;
+    V2LmrMult = "V2LmrMult", 420, 200, 800;
+    V2LmrNotImp = "V2LmrNotImproving", 400, 0, 1024;
+    V2LmrDelta = "V2LmrDelta", 600, 0, 2000;
+    V2LmrMoveCount = "V2LmrMoveCount", 64, 0, 200;
+    V2LmrCorr = "V2LmrCorr", 4, 0, 16;
+    V2LmrTtPv = "V2LmrTtPv", 768, 0, 4096;
+    V2LmrTtPvPv = "V2LmrTtPvPv", 512, 0, 3000;
+    V2LmrTtPvGood = "V2LmrTtPvGood", 384, 0, 3000;
+    V2LmrTtPvDeep = "V2LmrTtPvDeep", 384, 0, 3000;
+    V2LmrCut = "V2LmrCut", 2560, 0, 6000;
+    V2LmrCutNoTt = "V2LmrCutNoTt", 1024, 0, 3000;
+    V2LmrTtCap = "V2LmrTtCapture", 1024, 0, 3000;
+    V2LmrCutoff = "V2LmrCutoff", 256, 0, 2000;
+    V2LmrCutoff2 = "V2LmrCutoff2", 1024, 0, 3000;
+    V2LmrCutoffAll = "V2LmrCutoffAll", 1024, 0, 3000;
+    V2LmrTtMove = "V2LmrTtMove", 2048, 0, 4096;
+    V2LmrStat = "V2LmrStat", 200, 0, 1024;
+    V2StatVictim = "V2StatVictim", 1024, 0, 4096;
+    V2LmrAlphaEval = "V2LmrAlphaEval", 4, 0, 16;
+    V2LmrAll = "V2LmrAllNode", 256, 0, 1024;
+    V2LmrNoTt = "V2LmrNoTt", 1024, 0, 3000;
+    V2LmrFull1 = "V2LmrFull1", 5120, 2000, 10000;
+    V2LmrFull2 = "V2LmrFull2", 5632, 2000, 12000;
+    V2Deeper = "V2Deeper", 45, 10, 120;
+    V2Shallower = "V2Shallower", 6, 0, 30;
+    V2PostLmr = "V2PostLmr", 1024, 0, 3000;
+    V2AlphaRed = "V2AlphaRaiseRed", 2, 0, 4;
+    // History updates (bonus and malus in history units; the rest in 1/1024).
+    V2BonusMult = "V2BonusMult", 180, 50, 400;
+    V2BonusBase = "V2BonusBase", 120, 0, 400;
+    V2BonusMax = "V2BonusMax", 1536, 500, 4000;
+    V2BonusTt = "V2BonusTt", 300, 0, 1000;
+    V2BonusStat = "V2BonusStatDiv", 32, 8, 128;
+    V2BonusMoves = "V2BonusMoves", 256, 64, 2048;
+    V2MalusMult = "V2MalusMult", 170, 50, 400;
+    V2MalusBase = "V2MalusBase", 70, 0, 400;
+    V2MalusMax = "V2MalusMax", 1960, 500, 4000;
+    V2MalusDecay = "V2MalusDecay", 920, 700, 1024;
+    V2ContW1 = "V2ContW1", 1024, 0, 1536;
+    V2ContW2 = "V2ContW2", 768, 0, 1536;
+    V2ContW3 = "V2ContW3", 384, 0, 1536;
+    V2ContW4 = "V2ContW4", 512, 0, 1536;
+    V2ContW6 = "V2ContW6", 384, 0, 1536;
+    V2LowPlyUpd = "V2LowPlyUpdate", 768, 0, 1024;
+    V2TtCutBonus = "V2TtCutBonus", 1024, 0, 2048;
+    V2EarlyRefuted = "V2EarlyRefuted", 700, 0, 1500;
+    V2FlBase = "V2FailLowBase", 64, 0, 512;
+    V2FlDepth = "V2FailLowDepth", 32, 0, 128;
+    V2FlCap = "V2FailLowCap", 256, 0, 1024;
+    V2FlLate = "V2FailLowLate", 96, 0, 512;
+    V2FlEval = "V2FailLowEval", 96, 0, 512;
+    V2FlEval2 = "V2FailLowEval2", 96, 0, 512;
+    // Quiescence.
+    V2QsFut = "V2QsFutility", 150, 50, 500;
+    V2QsMcp = "V2QsMoveCount", 2, 0, 6;
+    V2QsSee = "V2QsSee", 50, 0, 200;
+    V2QsBlend = "V2QsBlend", 512, 0, 1024;
 }
 
 #[inline(always)]
