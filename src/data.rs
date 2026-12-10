@@ -8,7 +8,7 @@
 //! | 25     | halfmove clock (saturating at 255) |
 //! | 26..28 | search score in centipawns, white's point of view, i16 LE |
 //! | 28     | game result, white's point of view: 0 loss, 1 draw, 2 win |
-//! | 29     | plies since the self-play game's recorded start + 1, saturating at 255 (0: unknown; records unpacked before 2026-12-10) |
+//! | 29     | plies since the self-play game's recorded start + 1, saturating at 254 (0: unknown, records unpacked before 2026-12-10; 255: a search-tree sample with no game result) |
 //! | 30..32 | the move the search chose, u16 LE (engine encoding) |
 
 use crate::position::Position;
@@ -51,10 +51,15 @@ pub fn pack(pos: &Position, score_white: i16, best: Move) -> [u8; RECORD_SIZE] {
     r
 }
 
-/// Sets a record's ply (plies since its game's recorded start).
+/// Sets a record's ply (plies since its game's recorded start; saturates at
+/// 254: 255 marks a search-tree sample, `TREE_SAMPLE`).
 pub fn set_ply(r: &mut [u8], ply: usize) {
-    r[29] = (ply + 1).min(255) as u8;
+    r[29] = (ply + 1).min(254) as u8;
 }
+
+/// Record byte 29 of a search-tree sample (datagen `tree=N`): a position off
+/// the game's path, labelled by a search, with no game result of its own.
+pub const TREE_SAMPLE: u8 = 255;
 
 pub fn set_result(r: &mut [u8], result_white: u8) {
     r[28] = result_white;

@@ -185,7 +185,8 @@ fn keep(rec: &[u8], r: u64) -> bool {
         return false;
     }
     let pieces = rd.occ.count_ones();
-    if o.agree {
+    // Search-tree samples (datagen tree=N) have no game result to agree with.
+    if o.agree && rec[29] != ironrook::data::TREE_SAMPLE {
         // The chance our model gives the game's actual result (white's view).
         let (a, b) = ironrook::search::wdl_params(pieces);
         let (w, l) = (1.0 / (1.0 + ((a - score as f64) / b).exp()), 1.0 / (1.0 + ((a + score as f64) / b).exp()));
@@ -272,7 +273,10 @@ fn mapper(inputs: &ModelInputs<InputTy>, x: Layout, wdl: f32, layout: [u8; 64]) 
         };
         let pieces = pos.occ().count_ones();
         let o = OPTS.get().expect("options");
-        target[0] = if o.wdl_loss {
+        target[0] = if r.ply1 == ironrook::data::TREE_SAMPLE {
+            // A search-tree sample: no game result, the score alone.
+            if o.wdl_loss { expected(f64::from(score), pieces) as f32 } else { 1.0 / (1.0 + (-score / 400.0).exp()) }
+        } else if o.wdl_loss {
             // Expected score from our model; score weight lambda on a schedule with a mid-run dip.
             let done = step.total_batches() as f32 / (step.final_superbatch() * step.batches_per_superbatch()) as f32;
             let t = done.clamp(0.0, 1.0);

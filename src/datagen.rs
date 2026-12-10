@@ -10,7 +10,7 @@
 //! Appends, so a stopped run can be restarted on the same file. Touch
 //! `<out>.stop` to make every thread finish its game and exit.
 
-use crate::data::{RECORD_SIZE, pack, set_ply, set_result};
+use crate::data::{RECORD_SIZE, TREE_SAMPLE, pack, set_ply, set_result};
 use crate::movegen::{MoveList, generate_all};
 use crate::params::{P, get};
 use crate::position::{Position, START_FEN};
@@ -65,6 +65,11 @@ pub struct Config {
     /// Write whole games compactly (`format=games`, ~5x smaller; expand with
     /// `ironrook unpack`) instead of 32-byte records.
     pub games_format: bool,
+    /// Search-tree samples (`tree=N`, 0 off): about 1 in N trainable positions
+    /// also branch off by 1-4 random legal moves; the position reached is
+    /// searched like a game move and, if quiet, written as a record to
+    /// `<out>.tree` with no game result (record ply byte 255).
+    pub tree: u64,
 }
 
 impl Config {
@@ -90,6 +95,7 @@ impl Config {
             draw_plies: 10,
             net: None,
             games_format: false,
+            tree: 0,
         };
         for a in args {
             let (k, v) = a.split_once('=').ok_or(format!("expected key=value, got {a}"))?;
@@ -114,6 +120,7 @@ impl Config {
                 "draw_score" => c.draw_score = num()? as i32,
                 "draw_plies" => c.draw_plies = num()?.max(1) as i32,
                 "net" => c.net = Some(v.to_string()),
+                "tree" => c.tree = num()?,
                 "format" => {
                     c.games_format = match v {
                         "games" => true,
@@ -177,6 +184,8 @@ pub struct GameData {
     pub start: Position,
     pub moves: Vec<(Move, i16)>,
     pub result: u8,
+    /// Search-tree sample records (`tree=N`), written apart from the game.
+    pub tree: Vec<u8>,
 }
 
 /// Compact game layout: a 34-byte header (the start position as a record with
@@ -315,7 +324,7 @@ impl GameData {
                 .chunks_exact(4)
                 .map(|c| (Move(u16::from_le_bytes([c[0], c[1]])), i16::from_le_bytes([c[2], c[3]])))
                 .collect();
-            games.push(GameData { start, moves, result: head[28] });
+            games.push(GameData { start, moves, result: head[28], tree: Vec::new() });
             i = end;
         }
         games
@@ -392,6 +401,7 @@ fn play_game(cfg: &Config, rng: &mut Rng, searcher: &mut Searcher, shared: &Shar
 
     let start = pos.clone();
     let mut moves: Vec<(Move, i16)> = Vec::with_capacity(256);
+    let mut tree: Vec<u8> = Vec::new();
     let mut win_run = 0i32; // + white winning streak, - black
     let mut draw_run = 0;
     let mut ply = plies;
@@ -430,13 +440,38 @@ fn play_game(cfg: &Config, rng: &mut Rng, searcher: &mut Searcher, shared: &Shar
         }
 
         let trainable = !pos.in_check() && !r.best.is_noisy() && r.score.abs() < MATE_BOUND;
+        if trainable && cfg.tree > 0 && rng.below(cfg.tree as usize) == 0 {
+            // A position off the game's path, as the search meets them: 1-4 random legal moves.
+            let mut branch = pos.clone();
+            let mut path = game.clone();
+            for _ in 0..1 + rng.below(4) {
+                let mut l = MoveList::new();
+                generate_all(&branch, &mut l);
+                if l.is_empty() {
+                    break;
+                }
+                path.push(branch.hash);
+                branch.make(l.get(rng.below(l.len())));
+            }
+            let mut l = MoveList::new();
+            generate_all(&branch, &mut l);
+            if !l.is_empty() && !branch.in_check() && branch.halfmove < 100 {
+                let t = searcher.go(&branch, &path, &limits, shared);
+                if !t.best.is_noisy() && t.score.abs() < MATE_BOUND {
+                    let ws = if branch.stm == WHITE { t.score } else { -t.score };
+                    let mut rec = pack(&branch, ws as i16, t.best);
+                    rec[29] = TREE_SAMPLE;
+                    tree.extend_from_slice(&rec);
+                }
+            }
+        }
         moves.push((r.best, if trainable { white_score as i16 } else { SKIP }));
         game.push(pos.hash);
         pos.make(r.best);
         ply += 1;
     };
 
-    Some(GameData { start, moves, result })
+    Some(GameData { start, moves, result, tree })
 }
 
 pub fn run(cfg: Config) {
@@ -467,6 +502,10 @@ pub fn run(cfg: Config) {
     let file = OpenOptions::new().create(true).append(true).open(&cfg.out).expect("open output file");
     let existing = if cfg.games_format { 0 } else { file.metadata().map(|m| m.len()).unwrap_or(0) / RECORD_SIZE as u64 };
     let out = Mutex::new(file);
+    let tree_out = (cfg.tree > 0).then(|| {
+        let p = PathBuf::from(format!("{}.tree", cfg.out.display()));
+        Mutex::new(OpenOptions::new().create(true).append(true).open(&p).expect("open tree sample file"))
+    });
     let stop_file = PathBuf::from(format!("{}.stop", cfg.out.display()));
     let stats = Stats::default();
     stats.positions.store(existing, Relaxed);
@@ -483,7 +522,7 @@ pub fn run(cfg: Config) {
 
     std::thread::scope(|s| {
         for t in 0..cfg.threads {
-            let (cfg, out, stats, done) = (&cfg, &out, &stats, &done);
+            let (cfg, out, stats, done, tree_out) = (&cfg, &out, &stats, &done, &tree_out);
             std::thread::Builder::new()
                 .stack_size(64 << 20)
                 .spawn_scoped(s, move || {
@@ -497,6 +536,9 @@ pub fn run(cfg: Config) {
                         };
                         let bytes = if cfg.games_format { g.compact() } else { g.records() };
                         out.lock().unwrap().write_all(&bytes).expect("write data");
+                        if let Some(t) = tree_out.as_ref().filter(|_| !g.tree.is_empty()) {
+                            t.lock().unwrap().write_all(&g.tree).expect("write tree samples");
+                        }
                         stats.games.fetch_add(1, Relaxed);
                         [&stats.black, &stats.draws, &stats.white][g.result as usize].fetch_add(1, Relaxed);
                         let n = stats.positions.fetch_add(g.positions() as u64, Relaxed);
