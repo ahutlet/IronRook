@@ -161,6 +161,8 @@ pub struct Layers {
     pub l1: usize,
     /// Dual heads (V5_DUAL): l2_w is [buckets][L2][2·L1], l3_w [buckets][2·L1 + 2·L2].
     pub dual: bool,
+    /// Dual heads: l3_w per bucket padded with zeros to DUAL_OUT lanes.
+    pub l3_pad: Vec<f32>,
     /// [buckets][L1][hidden]
     pub l1_w: Vec<i8>,
     /// The same weights in blocks of 4 inputs for the sparse product:
@@ -564,6 +566,9 @@ const V5_L1S: u32 = 16;
 /// the L1 outputs (2·L1 inputs), the output reads both layers' copies
 /// (2·L1 + 2·L2), and the last L1 output, unclipped, is added to the score.
 const V5_DUAL: u32 = 32;
+/// Lanes of the dual heads' output sum: 2·L1 + 2·L2 = 128 at L1 = 32 (96 at
+/// L1 = 16, the rest zero-weighted).
+const DUAL_OUT: usize = 128;
 
 impl Network {
     pub fn from_bytes(b: &[u8]) -> Result<Box<Network>, String> {
@@ -656,7 +661,13 @@ impl Network {
                     }
                 }
             }
-            let layers = Some(Box::new(Layers { l1, dual, l1_w, l1_blocks: l1_blocks.into(), l1_b, l1_s, l2_w, l2_wt, l2_b, l3_w, l3_b, sparse: false }));
+            let mut l3_pad = vec![0f32; if dual { buckets * DUAL_OUT } else { 0 }];
+            if dual {
+                for bb in 0..buckets {
+                    l3_pad[bb * DUAL_OUT..bb * DUAL_OUT + l3_in].copy_from_slice(&l3_w[bb * l3_in..(bb + 1) * l3_in]);
+                }
+            }
+            let layers = Some(Box::new(Layers { l1, dual, l3_pad, l1_w, l1_blocks: l1_blocks.into(), l1_b, l1_s, l2_w, l2_wt, l2_b, l3_w, l3_b, sparse: false }));
             let mut net = Box::new(Network {
                 hidden, buckets, mirror, kbuckets, layout, ft_w: ft_w.into(), ft_w8: ft_w8.into(), x, x_w: x_w.into(), ft_b, out_w: Vec::new(), out_b: Vec::new(), layers,
                 id: next_net_id(),
@@ -1427,44 +1438,48 @@ fn eval_layered<const H: usize, const X: bool, const N: usize>(l: &Layers, acc: 
 
 /// The dual heads (V5_DUAL) after L1's integer sums: squared and plain
 /// clipped copies of each layer, the output reading both layers, plus the
-/// last L1 output unclipped. Plain loops (the compiler vectorises them); sums
-/// in a fixed order: L2 over its inputs in order, the output as one running
-/// sum over its inputs in order, then the bias and the linear term.
+/// last L1 output unclipped. Written so every loop runs across lanes in a
+/// fixed order (the compiler vectorises it the same way everywhere, and
+/// floats are never reassociated): L2 adds its inputs one by one into all 32
+/// outputs at once; the output's 2·L1 + 64 products sit in 128 lanes (zero
+/// weights past the end, `l3_pad`) and are summed as a halving tree.
 #[inline(always)]
 fn layered_tail_dual<const N: usize>(l: &Layers, z: &[i32; N], b: usize) -> i32 {
-    let s = &l.l1_s[b * N..(b + 1) * N];
-    let b1 = &l.l1_b[b * N..(b + 1) * N];
-    let mut h1 = [0f32; 64];
-    let mut lin = 0f32;
+    let s: &[f32; N] = l.l1_s[b * N..(b + 1) * N].try_into().unwrap();
+    let b1: &[f32; N] = l.l1_b[b * N..(b + 1) * N].try_into().unwrap();
+    let mut act = [0f32; DUAL_OUT];
     for j in 0..N {
-        let pre = z[j] as f32 * s[j] + b1[j];
-        let c = pre.clamp(0.0, 1.0);
-        h1[j] = c * c;
-        h1[N + j] = c;
-        lin = pre;
+        let c = (z[j] as f32 * s[j] + b1[j]).clamp(0.0, 1.0);
+        act[j] = c * c;
+        act[N + j] = c;
     }
-    let w2 = &l.l2_wt[b * 2 * N * L2..(b + 1) * 2 * N * L2];
+    let lin = z[N - 1] as f32 * s[N - 1] + b1[N - 1];
     let mut z2: [f32; L2] = l.l2_b[b * L2..(b + 1) * L2].try_into().unwrap();
-    for (j, &hj) in h1[..2 * N].iter().enumerate() {
-        let row: &[f32; L2] = w2[j * L2..(j + 1) * L2].try_into().unwrap();
+    let w2 = &l.l2_wt[b * 2 * N * L2..(b + 1) * 2 * N * L2];
+    for (row, &hj) in w2.chunks_exact(L2).zip(&act[..2 * N]) {
+        let row: &[f32; L2] = row.try_into().unwrap();
         for k in 0..L2 {
             z2[k] += hj * row[k];
         }
     }
-    let n3 = 2 * N + 2 * L2;
-    let w3 = &l.l3_w[b * n3..(b + 1) * n3];
-    let mut sum = 0f32;
-    for j in 0..2 * N {
-        sum += h1[j] * w3[j];
-    }
     for k in 0..L2 {
         let c = z2[k].clamp(0.0, 1.0);
-        sum += c * c * w3[2 * N + k];
+        act[2 * N + k] = c * c;
+        act[2 * N + L2 + k] = c;
     }
-    for k in 0..L2 {
-        sum += z2[k].clamp(0.0, 1.0) * w3[2 * N + L2 + k];
+    let w3: &[f32; DUAL_OUT] = l.l3_pad[b * DUAL_OUT..(b + 1) * DUAL_OUT].try_into().unwrap();
+    let mut t = [0f32; DUAL_OUT];
+    for i in 0..DUAL_OUT {
+        t[i] = act[i] * w3[i];
     }
-    ((l.l3_b[b] + sum + lin) * SCALE as f32) as i32
+    let mut w = DUAL_OUT / 2;
+    while w >= 1 {
+        for k in 0..w {
+            t[k] += t[k + w];
+        }
+        w /= 2;
+    }
+    ((l.l3_b[b] + t[0] + lin) * SCALE as f32) as i32
 }
 
 /// For each 4-bit mask, the positions of its set bits as u16 lanes.
