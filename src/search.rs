@@ -40,6 +40,45 @@ pub const SEE_VALUE: [i32; 6] = [100, 300, 300, 500, 900, 0];
 #[cfg(feature = "evalstats")]
 pub static EVALS: AtomicU64 = AtomicU64::new(0);
 
+/// Feature `evalstats`: combined-accumulator work (`NnueStack::ensure_c`),
+/// indexed by the `ACC_*` names; printed with the evaluations.
+#[cfg(feature = "evalstats")]
+pub static ACC: [AtomicU64; ACC_NAMES.len()] = [const { AtomicU64::new(0) }; ACC_NAMES.len()];
+#[cfg(feature = "evalstats")]
+pub const ACC_NAMES: [&str; 18] = [
+    "ensure calls",
+    "already computed",
+    "forward both: calls",
+    "forward both: plies",
+    "forward both: 1 ply",
+    "forward both: 2 plies",
+    "forward both: 3+ plies",
+    "forward one side: calls",
+    "forward one side: plies",
+    "bucket changes",
+    "rebuilds",
+    "rebuild back-fill plies",
+    "update passes",
+    "piece-square rows",
+    "extra-input rows",
+    "null plies skipped",
+    "rebuild: extra-input rows",
+    "rebuild: same-orientation ancestor further back",
+];
+macro_rules! acc_stat {
+    ($i:expr, $n:expr) => {
+        #[cfg(feature = "evalstats")]
+        ACC[$i].fetch_add($n as u64, Relaxed);
+    };
+}
+#[cfg(feature = "evalstats")]
+pub fn print_evalstats() {
+    eprintln!("evalstats: {} evaluations", EVALS.load(Relaxed));
+    for (name, c) in ACC_NAMES.iter().zip(ACC.iter()) {
+        eprintln!("evalstats: {name}: {}", c.load(Relaxed));
+    }
+}
+
 const HIST_MAX: i32 = 16_384;
 const PIECE_SQ: usize = 12 * 64;
 const NO_KEY: usize = usize::MAX;
@@ -354,6 +393,7 @@ impl NnueStack {
     /// every active extra input) when the orientation changed on the way or
     /// the walk is long; a rebuild then fills the ancestors backwards.
     fn ensure_c(&mut self, net: &Network, ply: usize, pos: &Position) -> usize {
+        acc_stat!(0, 1);
         let mut t = ply;
         while t > 0 && self.null[t] && self.hm[t] == self.hm[t - 1] {
             t -= 1;
@@ -361,12 +401,18 @@ impl NnueStack {
         // The common case: both perspectives go forward from the same computed
         // ply, so each step's records are turned into rows in one walk.
         let both = !self.xok[t][WHITE] && !self.xok[t][BLACK];
+        if self.xok[t][WHITE] && self.xok[t][BLACK] {
+            acc_stat!(1, 1);
+        }
         let mut anc = [None, None];
         if both {
             anc = [self.ancestor(net, t, WHITE), self.ancestor(net, t, BLACK)];
             if let [Some(kw), Some(kb)] = anc
                 && kw == kb
             {
+                acc_stat!(2, 1);
+                acc_stat!(3, t - kw);
+                acc_stat!(4 + (t - kw).clamp(1, 3) - 1, 1);
                 self.forward_both(net, kw, t);
                 return t;
             }
@@ -379,6 +425,8 @@ impl NnueStack {
             // Each side's ancestor is unaffected by the other side's work.
             let a = if both { anc[persp] } else { self.ancestor(net, t, persp) };
             if let Some(k) = a {
+                acc_stat!(7, 1);
+                acc_stat!(8, t - k);
                 self.forward(net, persp, k, t);
                 continue;
             }
@@ -395,6 +443,7 @@ impl NnueStack {
                         None => false,
                     };
                 if parent_ok {
+                    acc_stat!(9, 1);
                     self.c_rows(net, persp, o, t - 1, t, false);
                     let (done, rest) = self.acc.split_at_mut(t);
                     let b = &self.xbefore[t];
@@ -413,8 +462,26 @@ impl NnueStack {
                     continue;
                 }
             }
+            #[cfg(feature = "evalstats")]
+            {
+                let (mut k, mut n) = (t, 0);
+                while k > 0 && n <= X_WALK_LIMIT {
+                    if !self.null[k] {
+                        n += self.records(net, k).len();
+                    }
+                    k -= 1;
+                    if self.ori[k][persp] == o && self.xok[k][persp] && n <= X_WALK_LIMIT {
+                        acc_stat!(17, 1);
+                        break;
+                    }
+                }
+                let mut rows = Vec::new();
+                net.x.active(pos, persp, o.flip, &mut rows);
+                acc_stat!(16, rows.len());
+            }
             let (acc, cache) = (&mut self.acc[t], &mut self.cache);
             net.refresh_combined(pos, cache, acc, persp);
+            acc_stat!(10, 1);
             self.xok[t][persp] = true;
             let mut j = t;
             let mut n = 0;
@@ -425,6 +492,7 @@ impl NnueStack {
                 }
                 self.c_rows(net, persp, o, j, j - 1, true);
                 self.c_apply(net, persp, j, j - 1);
+                acc_stat!(11, 1);
                 j -= 1;
             }
         }
@@ -461,6 +529,7 @@ impl NnueStack {
         for j in k + 1..=t {
             // A null move changes nothing unless the fifty-move bucket.
             if self.null[j] && j < t && self.hm[j] == self.hm[src] {
+                acc_stat!(15, 1);
                 continue;
             }
             self.c_rows(net, persp, o, src, j, false);
@@ -476,6 +545,7 @@ impl NnueStack {
         let mut src = k;
         for j in k + 1..=t {
             if self.null[j] && j < t && self.hm[j] == self.hm[src] {
+                acc_stat!(15, 1);
                 continue;
             }
             self.c_rows2(net, ow, ob, src, j);
@@ -485,6 +555,9 @@ impl NnueStack {
                 let (na, ns, pn) = (self.xn2[2 * persp], self.xn2[2 * persp + 1], self.pn2[persp]);
                 let (pa, ps) = (pn & 3, pn >> 2);
                 // SAFETY: two different plies' accumulators, MAX_HIDDEN lanes each.
+                acc_stat!(12, 1);
+                acc_stat!(13, pa + ps);
+                acc_stat!(14, na + ns);
                 unsafe {
                     net.combined_update(s, d, &self.padd2[persp][..pa], &self.psub2[persp][..ps], &self.xadd2[persp][..na], &self.xsub2[persp][..ns]);
                 }
@@ -583,6 +656,9 @@ impl NnueStack {
         let s = self.acc[src].v[persp].as_ptr();
         let d = self.acc[dst].v[persp].as_mut_ptr();
         // SAFETY: two different plies' accumulators, MAX_HIDDEN lanes each.
+        acc_stat!(12, 1);
+        acc_stat!(13, self.pna + self.pns);
+        acc_stat!(14, self.xna + self.xns);
         unsafe {
             net.combined_update(s, d, &self.padd[..self.pna], &self.psub[..self.pns], &self.xadd[..self.xna], &self.xsub[..self.xns]);
         }

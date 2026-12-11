@@ -345,7 +345,7 @@ impl Engine {
             "setoption" => self.set_option(args),
             "quit" => {
                 #[cfg(feature = "evalstats")]
-                eprintln!("evalstats: {} evaluations", crate::search::EVALS.load(std::sync::atomic::Ordering::Relaxed));
+                crate::search::print_evalstats();
                 self.finish_search();
                 return false;
             }
