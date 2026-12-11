@@ -204,6 +204,7 @@ version = "1.0.0"
 name = "ironrook-bullet"
 version = "0.1.0"
 dependencies = [
+ "bullet-compiler",
  "bullet-trainer",
  "bullet_lib",
  "bulletformat",

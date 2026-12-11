@@ -14,7 +14,8 @@
 //!   cargo run --release --features metal --bin threats -- data=data/g1 hidden=1024 superbatches=100 out=runs/T1
 //!
 //! Options (key=value) as src/main.rs (data, hidden, superbatches, batches,
-//! lr, final_lr, wdl, schedule, out, save_rate, threads, seed, ft8, resume, start),
+//! lr, final_lr, wdl, schedule, out, save_rate, threads, seed, ft8, resume, start,
+//! init: start from a checkpoint's exported weights when its optimiser state is gone),
 //! plus x (threats,pairs,hm: which extra input sets), kb (16), l1 (16), heads (plain
 //! or dual: see the model below; engine flag V5_DUAL), int_heads (1: train for the
 //! engine's integer dual heads, export with --int-heads), map_threads (8) and
@@ -67,6 +68,7 @@ use bullet_trainer::{
     reader::ReadMapLoader,
     run::{DefaultDevice, HostPool, TrainingSchedule, TrainingSteps, train},
 };
+use bullet_compiler::tensor::TValue;
 use ironrook_bullet::{RecordReader, data_files};
 use ironrook::{
     data::{pack, unpack},
@@ -300,6 +302,77 @@ fn mapper(inputs: &ModelInputs<InputTy>, x: Layout, wdl: f32, layout: [u8; 64]) 
     })
 }
 
+/// `init=<checkpoint dir>`: start from a checkpoint's exported weights (its
+/// quantised.bin, written in the `saved_format` order of `main`) with fresh
+/// optimiser state, for a checkpoint whose optimiser state is gone. Undoes each
+/// export transform: the folded piece-square rows are split back into the
+/// per-bucket part and the shared factoriser, each within the +-0.99 both are
+/// trained within (always possible for a net trained here: they were once
+/// split that way), the extra-input rows are divided by `threat_lr`, and the
+/// transposed layers are transposed back.
+fn init_from_export(weights: &mut ModelWeights, dir: &str, hidden: usize, kb: usize, bucket_lr: f32, threat_lr: f32) {
+    let bytes = std::fs::read(format!("{dir}/quantised.bin")).expect("init: quantised.bin");
+    let floats: Vec<f32> = bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
+    let mut off = 0;
+    let mut take = |id: &str, w: &ModelWeights| {
+        let n = w.get(id).values.size();
+        assert!(off + n <= floats.len(), "init: {dir} is too short for {id} (wrong shape?)");
+        let v = floats[off..off + n].to_vec();
+        off += n;
+        v
+    };
+    let set = |w: &mut ModelWeights, id: &str, v: Vec<f32>| assert!(w.set(id, TValue::F32(v)), "init: size mismatch for {id}");
+    let untranspose = |w: &ModelWeights, id: &str, v: &[f32]| {
+        // SavedFormat::transpose wrote new[cols * i + j] = old[rows * j + i].
+        let (rows, cols) = (w.get(id).shape.rows(), w.get(id).shape.cols());
+        let mut old = vec![0.0; v.len()];
+        for i in 0..rows {
+            for j in 0..cols {
+                old[rows * j + i] = v[cols * i + j];
+            }
+        }
+        old
+    };
+
+    // Piece-square rows: column c = bucket * 768 + feature, element (r, c) at c * hidden + r;
+    // the factoriser (hidden x 768) is repeated over the buckets.
+    let folded = take("l0w", weights);
+    assert_eq!(folded.len(), hidden * 768 * kb);
+    let (mut per_bucket, mut shared) = (vec![0.0f32; folded.len()], vec![0.0f32; hidden * 768]);
+    let mut infeasible = 0usize;
+    for f in 0..768 {
+        for r in 0..hidden {
+            let at = |b: usize| (b * 768 + f) * hidden + r;
+            let (lo, hi) = (0..kb).fold((f32::MAX, f32::MIN), |(lo, hi), b| (lo.min(folded[at(b)]), hi.max(folded[at(b)])));
+            let (from, to) = ((hi - 0.99).max(-0.99), (lo + 0.99).min(0.99));
+            let s = if from <= to {
+                ((lo + hi) / 2.0).clamp(from, to)
+            } else {
+                infeasible += 1;
+                ((lo + hi) / 2.0).clamp(-0.99, 0.99)
+            };
+            shared[f * hidden + r] = s;
+            for b in 0..kb {
+                per_bucket[at(b)] = (folded[at(b)] - s) / bucket_lr;
+            }
+        }
+    }
+    set(weights, "l0w", per_bucket);
+    set(weights, "l0f", shared);
+    let v = take("l0xb", weights);
+    set(weights, "l0xb", v);
+    let v = take("l0xw", weights).into_iter().map(|w| w / threat_lr).collect();
+    set(weights, "l0xw", v);
+    for id in ["l1w", "l1b", "l2w", "l2b", "l3w", "l3b"] {
+        let v = take(id, weights);
+        let v = if id.ends_with('w') { untranspose(weights, id, &v) } else { v };
+        set(weights, id, v);
+    }
+    // The file is padded to a multiple of 64 bytes.
+    assert!(floats.len() - off < 16, "init: {} floats left over in {dir} (wrong shape?)", floats.len() - off);
+    println!("init from {dir}: {off} weights, {infeasible} piece-square weights clipped by the split");
+}
+
 fn main() {
     let args: HashMap<String, String> = std::env::args()
         .skip(1)
@@ -456,7 +529,10 @@ fn main() {
         (Some(loss.reduce_sum_batch()), vec![("output".to_string(), output)])
     });
 
-    let weights = ModelWeights::new(&defn, seed);
+    let mut weights = ModelWeights::new(&defn, seed);
+    if let Some(dir) = args.get("init") {
+        init_from_export(&mut weights, dir, hidden, kb, bucket_lr, threat_lr);
+    }
     let device = DefaultDevice::new(0).unwrap();
     let mut evaluator = ModelEvaluator::new(&defn, device.clone()).unwrap();
     let mut optimiser = Optimiser::<_, AdamW<_>>::new(defn, weights, device.clone(), AdamWParams::default()).unwrap();
