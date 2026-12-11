@@ -32,7 +32,13 @@ pub struct RecordReader<T> {
     pub keep: Option<fn(&[u8], u64) -> bool>,
 }
 
-const BLOCK: u64 = 1024; // records read together (32 KB)
+/// Records read together: 1024 (32 KB) by default. On a network disk with few
+/// IOPS (a Google standard persistent disk: ~750 random reads/s), small random
+/// blocks starve the GPU; IRONROOK_BLOCK=65536 (2 MB) reads at the disk's
+/// sequential speed, each 16M-record buffer still drawn from hundreds of places.
+fn block() -> u64 {
+    std::env::var("IRONROOK_BLOCK").ok().and_then(|v| v.parse().ok()).filter(|&b: &u64| b >= 1).unwrap_or(1024)
+}
 const BUFFER: usize = 1 << 24; // 16M records (512 MB) shuffled together
 
 impl<T: Copy + Default + Send + Sync + 'static> DataReader<T> for RecordReader<T> {
@@ -48,7 +54,8 @@ impl<T: Copy + Default + Send + Sync + 'static> DataReader<T> for RecordReader<T
             starts.push(starts.last().unwrap() + c);
         }
         let total = *starts.last().unwrap();
-        assert!(total > BLOCK, "no data");
+        let block = block();
+        assert!(total > block, "no data");
         let mut buf = vec![T::default(); BUFFER];
         let mut round = 0u64;
         loop {
@@ -63,8 +70,13 @@ impl<T: Copy + Default + Send + Sync + 'static> DataReader<T> for RecordReader<T
                         while k < out.len() {
                             let g = rng.next() % total;
                             let i = starts.partition_point(|&x| x <= g) - 1;
-                            let first = (g - starts[i]).min(counts[i].saturating_sub(BLOCK));
-                            let last = (first + BLOCK).min(counts[i]);
+                            let first = (g - starts[i]).min(counts[i].saturating_sub(block));
+                            let last = (first + block).min(counts[i]);
+                            if block > 1024 {
+                                // A big block: ask for all of it at once (a few large disk
+                                // reads instead of one page fault after another).
+                                let _ = maps[i].advise_range(memmap2::Advice::WillNeed, first as usize * RECORD, (last - first) as usize * RECORD);
+                            }
                             for r in first..last {
                                 if k == out.len() {
                                     break;
