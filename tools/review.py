@@ -17,7 +17,7 @@ import chess.engine
 GAME = sys.argv[1]
 ENGINE = sys.argv[2] if len(sys.argv) > 2 else "stockfish"
 SECS = float(sys.argv[3]) if len(sys.argv) > 3 else 0.3
-BOT = (sys.argv[4] if len(sys.argv) > 4 else "IronRook").lower()
+BOT = (sys.argv[4] if len(sys.argv) > 4 else "IronRook_Bot").lower()
 
 req = urllib.request.Request(
     f"https://lichess.org/game/export/{GAME}?moves=true&clocks=true",

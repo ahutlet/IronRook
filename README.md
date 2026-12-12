@@ -2,8 +2,7 @@
 
 A UCI chess engine in Rust: bitboards, alpha-beta search and an NNUE
 evaluation trained only on its own self-play games. It plays on Lichess as
-[HyperDalix](https://lichess.org/@/HyperDalix) (December 2026: bullet ~2900,
-blitz ~2800, rapid ~2850).
+[IronRook_Bot](https://lichess.org/@/IronRook_Bot).
 
 All of its self-play data, the games every net learns from (about 110
 million games and 12 billion positions so far, growing with each

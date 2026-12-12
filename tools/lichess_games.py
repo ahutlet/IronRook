@@ -1,6 +1,6 @@
 """Summarise a Lichess bot's recent games: results, ratings, endings, clock use.
 
-    python3 tools/lichess_games.py IronRook 30
+    python3 tools/lichess_games.py IronRook_Bot 30
 
 Public API only (no token). Prints one line per game, newest first, then
 totals and the current ratings.
@@ -10,7 +10,7 @@ import json
 import sys
 import urllib.request
 
-USER = sys.argv[1] if len(sys.argv) > 1 else "IronRook"
+USER = sys.argv[1] if len(sys.argv) > 1 else "IronRook_Bot"
 N = int(sys.argv[2]) if len(sys.argv) > 2 else 30
 UA = {"User-Agent": "ironrook-tools"}
 
