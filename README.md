@@ -4,6 +4,8 @@
 
 <h1 align="center">IronRook</h1>
 
+<p align="center">Made by the Dalix team</p>
+
 <p align="center">
   <a href="https://github.com/ahutlet/IronRook/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/ahutlet/IronRook/ci.yml?branch=main&style=for-the-badge&label=CI" alt="CI status"></a>
   <a href="LICENSE"><img src="https://img.shields.io/github/license/ahutlet/IronRook?style=for-the-badge" alt="Licence"></a>
