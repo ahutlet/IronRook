@@ -1,1 +1,1 @@
-{{#include ../../docs/TRAINING.md}}
+<!--@include: ../../docs/TRAINING.md-->

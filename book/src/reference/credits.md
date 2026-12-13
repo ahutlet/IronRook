@@ -25,7 +25,7 @@ self-play data (huggingface.co/datasets/alexhutlet/ironrook-data)".
 - Ronald de Man's Syzygy tablebases: `src/tb.rs` reads the published format.
 - [lichess-bot](https://github.com/lichess-bot-devs/lichess-bot) and
   [Lichess](https://lichess.org), where IronRook_Bot plays.
-- [mdBook](https://github.com/rust-lang/mdBook), which builds these pages.
+- [VitePress](https://vitepress.dev), which builds these pages.
 
 On the website, the chess pieces are the "cburnett" set by
 [Colin M.L. Burnett](https://en.wikipedia.org/wiki/User:Cburnett), under the

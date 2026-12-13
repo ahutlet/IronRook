@@ -1,4 +1,4 @@
-# IronRook
+# Introduction
 
 IronRook is a chess engine: a program that plays and analyses chess, and
 talks to chess programs through UCI, the protocol nearly all of them use. It
@@ -32,6 +32,6 @@ own chess program.
 - **Reference**: every UCI option, the net file format, the release history,
   and credits.
 
-The pencil icon at the top right of each page opens it on GitHub. If
+Every page has an *Edit this page on GitHub* link at the bottom. If
 something is wrong, missing or unclear, an edit or an
 [issue](https://github.com/ahutlet/IronRook/issues) is very welcome.

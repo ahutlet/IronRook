@@ -1,1 +1,1 @@
-{{#include ../../docs/TESTING.md}}
+<!--@include: ../../docs/TESTING.md-->

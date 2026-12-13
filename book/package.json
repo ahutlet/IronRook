@@ -1,0 +1,13 @@
+{
+  "name": "ironrook-docs",
+  "private": true,
+  "description": "IronRook's documentation (ironrook.dev/docs), built with VitePress",
+  "type": "module",
+  "scripts": {
+    "dev": "vitepress dev",
+    "build": "vitepress build"
+  },
+  "devDependencies": {
+    "vitepress": "1.6.4"
+  }
+}
