@@ -1324,11 +1324,14 @@ impl Searcher {
         }
     }
 
-    /// The predicted move was played: the clock starts now.
+    /// The predicted move was played: the clock starts now (with
+    /// `PonderKeep`, the pondering so far counts towards this move's time).
     fn check_ponderhit(&mut self, shared: &Shared) {
         if self.pondering && shared.ponderhit.load(Relaxed) {
             self.pondering = false;
-            self.start = Instant::now();
+            if get(P::PonderKeep) == 0 {
+                self.start = Instant::now();
+            }
         }
     }
 
