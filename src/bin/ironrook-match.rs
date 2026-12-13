@@ -16,7 +16,10 @@
 //! mover's clock on every move on top of its thinking (network lag, as on
 //! Lichess); `games=`; `concurrency=`;
 //! `sprt=elo0,elo1`; `seed=`; `pgn=` file for finished games; `adjudicate=0`
-//! to play every game to its end.
+//! to play every game to its end; `ponder=1` lets both engines think on the
+//! opponent's time (as lichess-bot does: `go ponder` on the predicted reply,
+//! then `ponderhit`, or `stop` and a new search; each game then keeps two
+//! engines busy, so halve `concurrency`).
 
 use ironrook::movegen::{MoveList, generate_all};
 use ironrook::position::{Position, START_FEN};
@@ -141,6 +144,10 @@ struct GameResult {
 /// games end early once both engines see ±10 pawns for 6 plies, or a dead
 /// level score after move 40.
 static ADJUDICATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+static PONDER: AtomicBool = AtomicBool::new(false);
+/// Ponder searches started, and how many the opponent's actual reply matched.
+static PONDERS: AtomicUsize = AtomicUsize::new(0);
+static PONDER_HITS: AtomicUsize = AtomicUsize::new(0);
 
 fn play(engines: &mut [Engine; 2], a_is_white: bool, opening: &str, limit: Limit) -> Result<GameResult, (usize, String)> {
     let adjudicate = ADJUDICATE.load(std::sync::atomic::Ordering::Relaxed);
@@ -158,6 +165,15 @@ fn play(engines: &mut [Engine; 2], a_is_white: bool, opening: &str, limit: Limit
     }
     let engine_for = |stm: usize| if (stm == WHITE) == a_is_white { 0 } else { 1 };
     let (mut win_run, mut draw_run) = (0i32, 0);
+    // The reply each engine is pondering on, while it thinks on the opponent's time.
+    let mut pondering: [Option<String>; 2] = [None, None];
+    let ponder = PONDER.load(Relaxed) && matches!(limit, Limit::Clock { .. });
+    let go_cmd = |clock: &[i64; 2], e: usize, ponder: bool| -> String {
+        let Limit::Clock { inc_ms, .. } = limit else { unreachable!() };
+        let them = 1 - e;
+        let (wt, bt) = if engine_for(WHITE) == e { (clock[e], clock[them]) } else { (clock[them], clock[e]) };
+        format!("go{} wtime {wt} btime {bt} winc {inc_ms} binc {inc_ms}", if ponder { " ponder" } else { "" })
+    };
     // White's points.
     let (white_points, reason): (f64, &'static str) = loop {
         let mut list = MoveList::new();
@@ -190,9 +206,25 @@ fn play(engines: &mut [Engine; 2], a_is_white: bool, opening: &str, limit: Limit
             }
             Limit::Nodes(n) => (format!("go nodes {n}"), Duration::from_secs(120)),
         };
-        let t0 = Instant::now();
-        engines[e].send(&cmd).map_err(|m| (e, m))?;
-        engines[e].send(&go).map_err(|m| (e, m))?;
+        let mut t0 = Instant::now();
+        let mut hit = false;
+        if let Some(predicted) = pondering[e].take() {
+            if moves.last() == Some(&predicted) {
+                // The predicted reply was played: the clock starts now.
+                t0 = Instant::now();
+                engines[e].send("ponderhit").map_err(|m| (e, m))?;
+                hit = true;
+                PONDER_HITS.fetch_add(1, Relaxed);
+            } else {
+                engines[e].send("stop").map_err(|m| (e, m))?;
+                engines[e].wait_for("bestmove", Duration::from_secs(10)).map_err(|m| (e, m))?;
+                t0 = Instant::now();
+            }
+        }
+        if !hit {
+            engines[e].send(&cmd).map_err(|m| (e, m))?;
+            engines[e].send(&go).map_err(|m| (e, m))?;
+        }
         let lines = match engines[e].wait_for("bestmove", timeout) {
             Ok(l) => l,
             Err(_) => {
@@ -209,6 +241,10 @@ fn play(engines: &mut [Engine; 2], a_is_white: bool, opening: &str, limit: Limit
             clock[e] = clock[e].max(0) + inc_ms;
         }
         let bm = lines.last().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("").to_string();
+        let predicted = lines.last().and_then(|l| {
+            let t: Vec<&str> = l.split_whitespace().collect();
+            t.iter().position(|&w| w == "ponder").and_then(|i| t.get(i + 1)).map(|s| s.to_string())
+        });
         let Some(m) = pos.parse_uci_move(&bm) else {
             break (if pos.stm == WHITE { 0.0 } else { 1.0 }, "illegal move");
         };
@@ -230,6 +266,13 @@ fn play(engines: &mut [Engine; 2], a_is_white: bool, opening: &str, limit: Limit
         hashes.push(pos.hash);
         moves.push(bm);
         pos.make(m);
+        // Think on the opponent's time about the reply the engine expects.
+        if ponder && let Some(pm) = predicted.filter(|pm| pos.parse_uci_move(pm).is_some()) {
+            engines[e].send(&format!("position fen {opening} moves {} {pm}", moves.join(" "))).map_err(|m| (e, m))?;
+            engines[e].send(&go_cmd(&clock, e, true)).map_err(|m| (e, m))?;
+            pondering[e] = Some(pm);
+            PONDERS.fetch_add(1, Relaxed);
+        }
         if adjudicate && win_run >= 6 {
             break (1.0, "adjudicated win");
         }
@@ -240,6 +283,12 @@ fn play(engines: &mut [Engine; 2], a_is_white: bool, opening: &str, limit: Limit
             break (0.5, "adjudicated draw");
         }
     };
+    for (i, p) in pondering.iter().enumerate() {
+        if p.is_some() {
+            engines[i].send("stop").map_err(|m| (i, m))?;
+            engines[i].wait_for("bestmove", Duration::from_secs(10)).map_err(|m| (i, m))?;
+        }
+    }
     let a_points = if a_is_white { white_points } else { 1.0 - white_points };
     let (wn, bn) = if a_is_white {
         (&engines[0].spec.name, &engines[1].spec.name)
@@ -361,6 +410,7 @@ fn main() {
             "nodes" => limit = Limit::Nodes(v.parse().expect("nodes")),
             "lag" => lag = v.parse().expect("lag in ms"),
             "adjudicate" => ADJUDICATE.store(v != "0", std::sync::atomic::Ordering::Relaxed),
+            "ponder" => PONDER.store(v != "0", Relaxed),
             "tc" => {
                 let (base, inc) = v.split_once('+').unwrap_or((v, "0"));
                 let ms = |s: &str| (s.parse::<f64>().expect("tc") * 1000.0).round() as i64;
@@ -412,7 +462,7 @@ fn main() {
         openings.len(),
         match limit {
             Limit::Clock { base_ms, inc_ms, lag_ms } => {
-                format!("tc {}+{} lag {lag_ms} ms", base_ms as f64 / 1000.0, inc_ms as f64 / 1000.0)
+                format!("tc {}+{} lag {lag_ms} ms{}", base_ms as f64 / 1000.0, inc_ms as f64 / 1000.0, if PONDER.load(Relaxed) { ", pondering" } else { "" })
             }
             Limit::Nodes(n) => format!("{n} nodes/move"),
         }
@@ -506,6 +556,10 @@ fn main() {
     let mut reasons: Vec<_> = t.reasons.iter().collect();
     reasons.sort_by(|x, y| y.1.cmp(x.1));
     println!("endings: {}", reasons.iter().map(|(r, n)| format!("{r} {n}")).collect::<Vec<_>>().join(", "));
+    if PONDER.load(Relaxed) {
+        let (n, h) = (PONDERS.load(Relaxed), PONDER_HITS.load(Relaxed));
+        println!("pondering: {n} ponder searches, {h} hits ({:.0}%)", 100.0 * h as f64 / n.max(1) as f64);
+    }
     if let Some((e0, e1)) = sprt {
         let llr = t.decided.unwrap_or_else(|| t.llr(e0, e1));
         println!(
