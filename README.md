@@ -1,4 +1,20 @@
-# IronRook
+<p align="center">
+  <img src="docs/logo.png" alt="IronRook logo" width="140">
+</p>
+
+<h1 align="center">IronRook</h1>
+
+<p align="center">
+  <a href="https://github.com/ahutlet/ironrook/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/ahutlet/ironrook/ci.yml?branch=main&style=for-the-badge&label=CI" alt="CI status"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/ahutlet/ironrook?style=for-the-badge" alt="Licence"></a>
+  <br>
+  <a href="https://github.com/ahutlet/ironrook/releases/latest"><img src="https://img.shields.io/github/v/release/ahutlet/ironrook?style=for-the-badge&label=release&color=blue" alt="Latest release"></a>
+  <a href="https://github.com/ahutlet/ironrook/commits/main"><img src="https://img.shields.io/github/commits-since/ahutlet/ironrook/latest?style=for-the-badge&color=blue" alt="Commits since the latest release"></a>
+  <br>
+  <a href="https://ironrook.dev"><img src="https://img.shields.io/website?url=https%3A%2F%2Fironrook.dev&style=for-the-badge&label=website&up_message=online" alt="Website"></a>
+  <a href="https://lichess.org/@/IronRook_Bot"><img src="https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Flichess.org%2Fapi%2Fuser%2FIronRook_Bot&query=%24.perfs.blitz.rating&label=lichess%20blitz&logo=lichess&color=brightgreen&style=for-the-badge" alt="Lichess blitz rating"></a>
+  <a href="https://huggingface.co/datasets/alexhutlet/ironrook-data"><img src="https://img.shields.io/badge/dataset-Hugging%20Face-yellow?logo=huggingface&style=for-the-badge" alt="Dataset on Hugging Face"></a>
+</p>
 
 A UCI chess engine in Rust: bitboards, alpha-beta search and an NNUE
 evaluation trained only on its own self-play games. It plays on Lichess as
