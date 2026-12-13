@@ -1482,9 +1482,21 @@ impl Searcher {
                     done = k + 1;
                 }
                 self.root_excluded.clear();
-                if done == n_lines {
-                    result.lines = lines.iter().filter(|(_, pv)| !pv.is_empty()).map(|(s, pv)| (*s, pv[0])).collect();
-                }
+                // The lines as they stand: the best line (always from this depth,
+                // so it matches `best` and `pv`), then the others from the depth
+                // they were last searched at, without a move shown twice (when
+                // time ran out partway, the best move may be another line's).
+                let mut shown: Vec<Move> = Vec::with_capacity(n_lines);
+                result.lines = lines
+                    .iter()
+                    .filter(|(_, pv)| !pv.is_empty())
+                    .filter(|(_, pv)| {
+                        let fresh = !shown.contains(&pv[0]);
+                        shown.push(pv[0]);
+                        fresh
+                    })
+                    .map(|(s, pv)| (*s, pv[0]))
+                    .collect();
                 if self.print_info {
                     let ms = self.elapsed_ms();
                     let total = shared.nodes.load(Relaxed) + self.nodes - self.synced_nodes;
