@@ -114,8 +114,11 @@ params! {
     // move instead of starting its clock afresh (as Stockfish does). Fresh,
     // a long ponder left a deep iteration that ran on to the hard limit:
     // on the bot (Mac, 10 threads) a hit after 1 s of pondering answered in
-    // 289 ms where a new search took 33 ms. Under test.
-    PonderKeep = "PonderKeepTime", 0, 0, 1;
+    // 289 ms where a new search took 33 ms; with it, ~5 ms. 2026-12-13:
+    // +7.5 [+1.8, +13.2] after 2406 games at 1+0, both sides pondering (lag
+    // 100, bot TM options; 0 time losses against 41 without), and -1.1
+    // [-7.4, +5.3] after 984 games at 1+1: on.
+    PonderKeep = "PonderKeepTime", 1, 0, 1;
     // Tcheran 11.0: the hard limit is a share of the whole clock
     // (TmHardClockPct, 50%) instead of a multiple of the planned time
     // (+22 STC / +12 LTC there). Ours: +10.8 [+3.6, +18.1] after 2054 games
