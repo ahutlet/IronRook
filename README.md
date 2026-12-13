@@ -139,4 +139,7 @@ and other engines' code.
 
 ## Licence
 
-GNU Affero General Public License v3.0 or later: see [LICENSE](LICENSE).
+Copyright © 2026 Alexander Hutlet.
+
+IronRook is free software under the GNU Affero General Public License v3.0
+or later: see [LICENSE](LICENSE).
