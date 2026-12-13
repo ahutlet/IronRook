@@ -60,12 +60,13 @@ position after the reply it expects (`go ponder`). If the opponent plays that
 move, the GUI sends `ponderhit` and the search simply continues, now on the
 engine's own clock. If not, the ponder search is stopped and a new one starts.
 
-How the time already spent pondering is counted is under test. By default the
-clock starts afresh at the ponder hit, and the target applies from there. With
-`PonderKeepTime` the pondering counts towards the move, as in Stockfish: after
-a long ponder the engine usually answers at once, since it has already
-searched deeper than it would have in the time it had. In 1-minute games this
-removed time losses that the fresh-clock version suffered.
+The time already spent pondering counts towards the move (`PonderKeepTime`,
+as in Stockfish): after a long ponder the engine usually answers at once,
+since it has already searched deeper than it would have in the time it had.
+Before this, the clock started afresh at the ponder hit, and a deep iteration
+begun while pondering could run on for a few hundred milliseconds. In
+1-minute test games that cost 41 games on time out of 2,406, against none
+with the change, which was worth 7.5 Elo [+1.8, +13.2] at 1+0.
 
 ## Options for playing online
 

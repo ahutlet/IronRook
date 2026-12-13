@@ -193,7 +193,7 @@ How the clock is spent: see [Time management](../inside/time.md). `TmShare…` s
 |---|---|---|
 | `NodeTimeManagement` | on | switch |
 | `TimeLagPerMove` | off | switch |
-| `PonderKeepTime` | off | switch |
+| `PonderKeepTime` | on | switch |
 | `TmHardClock` | on | switch |
 | `TmReserve` | off | switch |
 | `TmScoreStability` | on | switch |

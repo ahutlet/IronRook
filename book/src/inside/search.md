@@ -143,8 +143,7 @@ capture or pawn move are looked up instead of searched; see
 Ideas that might help are added behind a switch, off by default, and turned on
 only after they win a sequential test in games (see
 [Testing changes](../TESTING.md)). The option list has a few dozen of these;
-`Cuckoo` (detecting upcoming repetitions) and `PonderKeepTime` (see
-[Time management](time.md)) are examples.
+`Cuckoo` (detecting upcoming repetitions) is one.
 
 There is also a second complete search, `SearchV2`. The default search grew
 one idea at a time, each tuned around the others; SearchV2 redesigns the whole
