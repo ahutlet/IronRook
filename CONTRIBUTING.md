@@ -22,7 +22,7 @@ cargo clippy --release --all-targets -- -D warnings
 
 Nets are on the [`nets` release](https://github.com/ahutlet/IronRook/releases/tag/nets).
 CI runs all of this, plus a short match that fails on any illegal move or
-crash; see [AGENTS.md](AGENTS.md) for the commands and the architecture.
+crash; see [AGENTS.md](https://github.com/ahutlet/IronRook/blob/main/AGENTS.md) for the commands and the architecture.
 
 ## Two kinds of change
 
@@ -34,7 +34,7 @@ of each build, alternating them, pinned to one core
 
 **Changes in play** (search, evaluation, time management): put the change
 behind a parameter in `src/params.rs`, off by default, so both versions are
-one binary. Then test it with `ironrook-match` (see [docs/TESTING.md](docs/TESTING.md)):
+one binary. Then test it with `ironrook-match` (see [docs/TESTING.md](https://github.com/ahutlet/IronRook/blob/main/docs/TESTING.md)):
 
 ```sh
 ironrook-match a=./engine b=./engine a.MyFeature=1 a.EvalFile=net.nnue b.EvalFile=net.nnue \
@@ -52,7 +52,7 @@ Every net IronRook ships is trained only on IronRook's own self-play
 ([the data](https://huggingface.co/datasets/alexhutlet/ironrook-data), CC BY
 4.0). Nets trained on other engines' games or evaluations are fine as an
 experiment, but are not merged or shipped. A new net goes through the checks
-in [docs/TRAINING.md](docs/TRAINING.md) and the same match testing as a
+in [docs/TRAINING.md](https://github.com/ahutlet/IronRook/blob/main/docs/TRAINING.md) and the same match testing as a
 search change, at fixed nodes and at a time control.
 
 ## Other engines' code
@@ -63,7 +63,7 @@ the project's own keeps its licensing simple.
 
 ## Commits and pull requests
 
-Follow the conventions in [AGENTS.md](AGENTS.md#commits): a subject like
+Follow the conventions in [AGENTS.md](https://github.com/ahutlet/IronRook/blob/main/AGENTS.md#commits): a subject like
 `Search: prefetch the hash entry when a move is picked (+2.9% nodes/s)`, the
 evidence in the message, no trailers. Smaller pull requests with one idea
 each are easier to test and review.

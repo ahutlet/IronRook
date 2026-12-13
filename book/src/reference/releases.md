@@ -1,0 +1,50 @@
+# Release history
+
+Every release has the current network built in. Elo figures are from
+IronRook's own test games (one version against the previous), with 95%
+error margins and the time control used. The downloads are on the
+[releases page](https://github.com/ahutlet/IronRook/releases).
+
+## 1.2.0, 13 December 2026
+
+Bench: `804645 nodes`.
+
+- **New network, TF16-1024**, the same shape as TF14: TF14 trained further,
+  twice, on about 1.8 billion positions from generations 14 to 16, at a low
+  learning rate each time. About +20 Elo over 1.1.0's network at the bot's
+  time controls: +13.1 [+5.3, +20.9] at 1+1 and +13.6 [+5.1, +22.2] at 1+0
+  for the first step, then +7.2 [+1.1, +13.2] and +6.7 [+1.5, +11.9] for the
+  second.
+- **The engine in a browser:** `web/` builds IronRook as WebAssembly.
+- **Tools:** `ironrook-shuffle` writes training records in random order.
+
+The search is unchanged from 1.1.0.
+
+## 1.1.0, 10 December 2026
+
+Bench: `881040 nodes`.
+
+- **New network, TF14-1024**, trained from scratch on 11.0 billion positions
+  from generations 6 to 14, then trained further on the 192 million newest.
+  About +80 Elo over 1.0.0's network, in two steps at 10+0.1: +52.1 [+33.8,
+  +70.7] and +31.4 [+18.0, +44.8].
+- **No more losses on time without an increment.** A single move can no
+  longer take a large part of the clock, and the plan grows with the length
+  of the game: +49.5 [+31.9, +67.4] at 1+0 and +19.2 [+8.9, +29.5] at 2+0.
+- **Opening moves played faster**, the time saved for the middlegame:
+  +16.1 [+6.7, +25.5] at 1+0.
+- **Faster evaluation:** both sides' threat changes of a move are found in
+  one pass, +1.9% nodes per second.
+- **NormalizeScore and UCI_ShowWDL**: scores readable as winning chances, from
+  a model fitted on the engine's own games.
+
+## 1.0.0, 8 December 2026
+
+Bench: `787997 nodes`.
+
+The first release: the search described in [Search](../inside/search.md),
+Syzygy WDL tablebases through IronRook's own reader, and the network TG1-1024,
+the first with threat, pawn-pair and fifty-move inputs, trained with bullet on
+5.06 billion positions from generations 5 to 8. Against the same network
+without those inputs, trained on the same data: +116 Elo at 20,000 nodes a
+move, and +18 at 10+0.1.

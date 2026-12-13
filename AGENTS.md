@@ -85,6 +85,15 @@ with `ls runs/X | sort -t- -k3 -n | tail -1`.
 - No datagen, SPRTs or other bulk compute on GitHub's runners: they are for
   building and checking the project.
 
+## Documentation
+
+The documentation is an mdBook in `book/`, published at ironrook.dev/docs by
+the website's build. `book/src/reference/all-options.md` is generated: after
+adding or changing a UCI option, run `python3 tools/book_options.py
+./target/release/ironrook`. `book/src/DATA.md`, `TRAINING.md`, `TESTING.md`
+and `CONTRIBUTING.md` include the files of the same name, so those stay the
+single copy.
+
 ## Commits
 
 - Subject `Area: what changed (measured effect)`, e.g. `Search: prefetch the
