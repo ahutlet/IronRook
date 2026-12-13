@@ -2,11 +2,12 @@
 
 A UCI chess engine in Rust: bitboards, alpha-beta search and an NNUE
 evaluation trained only on its own self-play games. It plays on Lichess as
-[IronRook_Bot](https://lichess.org/@/IronRook_Bot); you can also play it in
-your browser at [ironrook.dev](https://ironrook.dev/play).
+[IronRook_Bot](https://lichess.org/@/IronRook_Bot). Its website,
+[ironrook.dev](https://ironrook.dev), shows its games live, lets you play it
+in the browser and explains how it learned.
 
-All of its self-play data, the games every net learns from (about 110
-million games and 12 billion positions so far, growing with each
+All of its self-play data, the games every net learns from (over 150
+million games and 15 billion positions so far, growing with each
 generation), is published on Hugging Face:
 [alexhutlet/ironrook-data](https://huggingface.co/datasets/alexhutlet/ironrook-data)
 (CC BY 4.0; current counts on the dataset card, formats in
@@ -60,7 +61,7 @@ too (`src/params.rs`), so one binary serves for tests and tuning.
   inputs, into a 1024-wide feature layer per side; clipped pairwise products
   -> 16 -> 32 -> 1, eight material output buckets. Accumulators are updated
   incrementally (with a refresh cache for king moves); for nets with threat
-  inputs, lazily, one combined accumulator per ply. The current net, TF14-1024,
+  inputs, lazily, one combined accumulator per ply. The current net, TF16-1024,
   uses threat inputs.
 - **Move generation** (`src/movegen.rs`): fully legal, with pin and check
   masks; copy-make positions.
@@ -88,6 +89,10 @@ Scripts in `tools/` (Python 3; some need python-chess):
   format and speed tests.
 - `lichess_games.py`, `review.py`: a Lichess bot's recent results, and the
   moves where it lost the most in a game.
+
+`web/` builds the engine for the browser (WebAssembly, one thread), as
+[ironrook.dev/play](https://ironrook.dev/play) runs it:
+`cargo build --release --target wasm32-wasip1` in `web/`.
 
 ## Lichess
 
