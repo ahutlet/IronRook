@@ -5,11 +5,11 @@
 <h1 align="center">IronRook</h1>
 
 <p align="center">
-  <a href="https://github.com/ahutlet/ironrook/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/ahutlet/ironrook/ci.yml?branch=main&style=for-the-badge&label=CI" alt="CI status"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/github/license/ahutlet/ironrook?style=for-the-badge" alt="Licence"></a>
+  <a href="https://github.com/ahutlet/IronRook/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/ahutlet/IronRook/ci.yml?branch=main&style=for-the-badge&label=CI" alt="CI status"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/ahutlet/IronRook?style=for-the-badge" alt="Licence"></a>
   <br>
-  <a href="https://github.com/ahutlet/ironrook/releases/latest"><img src="https://img.shields.io/github/v/release/ahutlet/ironrook?style=for-the-badge&label=release&color=blue" alt="Latest release"></a>
-  <a href="https://github.com/ahutlet/ironrook/commits/main"><img src="https://img.shields.io/github/commits-since/ahutlet/ironrook/latest?style=for-the-badge&color=blue" alt="Commits since the latest release"></a>
+  <a href="https://github.com/ahutlet/IronRook/releases/latest"><img src="https://img.shields.io/github/v/release/ahutlet/IronRook?style=for-the-badge&label=release&color=blue" alt="Latest release"></a>
+  <a href="https://github.com/ahutlet/IronRook/commits/main"><img src="https://img.shields.io/github/commits-since/ahutlet/IronRook/latest?style=for-the-badge&color=blue" alt="Commits since the latest release"></a>
   <br>
   <a href="https://ironrook.dev"><img src="https://img.shields.io/website?url=https%3A%2F%2Fironrook.dev&style=for-the-badge&label=website&up_message=online" alt="Website"></a>
   <a href="https://lichess.org/@/IronRook_Bot"><img src="https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Flichess.org%2Fapi%2Fuser%2FIronRook_Bot&query=%24.perfs.blitz.rating&label=lichess%20blitz&logo=lichess&color=brightgreen&style=for-the-badge" alt="Lichess blitz rating"></a>
@@ -44,8 +44,8 @@ cargo test --release                   # perft, SEE, search, NNUE, data format
 ```
 
 Prebuilt binaries for Linux, macOS and Windows, with the current net built in,
-are on the [releases page](https://github.com/ahutlet/ironrook/releases); the
-nets themselves are on the [`nets` release](https://github.com/ahutlet/ironrook/releases/tag/nets).
+are on the [releases page](https://github.com/ahutlet/IronRook/releases); the
+nets themselves are on the [`nets` release](https://github.com/ahutlet/IronRook/releases/tag/nets).
 
 Without a built-in net the engine falls back to a small hand-written
 evaluation until `setoption name EvalFile value <file>` loads one. Hot loops

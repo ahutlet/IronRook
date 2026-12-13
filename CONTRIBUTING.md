@@ -20,7 +20,7 @@ cargo clippy --release --all-targets -- -D warnings
 ./target/release/ironrook bench EvalFile=TG1-1024.nnue      # compare with bench.txt
 ```
 
-Nets are on the [`nets` release](https://github.com/ahutlet/ironrook/releases/tag/nets).
+Nets are on the [`nets` release](https://github.com/ahutlet/IronRook/releases/tag/nets).
 CI runs all of this, plus a short match that fails on any illegal move or
 crash; see [AGENTS.md](AGENTS.md) for the commands and the architecture.
 
