@@ -2,7 +2,8 @@
 
 A UCI chess engine in Rust: bitboards, alpha-beta search and an NNUE
 evaluation trained only on its own self-play games. It plays on Lichess as
-[IronRook_Bot](https://lichess.org/@/IronRook_Bot).
+[IronRook_Bot](https://lichess.org/@/IronRook_Bot); you can also play it in
+your browser at [ironrook.dev](https://ironrook.dev/play).
 
 All of its self-play data, the games every net learns from (about 110
 million games and 12 billion positions so far, growing with each
