@@ -128,7 +128,14 @@ impl Config {
                         _ => return Err(format!("format must be games or records, got {v}")),
                     }
                 }
-                _ => return Err(format!("unknown option {k}")),
+                // Any search parameter by its UCI name, e.g. SearchV2=1, so
+                // datagen can try search settings without a new build.
+                _ => {
+                    let value = v.parse::<i32>().map_err(|e| format!("{k}: {e}"))?;
+                    if !crate::params::set(k, value) {
+                        return Err(format!("unknown option {k}"));
+                    }
+                }
             }
         }
         Ok(c)
