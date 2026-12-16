@@ -28,6 +28,7 @@ struct Tables {
     u16 t_tri[128];
     u8 t_pawn_sq[128];
     u64 t_pair_mask[64];
+    u8 lmr[64][64];  // late-move reduction by depth and move number, in plies x 16
 };
 
 #define TB CSTC Tables &T
@@ -59,6 +60,7 @@ FN u64 between(TB, int a, int b) {
 
 #if !defined(__METAL_VERSION__) && !defined(__CUDA_ARCH__)
 // ---- host-side construction ----
+#include <cmath>
 #include <cstring>
 
 static u64 tb_splitmix(u64 &s) {
@@ -192,5 +194,11 @@ static void build_tables(Tables &T) {
     for (int h = 0; h < 128; h++) T.t_tri[h] = (u16)(h * (h > 0 ? h - 1 : 0) / 2);
     for (int i = 0; i < 128; i++) T.t_pawn_sq[i] = (u8)(((48 * (i >> 6) + (i & 63)) - 8) & 127);
     (void)total;
+    // Late-move reductions: 1.03 + ln(depth) ln(moves) / 2.43 (the engine's LmrBase / LmrDiv), x16.
+    for (int d = 0; d < 64; d++)
+        for (int m = 0; m < 64; m++) {
+            double r = (d && m) ? 1.03 + std::log((double)d) * std::log((double)m) / 2.43 : 0.0;
+            T.lmr[d][m] = (u8)(r * 16 > 255 ? 255 : r * 16);
+        }
 }
 #endif

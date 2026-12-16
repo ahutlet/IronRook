@@ -96,6 +96,19 @@ FN int msb(u64 b) { return 63 - __builtin_clzll(b); }
 #endif
 
 FN u64 bit(int sq) { return (u64)1 << sq; }
+
+// Sum of an int over the threads sharing a game (identity on the CPU, where
+// one thread does all the lanes).
+#if defined(__METAL_VERSION__)
+FN int lanes_sum(int x) { return simd_sum(x); }
+#elif defined(__CUDA_ARCH__)
+FN int lanes_sum(int x) {
+    for (int o = 16; o > 0; o >>= 1) x += __shfl_xor_sync(0xffffffffu, x, o);
+    return x;
+}
+#else
+FN int lanes_sum(int x) { return x; }
+#endif
 FN int pop_lsb(THR u64 &b) {
     int s = lsb(b);
     b &= b - 1;
