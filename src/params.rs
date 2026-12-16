@@ -510,9 +510,18 @@ pub fn set(name: &str, value: i32) -> bool {
     }
 }
 
+/// Parameters announced in the UCI handshake: the ones a user of the engine
+/// may want (time management for online play). The others are internal
+/// tuning values: not listed, so a GUI shows a short option list, but still
+/// set by `setoption` (tests, SPSA, datagen). `IRONROOK_ALL_OPTIONS=1` lists
+/// them all (the book's option reference).
+const ANNOUNCED: [&str; 3] = ["TimeLagPerMove", "TmHardClock", "TmMovesToGo"];
+
 /// `option name ...` lines for the UCI handshake.
 pub fn uci_options() -> Vec<String> {
+    let all = std::env::var("IRONROOK_ALL_OPTIONS").is_ok_and(|v| v == "1");
     ALL.iter()
+        .filter(|(n, ..)| all || ANNOUNCED.iter().any(|a| a.eq_ignore_ascii_case(n)))
         .map(|(n, d, lo, hi)| format!("option name {n} type spin default {d} min {lo} max {hi}"))
         .collect()
 }

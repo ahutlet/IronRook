@@ -8,6 +8,7 @@ group its name belongs to; the text of each group is written here by hand.
 Run it again whenever options are added or changed.
 """
 import re
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -62,7 +63,8 @@ GROUPS = [
 
 
 def options(engine):
-    out = subprocess.run([engine], input="uci\nquit\n", capture_output=True, text=True, timeout=30).stdout
+    out = subprocess.run([engine], input="uci\nquit\n", capture_output=True, text=True, timeout=30,
+                         env={**os.environ, "IRONROOK_ALL_OPTIONS": "1"}).stdout  # internal ones too
     opts = []
     for line in out.splitlines():
         m = re.match(r"option name (.+?) type (\w+)(?: default (\S*))?(?: min (-?\d+) max (-?\d+))?", line)
@@ -85,10 +87,12 @@ def main():
     engine = sys.argv[1] if len(sys.argv) > 1 else str(ROOT / "target" / "release" / "ironrook")
     opts = options(engine)
     lines = ["# All UCI options", "",
-             f"IronRook declares {len(opts)} options. The {len(MAIN)} that players use are explained in "
-             "[Options](../using/options.md); the rest are the search's own values, exposed so that changes "
-             "can be tested and tuned with one binary. Their defaults are the tested ones: change them only "
-             "to experiment. A \"switch\" is 0 or 1.", "",
+             f"IronRook has {len(opts)} options. The {len(MAIN)} that players use are explained in "
+             "[Options](../using/options.md). The rest are the search's own values, kept settable so that "
+             "changes can be tested and tuned with one binary. The engine doesn't list them in its UCI "
+             "handshake (a GUI shows only the main options and three time-management ones), but "
+             "`setoption` sets them; `IRONROOK_ALL_OPTIONS=1` lists them all. Their defaults are the tested "
+             "ones: change them only to experiment. A \"switch\" is 0 or 1.", "",
              "This page is generated from the engine (`tools/book_options.py`), so it always matches the "
              "build it was made from.", "",
              "## Main options", "", "| Option | Default | Range |", "|---|---|---|"]
