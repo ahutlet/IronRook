@@ -8,7 +8,9 @@
 #define WQ 2
 #define BK 4
 #define BQ 8
+#ifndef MAX_MOVES
 #define MAX_MOVES 256
+#endif
 
 struct Position {
     u64 pieces[6];

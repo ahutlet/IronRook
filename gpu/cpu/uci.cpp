@@ -9,6 +9,7 @@
 #include <sstream>
 
 static Tables T;
+const Tables *DEBUG_T = &T;
 static HostNet NET;
 
 int main(int argc, char **argv) {
@@ -66,10 +67,13 @@ int main(int argc, char **argv) {
             size_t k0 = keys.size() > HIST_KEYS ? keys.size() - HIST_KEYS : 0;
             g->hist_n = (int)(keys.size() - k0);
             for (size_t i = k0; i < keys.size(); i++) g->hist_keys[i - k0] = keys[i];
-            search_start(T, NET.c, W, *g, pos, nodes, nodes, 0, 1);
-            while (!g->s.done) search_run(T, NET.c, W, *g, 1u << 30, 0, 1);
+            search_start(T, NET.c, *g, pos, nodes, nodes);
+            search_run_sync(T, NET.c, W, *g);
             std::cout << "info depth " << g->s.depth << " score cp " << g->s.best_score << " nodes " << g->s.nodes << "\n";
             std::cout << "bestmove " << move_uci(g->s.best_move) << std::endl;
+#ifdef DEBUG_SEARCH
+            fprintf(stderr, "debug: %ld network results checked against full rebuilds\n", debug_checked);
+#endif
         } else if (cmd == "quit") {
             break;
         }

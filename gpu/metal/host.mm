@@ -255,6 +255,26 @@ static int gpu_eval(Gpu &g, const std::string &net_path, const std::string &fen_
         if (cpu != out[i] && bad++ < 5) printf("differs: %s GPU %d CPU %d\n", to_fen(pos[i]).c_str(), out[i], cpu);
     }
     printf("GPU eval: %zu positions, %d differ from the CPU (%.1f ms, full refresh each)\n", n, bad, s * 1000);
+    // The search's own path: requests and nn_exec on the GPU (64 game slots).
+    {
+        id<MTLBuffer> gb = g.buffer(nullptr, 64 * sizeof(Game));
+        id<MTLBuffer> ob2 = g.buffer(nullptr, n * sizeof(int));
+        id<MTLComputePipelineState> p2 = g.pipeline("nnexec_eval_kernel");
+        id<MTLCommandBuffer> c2 = [g.queue commandBuffer];
+        id<MTLComputeCommandEncoder> e2 = [c2 computeCommandEncoder];
+        [e2 setComputePipelineState:p2];
+        id<MTLBuffer> b2[] = {g.tables, nc, fw, fb, xw, lw, pb, gb, ob2, cb};
+        for (int i = 0; i < 10; i++) [e2 setBuffer:b2[i] offset:0 atIndex:i];
+        [e2 dispatchThreadgroups:MTLSizeMake(64, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        [e2 endEncoding];
+        [c2 commit];
+        [c2 waitUntilCompleted];
+        const int *o2 = (const int *)ob2.contents;
+        int bad2 = 0;
+        for (size_t i = 0; i < n; i++) bad2 += o2[i] != out[i];
+        printf("GPU nn_exec path: %zu positions, %d differ\n", n, bad2);
+        bad += bad2;
+    }
     for (size_t i = 0; i < 3 && i < n; i++) printf("  %d", out[i]);
     printf("\n");
     return bad != 0;
@@ -311,7 +331,7 @@ static int gpu_gen(Gpu &g, const std::string &net_path, const std::string &out_p
         [enc setComputePipelineState:pl];
         id<MTLBuffer> bufs[] = {g.tables, nc, fw, fb, xw, lw, gb, db, cb, bb, kb};
         for (int i = 0; i < 11; i++) [enc setBuffer:bufs[i] offset:0 atIndex:i];
-        [enc dispatchThreadgroups:MTLSizeMake(games, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        [enc dispatchThreads:MTLSizeMake((games + 31) / 32 * 32, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
         [enc endEncoding];
         auto l0 = std::chrono::steady_clock::now();
         [cmd commit];

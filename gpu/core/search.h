@@ -2,9 +2,13 @@
 // a frame in the game's own memory (`Game`), so a GPU kernel can run each
 // game for a fixed number of nodes, return, and continue in the next launch.
 //
-// The threads sharing a game run the same scalar code on the same values
-// (board, move lists, search frames) and split only the network work
-// (accumulator updates and the output layers) by lane.
+// The search never touches the network itself: it posts a request (a
+// child's accumulators, a rebuild, a copy, a score) and stops there. The
+// caller then runs `nn_exec`, which does the vector work, and calls
+// `search_step` again. On a GPU each thread of a SIMD-group runs its own
+// game's search, and the group works through all its games' requests
+// together, so the scalar search runs 32 games per instruction stream and the
+// network work stays shared and coalesced.
 //
 // A principal-variation search with aspiration windows, a transposition
 // table, reverse futility pruning, null-move pruning, internal iterative
@@ -15,7 +19,9 @@
 #pragma once
 #include "nnue.h"
 
-#define MAX_PLY 64
+#ifndef MAX_PLY
+#define MAX_PLY 48
+#endif
 // Feature switches for testing (all features on by default).
 #ifndef NO_TTCUT
 #define NO_TTCUT 0
@@ -42,7 +48,9 @@
 #define MATE 31000
 #define MATE_BOUND 30000
 #define NO_EVAL (-32001)
-#define TT_BITS 14
+#ifndef TT_BITS
+#define TT_BITS 13
+#endif
 #define TT_SIZE (1 << TT_BITS)
 #define HIST_KEYS 640
 
@@ -67,13 +75,16 @@ struct TTEntry {
 #define S_Q_ENTER 4
 #define S_Q_MOVES 5
 #define S_Q_AFTER 6
+#define S_EVAL 7      // main search: the network's score has arrived
+#define S_Q_EVAL 8    // quiescence: the network's score has arrived
 // How the current child is being searched.
 #define C_RED 0   // reduced, null window
 #define C_NW 1    // full depth, null window
 #define C_FULL 2  // full depth, full window (PV)
 
 struct Frame {
-    i32 alpha, beta, depth, eval, raw_eval, best, orig_alpha, ret, new_depth, red_depth;
+    i32 alpha, beta, depth, eval, raw_eval, best, orig_alpha, ret, new_depth, red_depth, tt_score;
+    u8 tt_bound, tt_depth, tt_pad0, tt_pad1;
     u16 best_move, tt_move, cur_move, n_moves, idx, searched, quiets_n, pad;
     u8 state, pv, in_check, ckind, skip_quiets, improving, pad1, pad2;
     u16 quiets[48];
@@ -87,8 +98,27 @@ struct SearchState {
     u8 done, pad;
 };
 
+// A network request: one accumulator operation for one perspective.
+#define OP_NONE 0
+#define OP_UPDATE 1   // acc[dst] = acc[src] + rows - rows
+#define OP_REFRESH 2  // acc[dst] = bias + rows
+#define OP_COPY 3     // acc[dst] = acc[src]
+#define X_LIST (MAX_RECORDS + 8)
+struct NnOp {
+    u8 kind, persp, src, dst;
+    u16 n16a, n16s, n8a, n8s;
+    u32 r16a[34];
+    u32 r16s[4];
+    u16 r8a[X_LIST];
+    u16 r8s[X_LIST];
+};
+
 struct Game {
     SearchState s;
+    NnOp ops[2];
+    u32 pending;     // requests waiting for nn_exec
+    u32 eval_req, eval_ply, eval_stm, eval_bucket;
+    i32 eval_result;  // the network's raw score (side to move)
     i32 ply;
     i32 hist_n;              // game positions before the root (hist_keys)
     u64 hist_keys[HIST_KEYS];
@@ -183,74 +213,257 @@ FN void hist_add(DEV i16 &h, int bonus) {
     h = (i16)(v > 16000 ? 16000 : v < -16000 ? -16000 : v);
 }
 
-// ---- the network at a node ----
-#if defined(DEBUG_SEARCH) && !defined(__METAL_VERSION__) && !defined(__CUDA_ARCH__)
-#include <cstdio>
-#include <cstdlib>
-#include <cstring>
-// Debug builds: every evaluated accumulator must equal a full rebuild.
-static void debug_check_acc(TB, NC, NetW W, GM, int ply, const Position &p) {
-    static i16 full[NN_H];
-    static u16 rows[512];
-    for (int persp = 0; persp < 2; persp++) {
-        acc_refresh(T, N, W, p, persp, full, rows, 0, 1);
-        if (memcmp(full, g.acc[ply][persp], sizeof full)) {
-            fprintf(stderr, "accumulator mismatch at ply %d persp %d: %s\n", ply, persp, to_fen(p).c_str());
-            for (int q = 1; q <= ply; q++) fprintf(stderr, "  ply %d: %s (move %s)\n", q, to_fen(g.pos[q]).c_str(), move_uci(g.f[q - 1].cur_move).c_str());
-            abort();
-        }
+// ---- network requests ----
+// The scalar side lists rows; nn_exec (below) does the vector work.
+
+FN void request_refresh(TB, NC, GM, int slot, int dst, THR const Position &p, int persp) {
+    DEV NnOp &o = g.ops[slot];
+    Orient ori = orient_of(N, king_sq(p, persp), persp);
+    u64 b = occ_of(p);
+    int n = 0;
+    while (b) {
+        int sq = pop_lsb(b);
+        o.r16a[n++] = psq_feature(ori, persp, p.board[sq], sq);
     }
-}
-#endif
-FN int node_eval(TB, NC, NetW W, GM, int ply, THR const Position &p, int lane, int lanes) {
-#if defined(DEBUG_SEARCH) && !defined(__METAL_VERSION__) && !defined(__CUDA_ARCH__)
-    debug_check_acc(T, N, W, g, ply, p);
-#endif
-    int b = out_bucket(occ_of(p));
-    i32 z[NN_L1];
-    l1_partial(W, g.acc[ply][p.stm], g.acc[ply][p.stm ^ 1], b, z, lane, lanes);
-    for (int j = 0; j < NN_L1; j++) z[j] = lanes_sum(z[j]);
-    int e = nn_tail(N, b, z);
-    // Fade towards a draw as the fifty-move counter runs.
-    e = e * (200 - (int)p.halfmove) / 200;
-    return e > MATE_BOUND - 1 ? MATE_BOUND - 1 : e < -MATE_BOUND + 1 ? -MATE_BOUND + 1 : e;
+    o.n16a = (u16)n;
+    o.n16s = 0;
+    u16 rows[X_LIST];
+    int nr = x_active(T, N, p, persp, ori.flip, rows);
+    for (int i = 0; i < nr; i++) o.r8a[i] = rows[i];
+    o.n8a = (u16)nr;
+    o.n8s = 0;
+    o.kind = OP_REFRESH;
+    o.persp = (u8)persp;
+    o.dst = (u8)dst;
+    o.src = 0;
+    g.pending = 1;
 }
 
-// The root's accumulators from scratch.
-FN void root_refresh(TB, NC, NetW W, GM, THR const Position &p, int lane, int lanes) {
-    u16 rows[512];
-    for (int persp = 0; persp < 2; persp++) acc_refresh(T, N, W, p, persp, g.acc[0][persp], rows, lane, lanes);
+FN void request_both_refresh(TB, NC, GM, int dst, THR const Position &p) {
+    request_refresh(T, N, g, 0, dst, p, WHITE);
+    request_refresh(T, N, g, 1, dst, p, BLACK);
 }
 
-// The child of `ply` after `m`: its board and accumulators.
-FN void make_child(TB, NC, NetW W, GM, int ply, THR const Position &p, Move m, THR Position &c, int lane, int lanes) {
+FN void request_eval(GM, int ply, THR const Position &p) {
+    g.eval_req = 1;
+    g.eval_ply = (u32)ply;
+    g.eval_stm = p.stm;
+    g.eval_bucket = (u32)out_bucket(occ_of(p));
+    g.pending = 1;
+}
+
+// The child of `ply` after `m` (its board now, its accumulators requested).
+FN void make_child(TB, NC, GM, int ply, THR const Position &p, Move m, THR Position &c) {
     c = p;
     make_move(T, c, m);
     u32 recs[MAX_RECORDS];
     int nrec = x_move_records(T, N, p, m, recs);
     for (int persp = 0; persp < 2; persp++) {
         if (persp == p.stm && needs_refresh(N, p, m)) {
-            u16 rows[512];
-            acc_refresh(T, N, W, c, persp, g.acc[ply + 1][persp], rows, lane, lanes);
+            request_refresh(T, N, g, persp, ply + 1, c, persp);
             continue;
         }
-        Orient o = orient_of(N, king_sq(c, persp), persp);
+        DEV NnOp &o = g.ops[persp];
+        Orient ori = orient_of(N, king_sq(c, persp), persp);
         u32 pa[4], ps[4];
-        u16 xa[MAX_RECORDS + 2], xs[MAX_RECORDS + 2];
+        u16 xa[X_LIST], xs[X_LIST];
         int na, ns, nxa, nxs;
-        move_psq_rows(o, persp, p, m, pa, na, ps, ns);
-        move_x_rows(T, N, recs, nrec, persp, o.flip, p.halfmove, c.halfmove, xa, nxa, xs, nxs);
-        acc_update(W, g.acc[ply][persp], g.acc[ply + 1][persp], pa, na, ps, ns, xa, nxa, xs, nxs, lane, lanes);
+        move_psq_rows(ori, persp, p, m, pa, na, ps, ns);
+        move_x_rows(T, N, recs, nrec, persp, ori.flip, p.halfmove, c.halfmove, xa, nxa, xs, nxs);
+        for (int i = 0; i < na; i++) o.r16a[i] = pa[i];
+        for (int i = 0; i < ns; i++) o.r16s[i] = ps[i];
+        for (int i = 0; i < nxa; i++) o.r8a[i] = xa[i];
+        for (int i = 0; i < nxs; i++) o.r8s[i] = xs[i];
+        o.n16a = (u16)na;
+        o.n16s = (u16)ns;
+        o.n8a = (u16)nxa;
+        o.n8s = (u16)nxs;
+        o.kind = OP_UPDATE;
+        o.persp = (u8)persp;
+        o.src = (u8)ply;
+        o.dst = (u8)(ply + 1);
     }
     g.pos[ply + 1] = c;
+    g.pending = 1;
 }
 
-FN void null_child(TB, GM, int ply, THR const Position &p, int lane, int lanes) {
+FN void null_child(TB, GM, int ply, THR const Position &p) {
     Position c = p;
     make_null(T, c);
-    for (int persp = 0; persp < 2; persp++)
-        for (int i = lane; i < NN_H; i += lanes) g.acc[ply + 1][persp][i] = g.acc[ply][persp][i];
+    for (int persp = 0; persp < 2; persp++) {
+        g.ops[persp].kind = OP_COPY;
+        g.ops[persp].persp = (u8)persp;
+        g.ops[persp].src = (u8)ply;
+        g.ops[persp].dst = (u8)(ply + 1);
+    }
     g.pos[ply + 1] = c;
+    g.pending = 1;
+}
+
+// The vector side: every request of game `g`. The 1024 lanes are cut into
+// 64 chunks of 16; thread `lane` of `lanes` owns first-half chunks lane,
+// lane + lanes, ... and the second-half chunk 32 places after each, so the
+// pairwise products of the output layer never need another thread's lanes.
+// Each chunk stays in registers while every row is added (wrapping 16-bit
+// sums, exactly as the Rust engine).
+#if defined(__METAL_VERSION__)
+FN void chunk_load(DEV const i16 *p, thread short4 *v) {
+    DEV const short4 *q = (DEV const short4 *)p;
+    v[0] = q[0]; v[1] = q[1]; v[2] = q[2]; v[3] = q[3];
+}
+FN void chunk_store(DEV i16 *p, thread const short4 *v) {
+    DEV short4 *q = (DEV short4 *)p;
+    q[0] = v[0]; q[1] = v[1]; q[2] = v[2]; q[3] = v[3];
+}
+FN void chunk_add16(DEV const i16 *p, thread short4 *v, bool sub) {
+    DEV const short4 *q = (DEV const short4 *)p;
+    if (sub) { v[0] -= q[0]; v[1] -= q[1]; v[2] -= q[2]; v[3] -= q[3]; }
+    else { v[0] += q[0]; v[1] += q[1]; v[2] += q[2]; v[3] += q[3]; }
+}
+FN void chunk_add8(DEV const i8 *p, thread short4 *v, bool sub) {
+    DEV const char4 *q = (DEV const char4 *)p;
+    short4 a = short4(q[0]), b = short4(q[1]), c = short4(q[2]), d = short4(q[3]);
+    if (sub) { v[0] -= a; v[1] -= b; v[2] -= c; v[3] -= d; }
+    else { v[0] += a; v[1] += b; v[2] += c; v[3] += d; }
+}
+#define CHUNK_T short4
+#define CHUNK_N 4
+FN int chunk_get(thread const short4 *v, int j) { return v[j >> 2][j & 3]; }
+#else
+FN void chunk_load(DEV const i16 *p, THR i16 *v) { for (int j = 0; j < 16; j++) v[j] = p[j]; }
+FN void chunk_store(DEV i16 *p, THR const i16 *v) { for (int j = 0; j < 16; j++) p[j] = v[j]; }
+FN void chunk_add16(DEV const i16 *p, THR i16 *v, bool sub) {
+    for (int j = 0; j < 16; j++) v[j] = (i16)(sub ? v[j] - p[j] : v[j] + p[j]);
+}
+FN void chunk_add8(DEV const i8 *p, THR i16 *v, bool sub) {
+    for (int j = 0; j < 16; j++) v[j] = (i16)(sub ? v[j] - (i16)p[j] : v[j] + (i16)p[j]);
+}
+#define CHUNK_T i16
+#define CHUNK_N 16
+FN int chunk_get(THR const i16 *v, int j) { return v[j]; }
+#endif
+
+#if defined(DEBUG_SEARCH) && !defined(__METAL_VERSION__) && !defined(__CUDA_ARCH__)
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+extern const Tables *DEBUG_T;
+// Debug builds: every accumulator a search request produced, and every score,
+// must equal a full rebuild of that position.
+static long debug_checked = 0;
+static void nn_debug_check(NC, NetW W, GM) {
+    static i16 full[2][NN_H];
+    static u16 rows[X_LIST];
+    for (int k = 0; k < 2; k++) {
+        if (g.ops[k].kind == OP_NONE) continue;
+        int dst = g.ops[k].dst, persp = g.ops[k].persp;
+        if (dst == 1 && g.ply == 0 && g.ops[k].kind == OP_REFRESH && dst != g.ops[k].src + 1) continue;  // opening scratch
+        acc_refresh(*DEBUG_T, N, W, g.pos[dst], persp, full[0], rows, 0, 1);
+        if (memcmp(full[0], g.acc[dst][persp], sizeof full[0])) {
+            fprintf(stderr, "accumulator mismatch: op %d kind %d ply %d persp %d %s\n", k, g.ops[k].kind, dst, persp, to_fen(g.pos[dst]).c_str());
+            abort();
+        }
+        debug_checked++;
+    }
+    if (g.eval_req) {
+        const Position &p = g.pos[g.eval_ply];
+        for (int persp = 0; persp < 2; persp++) acc_refresh(*DEBUG_T, N, W, p, persp, full[persp], rows, 0, 1);
+        i32 z[NN_L1];
+        l1_partial(W, full[p.stm], full[p.stm ^ 1], out_bucket(occ_of(p)), z, 0, 1);
+        int want = nn_tail(N, out_bucket(occ_of(p)), z);
+        if (want != g.eval_result) {
+            fprintf(stderr, "score mismatch: %d vs %d at %s\n", g.eval_result, want, to_fen(p).c_str());
+            abort();
+        }
+        debug_checked++;
+    }
+}
+#endif
+
+FN void nn_exec(NC, NetW W, GM, int lane, int lanes) {
+    if (!g.pending) return;
+    for (int k = 0; k < 2; k++) {
+        DEV NnOp &o = g.ops[k];
+        int kind = o.kind;
+        if (kind == OP_NONE) continue;
+#ifdef PROF_NO_ACC
+        continue;
+#endif
+        int persp = o.persp;
+        DEV i16 *dst = g.acc[o.dst][persp];
+        DEV const i16 *src = g.acc[o.src][persp];
+        int n16a = o.n16a, n16s = o.n16s, n8a = o.n8a, n8s = o.n8s;
+        for (int c = lane; c < 64; c += lanes) {
+            int base = c < 32 ? 16 * c : NN_HALF + 16 * (c - 32);
+            CHUNK_T v[CHUNK_N];
+            chunk_load(kind == OP_REFRESH ? W.ft_b + base : src + base, v);
+            if (kind != OP_COPY) {
+                for (int r = 0; r < n16a; r++) chunk_add16(W.ft_w + (size_t)o.r16a[r] * NN_H + base, v, false);
+                for (int r = 0; r < n16s; r++) chunk_add16(W.ft_w + (size_t)o.r16s[r] * NN_H + base, v, true);
+                for (int r = 0; r < n8a; r++) chunk_add8(W.x_w + (size_t)o.r8a[r] * NN_H + base, v, false);
+                for (int r = 0; r < n8s; r++) chunk_add8(W.x_w + (size_t)o.r8s[r] * NN_H + base, v, true);
+            }
+            chunk_store(dst + base, v);
+        }
+    }
+#ifdef PROF_NO_EVAL
+    if (g.eval_req) g.eval_result = 0;
+    else
+#endif
+    if (g.eval_req) {
+        int ply = (int)g.eval_ply, stm = (int)g.eval_stm, b = (int)g.eval_bucket;
+        i32 z[NN_L1];
+        for (int j = 0; j < NN_L1; j++) z[j] = 0;
+        for (int side = 0; side < 2; side++) {
+            DEV const i16 *acc = g.acc[ply][side == 0 ? stm : stm ^ 1];
+            DEV const i8 *w = W.l1_w + (size_t)b * NN_L1 * NN_H + side * NN_HALF;
+            for (int c = lane; c < 32; c += lanes) {
+                CHUNK_T x[CHUNK_N], y[CHUNK_N];
+                chunk_load(acc + 16 * c, x);
+                chunk_load(acc + NN_HALF + 16 * c, y);
+#if defined(__METAL_VERSION__)
+                // Pairwise products as four int4s, then each output's 16 weights
+                // as four char4 loads: integer sums, so any order is exact.
+                int4 sv[4];
+                for (int q = 0; q < 4; q++) {
+                    int4 xv = clamp(int4(x[q]), 0, 255), yv = clamp(int4(y[q]), 0, 255);
+                    sv[q] = (xv * yv + 256) >> 9;
+                }
+                for (int j = 0; j < NN_L1; j++) {
+                    DEV const char4 *wq = (DEV const char4 *)(w + (size_t)j * NN_H + 16 * c);
+                    int4 t = sv[0] * int4(wq[0]) + sv[1] * int4(wq[1]) + sv[2] * int4(wq[2]) + sv[3] * int4(wq[3]);
+                    z[j] += t.x + t.y + t.z + t.w;
+                }
+#else
+                for (int e = 0; e < 16; e++) {
+                    int xv = chunk_get(x, e), yv = chunk_get(y, e);
+                    xv = xv < 0 ? 0 : xv > 255 ? 255 : xv;
+                    yv = yv < 0 ? 0 : yv > 255 ? 255 : yv;
+                    int sv = (xv * yv + 256) >> 9;
+                    if (!sv) continue;
+                    int col = 16 * c + e;
+                    for (int j = 0; j < NN_L1; j++) z[j] += sv * (int)w[(size_t)j * NN_H + col];
+                }
+#endif
+            }
+        }
+        for (int j = 0; j < NN_L1; j++) z[j] = lanes_sum(z[j]);
+        g.eval_result = nn_tail(N, b, z);
+    }
+#if defined(DEBUG_SEARCH) && !defined(__METAL_VERSION__) && !defined(__CUDA_ARCH__)
+    nn_debug_check(N, W, g);
+#endif
+    g.ops[0].kind = OP_NONE;
+    g.ops[1].kind = OP_NONE;
+    g.eval_req = 0;
+    g.pending = 0;
+}
+
+// The network's score as the search uses it: faded towards a draw as the
+// fifty-move counter runs, kept clear of mate scores.
+FN int search_eval(int raw, int halfmove) {
+    int e = raw * (200 - halfmove) / 200;
+    return e > MATE_BOUND - 1 ? MATE_BOUND - 1 : e < -MATE_BOUND + 1 ? -MATE_BOUND + 1 : e;
 }
 
 // A repeat inside the search is a draw; of a game position before the search
@@ -276,6 +489,7 @@ FN bool repeated(GM, int ply, THR const Position &p) {
 #define ORD_TT (1 << 30)
 #define ORD_GOOD (1 << 28)
 #define ORD_KILLER (1 << 26)
+#define ORD_TAKEN (-(1 << 30) - 1)
 
 FN int captured_type(THR const Position &p, Move m) {
     if (m_flag(m) == F_EP) return PAWN;
@@ -386,10 +600,11 @@ FN void ret(GM, int score) {
     g.ply--;
 }
 
-// Starts a search of `root` (game positions before it in hist_keys).
-FN void search_start(TB, NC, NetW W, GM, THR const Position &root, u32 soft, u32 hard, int lane, int lanes) {
+// Starts a search of `root` (game positions before it in hist_keys); its
+// accumulators are requested, so run nn_exec before the first search_step.
+FN void search_start(TB, NC, GM, THR const Position &root, u32 soft, u32 hard) {
     g.pos[0] = root;
-    root_refresh(T, N, W, g, root, lane, lanes);
+    request_both_refresh(T, N, g, 0, root);
     g.s.nodes = 0;
     g.s.soft = soft;
     g.s.hard = hard;
@@ -412,10 +627,11 @@ FN void clear_game_tables(GM) {
         for (int i = 0; i < 4096; i++) g.history[c][i] = 0;
 }
 
-// Runs the search for up to `budget` more nodes (or until it is done).
-FN void search_run(TB, NC, NetW W, GM, u32 budget, int lane, int lanes) {
-    u32 stop = g.s.nodes + budget;
-    while (!g.s.done && g.s.nodes < stop) {
+// Runs the search's scalar side until it posts a network request, is done,
+// or has spent `budget` more nodes. Returns the nodes spent.
+FN u32 search_step(TB, NC, GM, u32 budget) {
+    u32 start = g.s.nodes;
+    while (!g.s.done && !g.pending && g.s.nodes - start < budget) {
         int ply = g.ply;
         DEV Frame &f = g.f[ply];
         int state = f.state;
@@ -434,7 +650,7 @@ FN void search_run(TB, NC, NetW W, GM, u32 budget, int lane, int lanes) {
                 continue;
             }
             if (ply >= MAX_PLY - 1) {
-                ret(g, f.in_check ? 0 : node_eval(T, N, W, g, ply, p, lane, lanes));
+                ret(g, 0);
                 continue;
             }
             int alpha = f.alpha, beta = f.beta;
@@ -454,23 +670,41 @@ FN void search_run(TB, NC, NetW W, GM, u32 budget, int lane, int lanes) {
             bool hit = e.key == (u32)(p.hash >> 32) && e.bound != 0;
             int tts = hit ? score_from_tt(e.score, ply) : 0;
             f.tt_move = hit ? e.move : MOVE_NULL;
+            f.tt_bound = hit ? e.bound : 0;
+            f.tt_score = tts;
             int dep = qs ? 0 : f.depth;
             if (!NO_TTCUT && hit && !f.pv && (int)e.depth >= dep &&
                 (e.bound == B_EXACT || (e.bound == B_LOWER && tts >= beta) || (e.bound == B_UPPER && tts <= alpha))) {
                 ret(g, tts);
                 continue;
             }
-            // Static evaluation.
-            int eval = NO_EVAL;
             f.raw_eval = NO_EVAL;
             if (!f.in_check) {
-                eval = (hit && e.eval != NO_EVAL) ? e.eval : node_eval(T, N, W, g, ply, p, lane, lanes);
-                f.raw_eval = eval;
-                if (!NO_TTEVAL && hit && ((e.bound == B_LOWER && tts > eval) || (e.bound == B_UPPER && tts < eval) || e.bound == B_EXACT) &&
-                    tts > -MATE_BOUND && tts < MATE_BOUND)
-                    eval = tts;
+                if (hit && e.eval != NO_EVAL) {
+                    f.raw_eval = e.eval;
+                } else {
+                    request_eval(g, ply, p);
+                    f.state = qs ? S_Q_EVAL : S_EVAL;
+                    continue;
+                }
             }
-            f.eval = eval;
+            state = qs ? S_Q_EVAL : S_EVAL;
+            f.state = (u8)state;
+            // (the score is known: carry on below without waiting)
+        } else if (state == S_EVAL || state == S_Q_EVAL) {
+            f.raw_eval = search_eval(g.eval_result, g.pos[ply].halfmove);
+        }
+
+        if (state == S_EVAL || state == S_Q_EVAL) {
+            Position p = g.pos[ply];
+            bool qs = state == S_Q_EVAL;
+            int alpha = f.alpha, beta = f.beta;
+            int eval = f.raw_eval;
+            if (!NO_TTEVAL && !f.in_check && f.tt_bound &&
+                ((f.tt_bound == B_LOWER && f.tt_score > eval) || (f.tt_bound == B_UPPER && f.tt_score < eval) || f.tt_bound == B_EXACT) &&
+                f.tt_score > -MATE_BOUND && f.tt_score < MATE_BOUND)
+                eval = f.tt_score;
+            f.eval = f.in_check ? NO_EVAL : eval;
 
             if (qs) {
                 f.best = -INF;
@@ -498,7 +732,7 @@ FN void search_run(TB, NC, NetW W, GM, u32 budget, int lane, int lanes) {
                 continue;
             }
 
-            f.improving = (ply >= 2 && !f.in_check && g.f[ply - 2].eval != NO_EVAL && eval > g.f[ply - 2].eval) ? 1 : 0;
+            f.improving = (ply >= 2 && !f.in_check && g.f[ply - 2].eval != NO_EVAL && f.eval > g.f[ply - 2].eval) ? 1 : 0;
             if (!f.pv && !f.in_check && ply > 0) {
                 // Reverse futility pruning.
                 if (!NO_RFP && f.depth <= 2 && eval - 118 * (f.depth - f.improving) >= beta && eval < MATE_BOUND && eval > -MATE_BOUND) {
@@ -509,21 +743,21 @@ FN void search_run(TB, NC, NetW W, GM, u32 budget, int lane, int lanes) {
                 if (!NO_NMP && f.depth >= 2 && eval >= beta && f.raw_eval >= beta && has_non_pawn_material(p, p.stm) &&
                     g.f[ply - 1].cur_move != MOVE_NULL) {
                     int r = 4 + f.depth * 100 / 269 + ((eval - beta) / 223 < 3 ? (eval - beta) / 223 : 3);
-                    null_child(T, g, ply, p, lane, lanes);
+                    null_child(T, g, ply, p);
                     f.cur_move = MOVE_NULL;
                     f.state = S_AFTER_NULL;
                     push_child(g, ply, f.depth - r, -beta, -beta + 1, 0);
                     continue;
                 }
             }
-            state = S_AFTER_NULL;  // fall through to move generation (no null search)
-            f.ret = INF;           // as if a null search had failed low (-ret < beta)
+            state = S_AFTER_NULL;
+            f.ret = INF;  // as if a null search had failed low (-ret < beta)
         }
 
         if (state == S_AFTER_NULL) {
             if (-f.ret >= f.beta) {
-                int s = -f.ret;
-                ret(g, s >= MATE_BOUND ? f.beta : s);
+                int sc = -f.ret;
+                ret(g, sc >= MATE_BOUND ? f.beta : sc);
                 continue;
             }
             Position p = g.pos[ply];
@@ -581,7 +815,7 @@ FN void search_run(TB, NC, NetW W, GM, u32 budget, int lane, int lanes) {
                 }
             }
             Position c;
-            make_child(T, N, W, g, ply, p, m, c, lane, lanes);
+            make_child(T, N, g, ply, p, m, c);
             bool gives_check = in_check(c);
             int ext = (gives_check && ply < MAX_PLY / 2) ? 1 : 0;
             int new_depth = depth - 1 + ext;
@@ -612,8 +846,7 @@ FN void search_run(TB, NC, NetW W, GM, u32 budget, int lane, int lanes) {
 
         if (state == S_AFTER_CHILD) {
             int score = -f.ret;
-            // Re-searches: a reduced move that beats alpha at full depth, then
-            // (in PV nodes) a null-window score inside the window with it.
+            // Re-searches reuse the child's board and accumulators.
             if (f.ckind == C_RED && score > f.alpha && f.red_depth < f.new_depth) {
                 f.ckind = C_NW;
                 f.state = S_AFTER_CHILD;
@@ -684,7 +917,7 @@ FN void search_run(TB, NC, NetW W, GM, u32 budget, int lane, int lanes) {
             }
             f.searched++;
             Position c;
-            make_child(T, N, W, g, ply, p, m, c, lane, lanes);
+            make_child(T, N, g, ply, p, m, c);
             f.cur_move = m;
             f.state = S_Q_AFTER;
             push_child(g, ply, f.depth > 0 ? 0 : f.depth - 1, -f.beta, -f.alpha, f.pv);
@@ -709,5 +942,14 @@ FN void search_run(TB, NC, NetW W, GM, u32 budget, int lane, int lanes) {
             f.state = S_Q_MOVES;
             continue;
         }
+    }
+    return g.s.nodes - start;
+}
+
+// A whole search on one thread (the CPU): scalar steps and network requests in turn.
+FN void search_run_sync(TB, NC, NetW W, GM) {
+    while (!g.s.done) {
+        nn_exec(N, W, g, 0, 1);
+        search_step(T, N, g, 1u << 30);
     }
 }

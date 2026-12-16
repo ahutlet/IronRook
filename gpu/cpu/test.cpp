@@ -190,9 +190,8 @@ static int gen_games(const char *out_path, int games, u32 nodes, u64 seed) {
     auto t0 = std::chrono::steady_clock::now();
     for (int k = 0; k < games; k++) {
         while (d->state != DG_OVER) {
-            u32 before = g->s.nodes;
-            dg_step(T, NET.c, W, *g, *d, cfg, 100000, 0, 1);
-            nodes_total += (u64)(u32)(g->s.nodes - before);
+            nn_exec(NET.c, W, *g, 0, 1);
+            nodes_total += dg_step(T, NET.c, *g, *d, cfg, 1u << 30);
         }
         append_compact(*d, out);
         res[d->result]++;

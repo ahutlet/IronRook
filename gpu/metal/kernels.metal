@@ -61,9 +61,11 @@ kernel void game_sizes_kernel(device uint *out [[buffer(0)]], uint i [[thread_po
     }
 }
 
-// Self-play: one SIMD-group (32 threads) per game, each launch advancing
-// every game by up to `budget` nodes. Finished games wait in DG_OVER until
-// the host has written them out and set them back to DG_NEW.
+// Self-play: one game per thread. Each pass, every thread advances its own
+// game's search until it posts a network request; then the SIMD-group's 32
+// threads work through all of the group's requests together (coalesced
+// rows, 32 lanes each). Each launch spends up to `budget` nodes per game.
+// Finished games wait in DG_OVER until the host has written them out.
 kernel void gen_kernel(constant Tables &T [[buffer(0)]],
                        constant NetConst &N [[buffer(1)]],
                        device const short *ft_w [[buffer(2)]],
@@ -75,15 +77,59 @@ kernel void gen_kernel(constant Tables &T [[buffer(0)]],
                        constant DgConfig &cfg [[buffer(8)]],
                        constant uint &budget [[buffer(9)]],
                        constant uint &count [[buffer(10)]],
-                       uint gid [[threadgroup_position_in_grid]],
+                       uint gid [[thread_position_in_grid]],
                        uint lane [[thread_index_in_simdgroup]]) {
-    if (gid >= count) return;
-    device DataGame &d = dgs[gid];
-    if (d.state == DG_OVER) return;
     NetW W;
     W.ft_w = ft_w;
     W.ft_b = ft_b;
     W.x_w = x_w;
     W.l1_w = l1_w;
-    dg_step(T, N, W, games[gid], d, cfg, budget, (int)lane, 32);
+    uint base = gid - lane;
+    bool valid = gid < count;
+    uint used = 0;
+    for (;;) {
+        if (valid && dgs[gid].state != DG_OVER && used < budget && !games[gid].pending)
+            used += dg_step(T, N, games[gid], dgs[gid], cfg, budget - used) + 1;
+        simdgroup_barrier(mem_flags::mem_device);
+        for (uint k = 0; k < 32; k++) {
+            uint gk = base + k;
+            if (gk < count && games[gk].pending) nn_exec(N, W, games[gk], (int)lane, 32);
+        }
+        simdgroup_barrier(mem_flags::mem_device);
+        bool finished = !valid || dgs[gid].state == DG_OVER || used >= budget;
+        if (simd_all(finished)) break;
+    }
+}
+
+// Exactness check of the search's network path: every position gets its
+// accumulators from requests (refresh) and its score from nn_exec, one game
+// slot per SIMD-group, compared on the host with the CPU's scores.
+kernel void nnexec_eval_kernel(constant Tables &T [[buffer(0)]],
+                               constant NetConst &N [[buffer(1)]],
+                               device const short *ft_w [[buffer(2)]],
+                               device const short *ft_b [[buffer(3)]],
+                               device const char *x_w [[buffer(4)]],
+                               device const char *l1_w [[buffer(5)]],
+                               device const Position *positions [[buffer(6)]],
+                               device Game *games [[buffer(7)]],
+                               device int *out [[buffer(8)]],
+                               constant uint &count [[buffer(9)]],
+                               uint gid [[threadgroup_position_in_grid]],
+                               uint lane [[thread_index_in_simdgroup]]) {
+    NetW W;
+    W.ft_w = ft_w;
+    W.ft_b = ft_b;
+    W.x_w = x_w;
+    W.l1_w = l1_w;
+    device Game &g = games[gid];
+    for (uint i = gid; i < count; i += 64) {
+        Position p = positions[i];
+        g.pos[0] = p;
+        request_both_refresh(T, N, g, 0, p);
+        request_eval(g, 0, p);
+        simdgroup_barrier(mem_flags::mem_device);
+        nn_exec(N, W, g, (int)lane, 32);
+        simdgroup_barrier(mem_flags::mem_device);
+        if (lane == 0) out[i] = g.eval_result;
+    }
 }

@@ -19,7 +19,9 @@
 #define X_PAIR_ROWS 4560
 #define X_HM 10
 #define X_NONE 0xFFFFu
+#ifndef MAX_RECORDS
 #define MAX_RECORDS 256
+#endif
 
 // Network constants (small; constant memory on GPUs).
 struct NetConst {

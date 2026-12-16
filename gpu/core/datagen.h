@@ -25,6 +25,7 @@ struct DgConfig {
 #define DG_MOVE 3    // the next move's search is about to start
 #define DG_SEARCH 4  // the move's search is running
 #define DG_OVER 5    // the game is finished, waiting to be written
+#define DG_PLAUSIBLE 6  // scoring the candidates of a plausible opening move
 
 struct DataGame {
     u64 rng;
@@ -34,6 +35,8 @@ struct DataGame {
     u32 n;
     u32 result;  // white's view: 0 loss, 1 draw, 2 win
     u32 games_done, rejected;
+    u32 pl_k, pl_n;  // plausible-move scoring: next candidate, candidates
+    i32 pl_best;
     Position cur;
     Position start;
     Move moves[DG_MAX_MOVES];
@@ -66,73 +69,62 @@ FN void dg_push_key(GM, u64 key) {
     if (g.hist_n < HIST_KEYS) g.hist_keys[g.hist_n++] = key;
 }
 
-// A random move among the reasonable ones: no material given away (SEE), and
-// the network's score afterwards within the margin of the best. Uses
-// acc[1] as scratch.
-FN Move plausible_move(TB, NC, NetW W, GM, DG, CSTC DgConfig &cfg, THR const Position &p, THR const Move *list, int n, int lane,
-                       int lanes) {
-    int best = -INF;
+// Plausible opening moves: a random move among the reasonable ones (no
+// material given away by SEE, the network's score afterwards within the
+// margin of the best). The candidates are scored one network request at a
+// time (into accumulator slot 1); g.ml[0] / g.ms[0] hold them.
+FN void dg_plausible_begin(TB, GM, DG, THR const Position &p) {
+    Move list[MAX_MOVES];
+    int n = generate(T, p, list, false);
     int k = 0;
-    u16 rows[512];
-    for (int i = 0; i < n; i++) {
-        if (!see_ge(T, p, list[i], 0)) continue;
-        Position c = p;
-        make_move(T, c, list[i]);
-        for (int persp = 0; persp < 2; persp++) acc_refresh(T, N, W, c, persp, g.acc[1][persp], rows, lane, lanes);
-        int b = out_bucket(occ_of(c));
-        i32 z[NN_L1];
-        l1_partial(W, g.acc[1][c.stm], g.acc[1][c.stm ^ 1], b, z, lane, lanes);
-        for (int j = 0; j < NN_L1; j++) z[j] = lanes_sum(z[j]);
-        int e = -nn_tail(N, b, z);
-        g.ml[0][k] = list[i];
-        g.ms[0][k] = e;
-        k++;
-        if (e > best) best = e;
-    }
-    if (k == 0) return list[dg_below(d, (u32)n)];
-    int good = 0;
-    for (int i = 0; i < k; i++)
-        if (g.ms[0][i] >= best - cfg.plausible_margin) good++;
-    int pick = (int)dg_below(d, (u32)good);
-    for (int i = 0; i < k; i++)
-        if (g.ms[0][i] >= best - cfg.plausible_margin && pick-- == 0) return g.ml[0][i];
-    return g.ml[0][0];
+    for (int i = 0; i < n; i++)
+        if (see_ge(T, p, list[i], 0)) g.ml[0][k++] = list[i];
+    d.pl_n = (u32)k;
+    d.pl_k = 0;
+    d.pl_best = -INF;
 }
 
-FN void dg_start_search(TB, NC, NetW W, GM, DG, CSTC DgConfig &cfg, int lane, int lanes) {
+FN void dg_start_search(TB, NC, GM, DG, CSTC DgConfig &cfg) {
     Position p = d.cur;
-    search_start(T, N, W, g, p, d.soft, cfg.hard_nodes, lane, lanes);
+    search_start(T, N, g, p, d.soft, cfg.hard_nodes);
 }
 
-// Advances the game by up to `budget` nodes, or until it is over (DG_OVER).
-FN void dg_step(TB, NC, NetW W, GM, DG, CSTC DgConfig &cfg, u32 budget, int lane, int lanes) {
+FN void dg_play_opening_move(TB, GM, DG, Move m) {
+    Position p = d.cur;
+    dg_push_key(g, p.hash);
+    make_move(T, p, m);
+    d.cur = p;
+    d.opening_done++;
+    d.state = DG_OPENING;
+}
+
+// Advances the game's scalar side until it posts a network request, is over
+// (DG_OVER), or has spent `budget` nodes. Run nn_exec between calls.
+FN u32 dg_step(TB, NC, GM, DG, CSTC DgConfig &cfg, u32 budget) {
     u32 used = 0;
-    while (used < budget && d.state != DG_OVER) {
+    while (used < budget && d.state != DG_OVER && !g.pending) {
         if (d.state == DG_NEW) {
-            {
-                Position p;
-                // The standard start position, built from the tables.
-                for (int i = 0; i < 6; i++) p.pieces[i] = 0;
-                p.colors[0] = p.colors[1] = 0;
-                p.hash = 0;
-                for (int i = 0; i < 64; i++) p.board[i] = NO_PIECE;
-                const int back[8] = {ROOK, KNIGHT, BISHOP, QUEEN, KING, BISHOP, KNIGHT, ROOK};
-                for (int f = 0; f < 8; f++) {
-                    pos_put(T, p, f, make_piece(WHITE, back[f]));
-                    pos_put(T, p, 8 + f, make_piece(WHITE, PAWN));
-                    pos_put(T, p, 48 + f, make_piece(BLACK, PAWN));
-                    pos_put(T, p, 56 + f, make_piece(BLACK, back[f]));
-                }
-                p.stm = WHITE;
-                p.castling = 15;
-                p.hash ^= T.zobrist_castle[15];
-                p.ep = NO_SQ;
-                p.halfmove = 0;
-                p.fullmove = 1;
-                p.pad = 0;
-                update_check_info(T, p);
-                d.cur = p;
+            Position p;
+            for (int i = 0; i < 6; i++) p.pieces[i] = 0;
+            p.colors[0] = p.colors[1] = 0;
+            p.hash = 0;
+            for (int i = 0; i < 64; i++) p.board[i] = NO_PIECE;
+            const int back[8] = {ROOK, KNIGHT, BISHOP, QUEEN, KING, BISHOP, KNIGHT, ROOK};
+            for (int f = 0; f < 8; f++) {
+                pos_put(T, p, f, make_piece(WHITE, back[f]));
+                pos_put(T, p, 8 + f, make_piece(WHITE, PAWN));
+                pos_put(T, p, 48 + f, make_piece(BLACK, PAWN));
+                pos_put(T, p, 56 + f, make_piece(BLACK, back[f]));
             }
+            p.stm = WHITE;
+            p.castling = 15;
+            p.hash ^= T.zobrist_castle[15];
+            p.ep = NO_SQ;
+            p.halfmove = 0;
+            p.fullmove = 1;
+            p.pad = 0;
+            update_check_info(T, p);
+            d.cur = p;
             g.hist_n = 0;
             d.plausible = dg_below(d, 100) < cfg.plausible_pct ? 1 : 0;
             d.opening_plies = cfg.random_plies + dg_below(d, 2) + (d.plausible ? cfg.plausible_extra : 0);
@@ -150,14 +142,17 @@ FN void dg_step(TB, NC, NetW W, GM, DG, CSTC DgConfig &cfg, u32 budget, int lane
                     d.state = DG_NEW;
                     continue;
                 }
-                Move m = (d.plausible && d.opening_done >= cfg.plausible_random_first)
-                             ? plausible_move(T, N, W, g, d, cfg, p, list, n, lane, lanes)
-                             : list[dg_below(d, (u32)n)];
-                dg_push_key(g, p.hash);
-                make_move(T, p, m);
-                d.cur = p;
-                d.opening_done++;
-                used += 64;
+                if (d.plausible && d.opening_done >= cfg.plausible_random_first) {
+                    dg_plausible_begin(T, g, d, p);
+                    if (d.pl_n == 0) {
+                        dg_play_opening_move(T, g, d, list[dg_below(d, (u32)n)]);
+                    } else {
+                        d.state = DG_PLAUSIBLE;
+                    }
+                } else {
+                    dg_play_opening_move(T, g, d, list[dg_below(d, (u32)n)]);
+                }
+                used += 16;
                 continue;
             }
             // Reject openings that are already decided (a search must agree).
@@ -170,14 +165,41 @@ FN void dg_step(TB, NC, NetW W, GM, DG, CSTC DgConfig &cfg, u32 budget, int lane
             clear_game_tables(g);
             u32 j = cfg.soft_nodes * cfg.jitter_pct / 100;
             d.soft = cfg.soft_nodes - j + dg_below(d, 2 * j + 1);
-            dg_start_search(T, N, W, g, d, cfg, lane, lanes);
+            dg_start_search(T, N, g, d, cfg);
             d.state = DG_FIRST;
             continue;
         }
+        if (d.state == DG_PLAUSIBLE) {
+            // The candidate before pl_k has just been scored (if any).
+            if (d.pl_k > 0) {
+                int e = -g.eval_result;
+                g.ms[0][d.pl_k - 1] = e;
+                if (e > d.pl_best) d.pl_best = e;
+            }
+            if (d.pl_k < d.pl_n) {
+                Position c = d.cur;
+                make_move(T, c, g.ml[0][d.pl_k]);
+                request_both_refresh(T, N, g, 1, c);
+                request_eval(g, 1, c);
+                d.pl_k++;
+                used += 16;
+                continue;
+            }
+            int good = 0;
+            for (u32 i = 0; i < d.pl_n; i++)
+                if (g.ms[0][i] >= d.pl_best - cfg.plausible_margin) good++;
+            int pick = (int)dg_below(d, (u32)good);
+            Move m = g.ml[0][0];
+            for (u32 i = 0; i < d.pl_n; i++)
+                if (g.ms[0][i] >= d.pl_best - cfg.plausible_margin && pick-- == 0) {
+                    m = g.ml[0][i];
+                    break;
+                }
+            dg_play_opening_move(T, g, d, m);
+            continue;
+        }
         if (d.state == DG_FIRST || d.state == DG_SEARCH) {
-            u32 before = g.s.nodes;
-            search_run(T, N, W, g, budget - used, lane, lanes);
-            used += g.s.nodes - before + 1;
+            used += search_step(T, N, g, budget - used) + 1;
             if (!g.s.done) continue;
             int score = g.s.best_score;
             if (d.state == DG_FIRST) {
@@ -241,11 +263,12 @@ FN void dg_step(TB, NC, NetW W, GM, DG, CSTC DgConfig &cfg, u32 budget, int lane
                 d.state = DG_OVER;
                 continue;
             }
-            dg_start_search(T, N, W, g, d, cfg, lane, lanes);
+            dg_start_search(T, N, g, d, cfg);
             d.state = DG_SEARCH;
             continue;
         }
     }
+    return used;
 }
 
 #if !defined(__METAL_VERSION__) && !defined(__CUDA_ARCH__)
