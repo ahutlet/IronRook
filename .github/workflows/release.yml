@@ -47,7 +47,9 @@ jobs:
           - { os: ubuntu-latest, target: x86_64-unknown-linux-musl, cpu: x86-64-v3, name: linux-x86-64-avx2, run: true }
           - { os: ubuntu-latest, target: x86_64-unknown-linux-musl, cpu: "x86-64-v4 -C target-feature=+avx512vnni", name: linux-x86-64-avx512, run: false }
           - { os: windows-latest, target: x86_64-pc-windows-msvc, cpu: x86-64-v3, name: windows-x86-64-avx2, run: true }
-          - { os: macos-latest, target: aarch64-apple-darwin, cpu: apple-m1, name: macos-arm64, run: true }
+          # macos-15, not macos-latest: on 2026-12-16 macos-latest (the macOS 26 image) had too few
+          # runners and GitHub cancelled the job unstarted; macos-15 starts at once.
+          - { os: macos-15, target: aarch64-apple-darwin, cpu: apple-m1, name: macos-arm64, run: true }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
