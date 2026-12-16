@@ -57,7 +57,8 @@ kernel void game_sizes_kernel(device uint *out [[buffer(0)]], uint i [[thread_po
         out[0] = sizeof(Game);
         out[1] = sizeof(DataGame);
         out[2] = sizeof(DgConfig);
-        out[3] = sizeof(NetConst);
+        out[3] = sizeof(NetConst) + sizeof(SharedHist) * 0;
+        out[4] = sizeof(SharedHist);
     }
 }
 
@@ -77,8 +78,10 @@ kernel void gen_kernel(constant Tables &T [[buffer(0)]],
                        constant DgConfig &cfg [[buffer(8)]],
                        constant uint &budget [[buffer(9)]],
                        constant uint &count [[buffer(10)]],
+                       device SharedHist *shared [[buffer(11)]],
                        uint gid [[thread_position_in_grid]],
                        uint lane [[thread_index_in_simdgroup]]) {
+    device SharedHist &h = shared[gid / 32];
     NetW W;
     W.ft_w = ft_w;
     W.ft_b = ft_b;
@@ -89,7 +92,7 @@ kernel void gen_kernel(constant Tables &T [[buffer(0)]],
     uint used = 0;
     for (;;) {
         if (valid && dgs[gid].state != DG_OVER && used < budget && !games[gid].pending)
-            used += dg_step(T, N, games[gid], dgs[gid], cfg, budget - used) + 1;
+            used += dg_step(T, N, games[gid], h, dgs[gid], cfg, budget - used) + 1;
         simdgroup_barrier(mem_flags::mem_device);
         for (uint k = 0; k < 32; k++) {
             uint gk = base + k;

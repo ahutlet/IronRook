@@ -288,11 +288,11 @@ static int gpu_gen(Gpu &g, const std::string &net_path, const std::string &out_p
     if (!load_net(net_path, net, err)) return fprintf(stderr, "%s\n", err.c_str()), 1;
     // Layouts must agree between this host and the kernels.
     {
-        std::vector<uint32_t> z(4, 0);
-        id<MTLBuffer> o = g.buffer(z.data(), 16);
+        std::vector<uint32_t> z(5, 0);
+        id<MTLBuffer> o = g.buffer(z.data(), 20);
         g.run(g.pipeline("game_sizes_kernel"), {o}, 1);
         const uint32_t *v = (const uint32_t *)o.contents;
-        if (v[0] != sizeof(Game) || v[1] != sizeof(DataGame) || v[2] != sizeof(DgConfig) || v[3] != sizeof(NetConst))
+        if (v[0] != sizeof(Game) || v[1] != sizeof(DataGame) || v[2] != sizeof(DgConfig) || v[3] != sizeof(NetConst) || v[4] != sizeof(SharedHist))
             return fprintf(stderr, "layout differs: Game %u/%zu DataGame %u/%zu DgConfig %u/%zu NetConst %u/%zu\n", v[0], sizeof(Game), v[1],
                            sizeof(DataGame), v[2], sizeof(DgConfig), v[3], sizeof(NetConst)), 1;
     }
@@ -304,6 +304,9 @@ static int gpu_gen(Gpu &g, const std::string &net_path, const std::string &out_p
     id<MTLBuffer> lw = g.buffer(net.l1_w.data(), net.l1_w.size());
     id<MTLBuffer> gb = g.buffer(nullptr, (size_t)games * sizeof(Game));
     id<MTLBuffer> db = g.buffer(nullptr, (size_t)games * sizeof(DataGame));
+    size_t groups = ((size_t)games + 31) / 32;
+    id<MTLBuffer> hb = g.buffer(nullptr, groups * sizeof(SharedHist));
+    memset(hb.contents, 0, groups * sizeof(SharedHist));
     memset(gb.contents, 0, (size_t)games * sizeof(Game));
     memset(db.contents, 0, (size_t)games * sizeof(DataGame));
     DataGame *dg = (DataGame *)db.contents;
@@ -319,8 +322,8 @@ static int gpu_gen(Gpu &g, const std::string &net_path, const std::string &out_p
     id<MTLComputePipelineState> pl = g.pipeline("gen_kernel");
     FILE *out = fopen(out_path.c_str(), "ab");
     if (!out) return fprintf(stderr, "cannot open %s\n", out_path.c_str()), 1;
-    printf("%d games at once, %u nodes per launch each, %.0f MB of game memory; pipeline: %lu threads per group max\n", games, budget,
-           (double)games * (sizeof(Game) + sizeof(DataGame)) / 1e6, (unsigned long)pl.maxTotalThreadsPerThreadgroup);
+    printf("%d games at once, %u nodes per launch each, %.0f MB of game memory (+%.0f MB shared histories)\n", games, budget,
+           (double)games * (sizeof(Game) + sizeof(DataGame)) / 1e6, (double)groups * sizeof(SharedHist) / 1e6);
     auto t0 = std::chrono::steady_clock::now();
     long done = 0, positions = 0, launches = 0;
     double gpu_s = 0, last_report = 0;
@@ -329,8 +332,8 @@ static int gpu_gen(Gpu &g, const std::string &net_path, const std::string &out_p
         id<MTLCommandBuffer> cmd = [g.queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
         [enc setComputePipelineState:pl];
-        id<MTLBuffer> bufs[] = {g.tables, nc, fw, fb, xw, lw, gb, db, cb, bb, kb};
-        for (int i = 0; i < 11; i++) [enc setBuffer:bufs[i] offset:0 atIndex:i];
+        id<MTLBuffer> bufs[] = {g.tables, nc, fw, fb, xw, lw, gb, db, cb, bb, kb, hb};
+        for (int i = 0; i < 12; i++) [enc setBuffer:bufs[i] offset:0 atIndex:i];
         [enc dispatchThreads:MTLSizeMake((games + 31) / 32 * 32, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
         [enc endEncoding];
         auto l0 = std::chrono::steady_clock::now();

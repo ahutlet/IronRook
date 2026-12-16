@@ -44,6 +44,16 @@
 #ifndef NO_TTEVAL
 #define NO_TTEVAL 0
 #endif
+#ifndef NO_SE
+#define NO_SE 0
+#endif
+// Razoring and ProbCut measured no gain here (-60 / -63 alone vs -57 without both, 400 games each): off.
+#ifndef NO_RAZOR
+#define NO_RAZOR 1
+#endif
+#ifndef NO_PROBCUT
+#define NO_PROBCUT 1
+#endif
 #define INF 32000
 #define MATE 31000
 #define MATE_BOUND 30000
@@ -53,6 +63,12 @@
 #endif
 #define TT_SIZE (1 << TT_BITS)
 #define HIST_KEYS 640
+#define CORR_SIZE 16384
+#define CORR_GRAIN 256
+#define CORR_MAX (CORR_GRAIN * 96)
+#define PIECE_SQ 768
+#define NO_KEY 0xFFFFu
+#define HIST_MAX 16384
 
 #define B_UPPER 1
 #define B_LOWER 2
@@ -77,6 +93,14 @@ struct TTEntry {
 #define S_Q_AFTER 6
 #define S_EVAL 7      // main search: the network's score has arrived
 #define S_Q_EVAL 8    // quiescence: the network's score has arrived
+#define S_AFTER_SE 9  // the singular-extension check of the hash move is back
+#define S_MAKE 10     // play the current move (f.cur_move, extension f.se_ext)
+#define S_AFTER_RAZOR 11  // razoring's quiescence check is back
+#define S_NMP 12          // null-move pruning, if it applies
+#define S_PC_MOVES 13     // ProbCut: the next capture
+#define S_PC_AFTER_Q 14   // ProbCut: its quiescence search is back
+#define S_PC_AFTER_N 15   // ProbCut: its reduced search is back
+#define S_GEN 16          // generate and order the moves
 // How the current child is being searched.
 #define C_RED 0   // reduced, null window
 #define C_NW 1    // full depth, null window
@@ -85,10 +109,24 @@ struct TTEntry {
 struct Frame {
     i32 alpha, beta, depth, eval, raw_eval, best, orig_alpha, ret, new_depth, red_depth, tt_score;
     u8 tt_bound, tt_depth, tt_pad0, tt_pad1;
-    u16 best_move, tt_move, cur_move, n_moves, idx, searched, quiets_n, pad;
-    u8 state, pv, in_check, ckind, skip_quiets, improving, pad1, pad2;
+    u16 best_move, tt_move, cur_move, n_moves, idx, searched, quiets_n, excl;  // excl: the move a singular check leaves out
+    i32 se_beta, se_ext, red;  // red: the reduction of the current move's first search
+    i32 pc_beta;
+    u8 state, pv, in_check, ckind, skip_quiets, improving, caps_n, cut;  // cut: a cutoff is expected here
+    i32 static_eval;  // the corrected network score (NO_EVAL in check)
     u16 quiets[48];
+    u16 caps[16];
 };
+
+// Tables shared by the games of a SIMD-group on GPUs (one set on the CPU):
+// continuation history (one table for the moves 1, 2 and 4 plies back, as
+// the engine) and the pawn and non-pawn correction histories.
+struct SharedHist {
+    i16 cont[PIECE_SQ * PIECE_SQ];
+    i16 corr_pawn[2 * CORR_SIZE];
+    i16 corr_np[4 * CORR_SIZE];
+};
+#define SH DEV SharedHist &h
 
 struct SearchState {
     u32 nodes, soft, hard;
@@ -127,7 +165,10 @@ struct Game {
     Move ml[MAX_PLY][MAX_MOVES];
     i32 ms[MAX_PLY][MAX_MOVES];
     Move killers[MAX_PLY + 1][2];
-    i16 history[2][4096];
+    i16 hist[2][2][2][4096];  // [stm][from attacked][to attacked][from * 64 + to]
+    i16 capt[12][64][6];       // [piece][to][captured type]
+    u16 cont_key[MAX_PLY + 1];  // piece * 64 + to of the move into each ply
+    u64 threat_bb[MAX_PLY + 1]; // squares the side not to move attacks
     TTEntry tt[TT_SIZE];
     i16 acc[MAX_PLY + 1][2][NN_H];
 };
@@ -206,11 +247,118 @@ FN void tt_store(GM, u64 key, int depth, int bound, Move m, int score, int eval,
 }
 
 // ---- history ----
-FN void hist_add(DEV i16 &h, int bonus) {
+FN void gravity(DEV i16 &h, int bonus) {
     int v = h;
     int a = bonus < 0 ? -bonus : bonus;
-    v += bonus - v * a / 16384;
-    h = (i16)(v > 16000 ? 16000 : v < -16000 ? -16000 : v);
+    v += bonus - v * a / HIST_MAX;
+    h = (i16)(v > 32767 ? 32767 : v < -32767 ? -32767 : v);
+}
+FN int stat_bonus(int depth) { int b = 179 * depth - 119; return b < 0 ? 0 : b > 1533 ? 1533 : b; }
+FN int stat_malus(int depth) { int b = 170 * depth - 73; return b < 0 ? 0 : b > 1957 ? 1957 : b; }
+
+// Every square the side not to move attacks.
+FN u64 attacked_by_them(TB, THR const Position &p) {
+    int them = p.stm ^ 1;
+    u64 occ = occ_of(p), a = 0, b;
+    b = pieces_of(p, them, PAWN);
+    while (b) a |= T.pawn[them][pop_lsb(b)];
+    b = pieces_of(p, them, KNIGHT);
+    while (b) a |= T.knight[pop_lsb(b)];
+    b = pieces_of(p, them, BISHOP) | pieces_of(p, them, QUEEN);
+    while (b) a |= bishop_attacks(T, pop_lsb(b), occ);
+    b = pieces_of(p, them, ROOK) | pieces_of(p, them, QUEEN);
+    while (b) a |= rook_attacks(T, pop_lsb(b), occ);
+    a |= T.king[king_sq(p, them)];
+    return a;
+}
+
+FN int piece_key(THR const Position &p, Move m) { return (int)p.board[m_from(m)] * 64 + m_to(m); }
+
+// The engine's quiet-move score: threat-aware history plus the continuation
+// histories of the moves 1, 2 and 4 plies back.
+FN int quiet_score(GM, SH, int ply, THR const Position &p, Move m) {
+    u64 tb = g.threat_bb[ply];
+    int fi = (int)((tb >> m_from(m)) & 1), ti = (int)((tb >> m_to(m)) & 1);
+    int s = g.hist[p.stm][fi][ti][m & 4095];
+    int key = piece_key(p, m);
+    if (g.cont_key[ply] != NO_KEY) s += h.cont[(int)g.cont_key[ply] * PIECE_SQ + key];
+    if (ply >= 1 && g.cont_key[ply - 1] != NO_KEY) s += h.cont[(int)g.cont_key[ply - 1] * PIECE_SQ + key];
+    if (ply >= 3 && g.cont_key[ply - 3] != NO_KEY) s += h.cont[(int)g.cont_key[ply - 3] * PIECE_SQ + key];
+    return s;
+}
+
+FN void update_quiet(GM, SH, int ply, THR const Position &p, Move m, int bonus) {
+    u64 tb = g.threat_bb[ply];
+    int fi = (int)((tb >> m_from(m)) & 1), ti = (int)((tb >> m_to(m)) & 1);
+    gravity(g.hist[p.stm][fi][ti][m & 4095], bonus);
+    // Each continuation table moves toward the bonus by how far their sum is
+    // from saturation (the engine's ContSum).
+    int key = piece_key(p, m);
+    int idx[3], b[3], n = 0, sum = 0;
+    if (g.cont_key[ply] != NO_KEY) idx[n] = (int)g.cont_key[ply] * PIECE_SQ + key, b[n++] = bonus;
+    if (ply >= 1 && g.cont_key[ply - 1] != NO_KEY) idx[n] = (int)g.cont_key[ply - 1] * PIECE_SQ + key, b[n++] = bonus;
+    if (ply >= 3 && g.cont_key[ply - 3] != NO_KEY) idx[n] = (int)g.cont_key[ply - 3] * PIECE_SQ + key, b[n++] = bonus / 2;
+    for (int i = 0; i < n; i++) sum += h.cont[idx[i]];
+    for (int i = 0; i < n; i++) {
+        int a = b[i] < 0 ? -b[i] : b[i];
+        int x = h.cont[idx[i]] + b[i] - sum * a / HIST_MAX;
+        h.cont[idx[i]] = (i16)(x > 32767 ? 32767 : x < -32767 ? -32767 : x);
+    }
+}
+
+FN void update_capture(GM, THR const Position &p, Move m, int bonus) {
+    if (!m_capture(m)) return;
+    int v = m_flag(m) == F_EP ? PAWN : piece_type(p.board[m_to(m)]);
+    gravity(g.capt[p.board[m_from(m)]][m_to(m)][v], bonus);
+}
+
+// Threats against the mover's pieces: escaping a cheaper attacker is good,
+// stepping into one is bad (the engine's ThreatOrdering).
+FN int threat_bonus(TB, THR const Position &p, Move m) {
+    int pt = piece_type(p.board[m_from(m)]);
+    if (pt != QUEEN && pt != ROOK && pt != KNIGHT && pt != BISHOP) return 0;
+    int them = p.stm ^ 1;
+    u64 occ = occ_of(p), by_pawns = 0, b;
+    b = pieces_of(p, them, PAWN);
+    while (b) by_pawns |= T.pawn[them][pop_lsb(b)];
+    u64 danger = by_pawns;
+    int value = 6000;
+    if (pt == ROOK || pt == QUEEN) {
+        u64 by_minors = by_pawns;
+        b = pieces_of(p, them, KNIGHT);
+        while (b) by_minors |= T.knight[pop_lsb(b)];
+        b = pieces_of(p, them, BISHOP);
+        while (b) by_minors |= bishop_attacks(T, pop_lsb(b), occ);
+        danger = by_minors;
+        value = 8000;
+        if (pt == QUEEN) {
+            b = pieces_of(p, them, ROOK);
+            while (b) danger |= rook_attacks(T, pop_lsb(b), occ);
+            value = 12000;
+        }
+    }
+    bool fa = (danger & bit(m_from(m))) != 0, ta = (danger & bit(m_to(m))) != 0;
+    return fa && !ta ? value : !fa && ta ? -value : 0;
+}
+
+// ---- correction history (pawn and non-pawn, as the engine) ----
+FN int correction(SH, THR const Position &p) {
+    int pawn = h.corr_pawn[p.stm * CORR_SIZE + (int)(p.pawn_hash & (CORR_SIZE - 1))];
+    int np = (h.corr_np[(p.stm * 2 + WHITE) * CORR_SIZE + (int)(p.np_hash[WHITE] & (CORR_SIZE - 1))] +
+              h.corr_np[(p.stm * 2 + BLACK) * CORR_SIZE + (int)(p.np_hash[BLACK] & (CORR_SIZE - 1))]) / 2;
+    return (124 * pawn + 154 * np) / (256 * CORR_GRAIN);
+}
+
+FN void corr_blend(DEV i16 &c, int diff, int w) {
+    int v = ((int)c * (256 - w) + diff * CORR_GRAIN * w) / 256;
+    c = (i16)(v > CORR_MAX ? CORR_MAX : v < -CORR_MAX ? -CORR_MAX : v);
+}
+
+FN void update_correction(SH, THR const Position &p, int diff, int depth) {
+    int w = depth + 1 < 14 ? depth + 1 : 14;
+    corr_blend(h.corr_pawn[p.stm * CORR_SIZE + (int)(p.pawn_hash & (CORR_SIZE - 1))], diff, w);
+    corr_blend(h.corr_np[(p.stm * 2 + WHITE) * CORR_SIZE + (int)(p.np_hash[WHITE] & (CORR_SIZE - 1))], diff, w);
+    corr_blend(h.corr_np[(p.stm * 2 + BLACK) * CORR_SIZE + (int)(p.np_hash[BLACK] & (CORR_SIZE - 1))], diff, w);
 }
 
 // ---- network requests ----
@@ -284,6 +432,7 @@ FN void make_child(TB, NC, GM, int ply, THR const Position &p, Move m, THR Posit
         o.dst = (u8)(ply + 1);
     }
     g.pos[ply + 1] = c;
+    g.cont_key[ply + 1] = (u16)piece_key(p, m);
     g.pending = 1;
 }
 
@@ -297,6 +446,7 @@ FN void null_child(TB, GM, int ply, THR const Position &p) {
         g.ops[persp].dst = (u8)(ply + 1);
     }
     g.pos[ply + 1] = c;
+    g.cont_key[ply + 1] = (u16)NO_KEY;
     g.pending = 1;
 }
 
@@ -459,10 +609,11 @@ FN void nn_exec(NC, NetW W, GM, int lane, int lanes) {
     g.pending = 0;
 }
 
-// The network's score as the search uses it: faded towards a draw as the
-// fifty-move counter runs, kept clear of mate scores.
-FN int search_eval(int raw, int halfmove) {
-    int e = raw * (200 - halfmove) / 200;
+// The network's score as the search uses it: corrected, faded towards a
+// draw as the fifty-move counter runs, kept clear of mate scores.
+FN int corrected_eval(SH, THR const Position &p, int raw) {
+    int hm = p.halfmove < 100 ? (int)p.halfmove : 100;
+    int e = (raw + correction(h, p)) * (200 - hm) / 200;
     return e > MATE_BOUND - 1 ? MATE_BOUND - 1 : e < -MATE_BOUND + 1 ? -MATE_BOUND + 1 : e;
 }
 
@@ -496,7 +647,11 @@ FN int captured_type(THR const Position &p, Move m) {
     return p.board[m_to(m)] == NO_PIECE ? -1 : piece_type(p.board[m_to(m)]);
 }
 
-FN void order_moves(TB, GM, int ply, THR const Position &p, THR const Move *list, int n, Move tt_move, bool qs) {
+// Move ordering as the engine's: the hash move, good captures (SEE) by
+// victim and capture history, killers, quiets by history and threats, bad
+// captures, under-promotions last. Quiescence orders by victim, then attacker.
+FN void order_moves(TB, GM, SH, int ply, THR const Position &p, THR const Move *list, int n, Move tt_move, bool qs) {
+    if (!qs) g.threat_bb[ply] = attacked_by_them(T, p);
     for (int i = 0; i < n; i++) {
         Move m = list[i];
         int s;
@@ -504,15 +659,24 @@ FN void order_moves(TB, GM, int ply, THR const Position &p, THR const Move *list
             s = ORD_TT;
         } else if (m_noisy(m)) {
             int v = captured_type(p, m);
-            int val = (v < 0 ? 0 : see_value(v)) + (m_promo(m) ? see_value(m_promo_piece(m)) : 0);
-            bool good = qs || see_ge(T, p, m, 0);
-            s = (good ? ORD_GOOD : -ORD_GOOD) + val * 16 - piece_type(p.board[m_from(m)]);
+            int victim = v < 0 ? 0 : see_value(v);
+            if (qs) {
+                s = 16 * victim - piece_type(p.board[m_from(m)]) + (m_promo(m) ? 8000 : 0);
+            } else if (m_promo(m) && m_promo_piece(m) != QUEEN) {
+                s = -200000000;
+            } else {
+                int promo = m_promo(m) ? 800 : 0;
+                int cap = m_capture(m) ? g.capt[p.board[m_from(m)]][m_to(m)][v] : 0;
+                s = (see_ge(T, p, m, 0) ? 100000000 : -100000000) + 16 * (victim + promo) + cap / 16;
+            }
+        } else if (qs) {
+            s = -100000;
         } else if (m == g.killers[ply][0]) {
-            s = ORD_KILLER;
+            s = 90000000;
         } else if (m == g.killers[ply][1]) {
-            s = ORD_KILLER - 1;
+            s = 89000000;
         } else {
-            s = g.history[p.stm][m & 4095];
+            s = quiet_score(g, h, ply, p, m) + threat_bonus(T, p, m);
         }
         g.ml[ply][i] = m;
         g.ms[ply][i] = s;
@@ -537,8 +701,9 @@ FN Move pick_next(GM, int ply) {
 }
 
 // ---- the search driver ----
-FN void push_child(GM, int ply, int depth, int alpha, int beta, int pv) {
+FN void push_child(GM, int ply, int depth, int alpha, int beta, int pv, int cut) {
     DEV Frame &c = g.f[ply + 1];
+    c.cut = (u8)cut;
     c.alpha = alpha;
     c.beta = beta;
     c.depth = depth;
@@ -546,7 +711,40 @@ FN void push_child(GM, int ply, int depth, int alpha, int beta, int pv) {
     c.state = depth <= 0 ? S_Q_ENTER : S_ENTER;
     c.skip_quiets = 0;
     c.cur_move = MOVE_NULL;
+    c.excl = MOVE_NULL;
     g.ply = ply + 1;
+}
+
+// Razoring's check: a quiescence search of the same node one frame down
+// (same side to move); its score comes back unnegated.
+FN void push_same_qs(GM, int ply, int alpha, int beta) {
+    g.pos[ply + 1] = g.pos[ply];
+    for (int persp = 0; persp < 2; persp++) {
+        g.ops[persp].kind = OP_COPY;
+        g.ops[persp].persp = (u8)persp;
+        g.ops[persp].src = (u8)ply;
+        g.ops[persp].dst = (u8)(ply + 1);
+    }
+    g.pending = 1;
+    g.cont_key[ply + 1] = g.cont_key[ply];
+    push_child(g, ply, 0, alpha, beta, 0, 0);
+}
+
+// The singular check: the same node one frame down (same side to move, its
+// accumulators copied), with `excl` left out, no hash cutoffs or stores; its
+// score comes back to S_AFTER_SE unnegated.
+FN void push_singular(GM, int ply, int depth, int alpha, int beta, Move excl) {
+    g.pos[ply + 1] = g.pos[ply];
+    for (int persp = 0; persp < 2; persp++) {
+        g.ops[persp].kind = OP_COPY;
+        g.ops[persp].persp = (u8)persp;
+        g.ops[persp].src = (u8)ply;
+        g.ops[persp].dst = (u8)(ply + 1);
+    }
+    g.pending = 1;
+    g.cont_key[ply + 1] = g.cont_key[ply];
+    push_child(g, ply, depth, alpha, beta, 0, g.f[ply].cut);
+    g.f[ply + 1].excl = excl;
 }
 
 FN void start_root(GM, int depth, int alpha, int beta) {
@@ -558,6 +756,8 @@ FN void start_root(GM, int depth, int alpha, int beta) {
     r.state = S_ENTER;
     r.skip_quiets = 0;
     r.cur_move = MOVE_NULL;
+    r.excl = MOVE_NULL;
+    r.cut = 0;
     g.ply = 0;
     g.s.depth = depth;
     g.s.asp_alpha = alpha;
@@ -613,6 +813,7 @@ FN void search_start(TB, NC, GM, THR const Position &root, u32 soft, u32 hard) {
     g.s.best_score = 0;
     g.s.asp_delta = 16;
     for (int i = 0; i <= MAX_PLY; i++) g.killers[i][0] = g.killers[i][1] = MOVE_NULL;
+    g.cont_key[0] = (u16)NO_KEY;
     start_root(g, 1, -INF, INF);
 }
 
@@ -624,12 +825,17 @@ FN void clear_game_tables(GM) {
         g.tt[i].depth = 0;
     }
     for (int c = 0; c < 2; c++)
-        for (int i = 0; i < 4096; i++) g.history[c][i] = 0;
+        for (int a = 0; a < 2; a++)
+            for (int b = 0; b < 2; b++)
+                for (int i = 0; i < 4096; i++) g.hist[c][a][b][i] = 0;
+    for (int pc = 0; pc < 12; pc++)
+        for (int sq = 0; sq < 64; sq++)
+            for (int v = 0; v < 6; v++) g.capt[pc][sq][v] = 0;
 }
 
 // Runs the search's scalar side until it posts a network request, is done,
 // or has spent `budget` more nodes. Returns the nodes spent.
-FN u32 search_step(TB, NC, GM, u32 budget) {
+FN u32 search_step(TB, NC, GM, SH, u32 budget) {
     u32 start = g.s.nodes;
     while (!g.s.done && !g.pending && g.s.nodes - start < budget) {
         int ply = g.ply;
@@ -671,10 +877,15 @@ FN u32 search_step(TB, NC, GM, u32 budget) {
             int tts = hit ? score_from_tt(e.score, ply) : 0;
             f.tt_move = hit ? e.move : MOVE_NULL;
             f.tt_bound = hit ? e.bound : 0;
+            f.tt_depth = hit ? e.depth : 0;
             f.tt_score = tts;
             int dep = qs ? 0 : f.depth;
-            if (!NO_TTCUT && hit && !f.pv && (int)e.depth >= dep &&
+            if (!NO_TTCUT && hit && !f.pv && f.excl == MOVE_NULL && (int)e.depth >= dep &&
                 (e.bound == B_EXACT || (e.bound == B_LOWER && tts >= beta) || (e.bound == B_UPPER && tts <= alpha))) {
+                if (!qs && tts >= beta && e.move != MOVE_NULL && !m_noisy(e.move)) {
+                    g.threat_bb[ply] = attacked_by_them(T, p);
+                    update_quiet(g, h, ply, p, e.move, stat_bonus(f.depth) * 96 / 128);
+                }
                 ret(g, tts);
                 continue;
             }
@@ -692,14 +903,15 @@ FN u32 search_step(TB, NC, GM, u32 budget) {
             f.state = (u8)state;
             // (the score is known: carry on below without waiting)
         } else if (state == S_EVAL || state == S_Q_EVAL) {
-            f.raw_eval = search_eval(g.eval_result, g.pos[ply].halfmove);
+            f.raw_eval = g.eval_result;
         }
 
         if (state == S_EVAL || state == S_Q_EVAL) {
             Position p = g.pos[ply];
             bool qs = state == S_Q_EVAL;
             int alpha = f.alpha, beta = f.beta;
-            int eval = f.raw_eval;
+            f.static_eval = f.in_check ? NO_EVAL : corrected_eval(h, p, f.raw_eval);
+            int eval = f.static_eval;
             if (!NO_TTEVAL && !f.in_check && f.tt_bound &&
                 ((f.tt_bound == B_LOWER && f.tt_score > eval) || (f.tt_bound == B_UPPER && f.tt_score < eval) || f.tt_bound == B_EXACT) &&
                 f.tt_score > -MATE_BOUND && f.tt_score < MATE_BOUND)
@@ -722,7 +934,7 @@ FN u32 search_step(TB, NC, GM, u32 budget) {
                     ret(g, -MATE + ply);
                     continue;
                 }
-                order_moves(T, g, ply, p, list, n, f.tt_move, true);
+                order_moves(T, g, h, ply, p, list, n, f.tt_move, true);
                 f.n_moves = (u16)n;
                 f.idx = 0;
                 f.searched = 0;
@@ -732,21 +944,43 @@ FN u32 search_step(TB, NC, GM, u32 budget) {
                 continue;
             }
 
-            f.improving = (ply >= 2 && !f.in_check && g.f[ply - 2].eval != NO_EVAL && f.eval > g.f[ply - 2].eval) ? 1 : 0;
+            f.improving = (ply >= 2 && !f.in_check && g.f[ply - 2].static_eval != NO_EVAL && f.static_eval > g.f[ply - 2].static_eval) ? 1 : 0;
             if (!f.pv && !f.in_check && ply > 0) {
                 // Reverse futility pruning.
                 if (!NO_RFP && f.depth <= 2 && eval - 118 * (f.depth - f.improving) >= beta && eval < MATE_BOUND && eval > -MATE_BOUND) {
                     ret(g, (eval + beta) / 2);
                     continue;
                 }
+                // Razoring: hopelessly below alpha at low depth, so let quiescence decide.
+                if (!NO_RAZOR && f.excl == MOVE_NULL && f.depth <= 4 && eval + 400 + 300 * f.depth * f.depth <= alpha) {
+                    f.state = S_AFTER_RAZOR;
+                    push_same_qs(g, ply, alpha, alpha + 1);
+                    continue;
+                }
+            }
+            state = S_NMP;
+        }
+
+        if (state == S_AFTER_RAZOR) {
+            if (f.ret <= f.alpha) {
+                ret(g, f.ret);
+                continue;
+            }
+            state = S_NMP;
+        }
+
+        if (state == S_NMP) {
+            Position p = g.pos[ply];
+            int beta = f.beta, eval = f.eval;
+            if (!f.pv && !f.in_check && ply > 0) {
                 // Null move.
-                if (!NO_NMP && f.depth >= 2 && eval >= beta && f.raw_eval >= beta && has_non_pawn_material(p, p.stm) &&
+                if (!NO_NMP && f.excl == MOVE_NULL && f.depth >= 2 && eval >= beta && f.static_eval >= beta && has_non_pawn_material(p, p.stm) &&
                     g.f[ply - 1].cur_move != MOVE_NULL) {
                     int r = 4 + f.depth * 100 / 269 + ((eval - beta) / 223 < 3 ? (eval - beta) / 223 : 3);
                     null_child(T, g, ply, p);
                     f.cur_move = MOVE_NULL;
                     f.state = S_AFTER_NULL;
-                    push_child(g, ply, f.depth - r, -beta, -beta + 1, 0);
+                    push_child(g, ply, f.depth - r, -beta, -beta + 1, 0, !f.cut);
                     continue;
                 }
             }
@@ -760,20 +994,79 @@ FN u32 search_step(TB, NC, GM, u32 budget) {
                 ret(g, sc >= MATE_BOUND ? f.beta : sc);
                 continue;
             }
+            // ProbCut: a capture that beats beta by a margin in a shallow
+            // search almost certainly beats beta at full depth.
+            f.pc_beta = f.beta + 200;
+            if (!NO_PROBCUT && !f.pv && !f.in_check && ply > 0 && f.excl == MOVE_NULL && f.depth >= 5 && f.beta < MATE_BOUND &&
+                f.beta > -MATE_BOUND && !(f.tt_bound && (int)f.tt_depth >= f.depth - 3 && f.tt_score < f.pc_beta)) {
+                Position p = g.pos[ply];
+                Move list[MAX_MOVES];
+                int n = generate(T, p, list, true);
+                order_moves(T, g, h, ply, p, list, n, MOVE_NULL, true);
+                f.n_moves = (u16)n;
+                f.idx = 0;
+                f.state = S_PC_MOVES;
+                continue;
+            }
+            state = S_GEN;
+        }
+
+        if (state == S_PC_MOVES) {
+            Move m = pick_next(g, ply);
+            if (m == MOVE_NULL) {
+                state = S_GEN;
+            } else {
+                Position p = g.pos[ply];
+                if ((m_promo(m) && m_promo_piece(m) != QUEEN) || !see_ge(T, p, m, f.pc_beta - f.static_eval)) continue;
+                Position c;
+                make_child(T, N, g, ply, p, m, c);
+                f.cur_move = m;
+                f.state = S_PC_AFTER_Q;
+                push_child(g, ply, 0, -f.pc_beta, -f.pc_beta + 1, 0, 0);
+                continue;
+            }
+        }
+
+        if (state == S_PC_AFTER_Q) {
+            if (-f.ret >= f.pc_beta) {
+                f.state = S_PC_AFTER_N;
+                push_child(g, ply, f.depth - 4, -f.pc_beta, -f.pc_beta + 1, 0, !f.cut);
+            } else {
+                f.state = S_PC_MOVES;
+            }
+            continue;
+        }
+
+        if (state == S_PC_AFTER_N) {
+            int v = -f.ret;
+            if (v >= f.pc_beta) {
+                tt_store(g, g.pos[ply].hash, f.depth - 3, B_LOWER, f.cur_move, v, f.raw_eval, ply);
+                ret(g, v);
+                continue;
+            }
+            f.state = S_PC_MOVES;
+            continue;
+        }
+
+        if (state == S_GEN) {
             Position p = g.pos[ply];
             // Internal iterative reduction: no stored move to start from.
-            if (f.depth >= 6 && f.tt_move == MOVE_NULL) f.depth--;
+            if (f.depth >= 6 && f.tt_move == MOVE_NULL && f.excl == MOVE_NULL) {
+                f.depth--;
+                if (f.cut && f.depth >= 7) f.depth--;
+            }
             Move list[MAX_MOVES];
             int n = generate(T, p, list, false);
             if (n == 0) {
                 ret(g, f.in_check ? -MATE + ply : 0);
                 continue;
             }
-            order_moves(T, g, ply, p, list, n, f.tt_move, false);
+            order_moves(T, g, h, ply, p, list, n, f.tt_move, false);
             f.n_moves = (u16)n;
             f.idx = 0;
             f.searched = 0;
             f.quiets_n = 0;
+            f.caps_n = 0;
             f.best = -INF;
             f.best_move = MOVE_NULL;
             f.orig_alpha = f.alpha;
@@ -787,10 +1080,14 @@ FN u32 search_step(TB, NC, GM, u32 budget) {
             if (m == MOVE_NULL) {
                 Position p = g.pos[ply];
                 int bound = f.best >= f.beta ? B_LOWER : (f.pv && f.best_move != MOVE_NULL) ? B_EXACT : B_UPPER;
-                tt_store(g, p.hash, f.depth, bound, f.best_move, f.best, f.raw_eval, ply);
+                if (f.excl == MOVE_NULL) tt_store(g, p.hash, f.depth, bound, f.best_move, f.best, f.raw_eval, ply);
+                if (f.excl == MOVE_NULL && !f.in_check && (f.best_move == MOVE_NULL || !m_noisy(f.best_move)) && f.best < MATE_BOUND && f.best > -MATE_BOUND &&
+                    !(bound == B_UPPER && f.best >= f.static_eval))
+                    update_correction(h, p, f.best - f.static_eval, f.depth);
                 ret(g, f.best);
                 continue;
             }
+            if (m == f.excl) continue;
             Position p = g.pos[ply];
             bool quiet = !m_noisy(m);
             int depth = f.depth;
@@ -799,10 +1096,10 @@ FN u32 search_step(TB, NC, GM, u32 budget) {
                     int sr = f.searched < 63 ? f.searched : 63;
                     int pd = depth - (int)T.lmr[depth < 63 ? depth : 63][sr < 1 ? 1 : sr] / 16;
                     if (pd < 0) pd = 0;
-                    int hist = g.history[p.stm][m & 4095];
+                    int hist = quiet_score(g, h, ply, p, m);
                     if (!f.skip_quiets && depth <= 8 &&
                         ((int)f.searched >= (4 + depth * depth) / (2 - f.improving) ||
-                         (!f.in_check && f.raw_eval + 65 + 64 * pd <= f.alpha)))
+                         (!f.in_check && f.static_eval + 65 + 64 * pd <= f.alpha)))
                         f.skip_quiets = 1;
                     bool pruned = f.skip_quiets || (depth <= 5 && hist < -2202 * pd) || (depth <= 8 && !see_ge(T, p, m, -44 * pd));
                     if (pruned) {
@@ -814,49 +1111,102 @@ FN u32 search_step(TB, NC, GM, u32 budget) {
                     continue;
                 }
             }
+            f.cur_move = m;
+            f.se_ext = 0;
+            // Singular extension: if every other move falls short of the
+            // table's score, the hash move is the only one here: look deeper.
+            if (!NO_SE && ply > 0 && m == f.tt_move && f.excl == MOVE_NULL && depth >= 6 && ply < 2 * g.s.depth &&
+                (int)f.tt_depth >= depth - 3 && f.tt_bound != B_UPPER && f.tt_bound != 0 && f.tt_score < MATE_BOUND &&
+                f.tt_score > -MATE_BOUND) {
+                f.se_beta = f.tt_score - 23 * depth / 10;
+                f.state = S_AFTER_SE;
+                push_singular(g, ply, (depth - 1) / 2, f.se_beta - 1, f.se_beta, m);
+                continue;
+            }
+            state = S_MAKE;
+        }
+
+        if (state == S_AFTER_SE) {
+            int v = f.ret;  // the same side's view
+            if (v < f.se_beta) {
+                f.se_ext = (!f.pv && v < f.se_beta - 19) ? 2 : 1;
+            } else if (f.se_beta >= f.beta) {
+                ret(g, f.se_beta);  // multi-cut: several moves beat beta
+                continue;
+            } else {
+                f.se_ext = f.tt_score >= f.beta ? -1 : 0;
+            }
+            state = S_MAKE;
+        }
+
+        if (state == S_MAKE) {
+            Move m = f.cur_move;
+            Position p = g.pos[ply];
+            bool quiet = !m_noisy(m);
+            int depth = f.depth;
             Position c;
             make_child(T, N, g, ply, p, m, c);
             bool gives_check = in_check(c);
-            int ext = (gives_check && ply < MAX_PLY / 2) ? 1 : 0;
+            int ext = f.se_ext;
+            if (ext == 0 && gives_check && ply < MAX_PLY / 2) ext = 1;
+            if (ply >= MAX_PLY / 2 && ext > 0) ext = 0;
             int new_depth = depth - 1 + ext;
-            f.cur_move = m;
             f.new_depth = new_depth;
             if (quiet && f.quiets_n < 48) f.quiets[f.quiets_n++] = m;
+            if (m_capture(m) && f.caps_n < 16) f.caps[f.caps_n++] = m;
             f.state = S_AFTER_CHILD;
-            if (!NO_LMR && f.searched >= (f.pv ? 2u : 1u) && depth >= 3 && quiet) {
-                int r = (int)T.lmr[depth < 63 ? depth : 63][f.searched + 1 < 63 ? f.searched + 1 : 63] * 64;
-                r += (f.pv ? 0 : 1215) - (f.improving ? 1165 : 0) - (gives_check ? 949 : 0) - (f.in_check ? 1070 : 0);
-                if (m == g.killers[ply][0] || m == g.killers[ply][1]) r -= 1126;
-                r -= g.history[p.stm][m & 4095] * 1024 / 5628;
-                int red = new_depth - r / 1024;
-                if (red > new_depth) red = new_depth;
-                if (red < 1) red = 1;
-                f.red_depth = red;
-                f.ckind = C_RED;
-                push_child(g, ply, red, -f.alpha - 1, -f.alpha, 0);
-            } else if (!f.pv || f.searched > 0) {
-                f.ckind = C_NW;
-                push_child(g, ply, new_depth, -f.alpha - 1, -f.alpha, 0);
-            } else {
+            f.red = 0;
+            bool bad_capture = !quiet && g.ms[ply][f.idx - 1] < 0;
+            if (f.searched == 0) {
                 f.ckind = C_FULL;
-                push_child(g, ply, new_depth, -f.beta, -f.alpha, 1);
+                push_child(g, ply, new_depth, -f.beta, -f.alpha, f.pv, !f.pv && !f.cut);
+            } else if (!NO_LMR && f.searched > (f.pv ? 1u : 0u) && depth >= 3 && (quiet || bad_capture)) {
+                int r = (int)T.lmr[depth < 63 ? depth : 63][f.searched < 63 ? f.searched : 63] / 16;
+                int frac = (f.pv ? 0 : 1215) - (f.improving ? 1165 : 0) - (gives_check ? 949 : 0) - (f.in_check ? 1070 : 0);
+                if (quiet && (m == g.killers[ply][0] || m == g.killers[ply][1])) frac -= 1126;
+                if (!f.in_check) {
+                    int ca = correction(h, p);
+                    frac -= (ca < 0 ? -ca : ca) * 6;
+                }
+                r += frac / 1024;
+                r += f.cut ? 1 : 0;
+                if (quiet) {
+                    r += (f.tt_move != MOVE_NULL && m_noisy(f.tt_move)) ? 1 : 0;
+                    r -= quiet_score(g, h, ply, p, m) / 5628;
+                }
+                int lim = new_depth - 1 > 0 ? new_depth - 1 : 0;
+                r = r < 0 ? 0 : r > lim ? lim : r;
+                f.red = r;
+                f.red_depth = new_depth - r;
+                f.ckind = C_RED;
+                push_child(g, ply, new_depth - r, -f.alpha - 1, -f.alpha, 0, 1);
+            } else {
+                f.ckind = C_NW;
+                f.red_depth = new_depth;
+                push_child(g, ply, new_depth, -f.alpha - 1, -f.alpha, 0, !f.cut);
             }
             continue;
         }
 
         if (state == S_AFTER_CHILD) {
             int score = -f.ret;
-            // Re-searches reuse the child's board and accumulators.
-            if (f.ckind == C_RED && score > f.alpha && f.red_depth < f.new_depth) {
+            // Re-searches reuse the child's board and accumulators. A reduced
+            // search that beat alpha goes one deeper when it did so by a lot,
+            // one shallower when only just (the engine's LmrDeeper).
+            if (f.ckind == C_RED && score > f.alpha && f.red > 0) {
+                int full = f.new_depth + (score > f.best + 55 + 12 * f.red ? 1 : 0) - (score < f.best + f.new_depth ? 1 : 0);
+                f.new_depth = full;
                 f.ckind = C_NW;
-                f.state = S_AFTER_CHILD;
-                push_child(g, ply, f.new_depth, -f.alpha - 1, -f.alpha, 0);
-                continue;
+                if (full > f.red_depth) {
+                    f.state = S_AFTER_CHILD;
+                    push_child(g, ply, full, -f.alpha - 1, -f.alpha, 0, !f.cut);
+                    continue;
+                }
             }
             if (f.ckind != C_FULL && f.pv && score > f.alpha && score < f.beta) {
                 f.ckind = C_FULL;
                 f.state = S_AFTER_CHILD;
-                push_child(g, ply, f.new_depth, -f.beta, -f.alpha, 1);
+                push_child(g, ply, f.new_depth, -f.beta, -f.alpha, 1, 0);
                 continue;
             }
             f.searched++;
@@ -867,22 +1217,24 @@ FN u32 search_step(TB, NC, GM, u32 budget) {
                     f.best_move = m;
                     f.alpha = score;
                     if (score >= f.beta) {
-                        int stm = g.pos[ply].stm;
+                        Position p = g.pos[ply];
+                        int bonus = stat_bonus(f.depth), malus = stat_malus(f.depth);
                         if (!m_noisy(m)) {
                             if (g.killers[ply][0] != m) {
                                 g.killers[ply][1] = g.killers[ply][0];
                                 g.killers[ply][0] = m;
                             }
-                            int bonus = 179 * f.depth - 119;
-                            bonus = bonus > 1533 ? 1533 : bonus < 0 ? 0 : bonus;
-                            int malus = 170 * f.depth - 73;
-                            malus = malus > 1957 ? 1957 : malus < 0 ? 0 : malus;
-                            for (int i = 0; i < f.quiets_n; i++) {
-                                Move q = f.quiets[i];
-                                hist_add(g.history[stm][q & 4095], q == m ? bonus : -malus);
-                            }
+                            update_quiet(g, h, ply, p, m, bonus);
+                            for (int i = 0; i < f.quiets_n; i++)
+                                if (f.quiets[i] != m) update_quiet(g, h, ply, p, f.quiets[i], -malus);
+                        } else {
+                            update_capture(g, p, m, bonus);
                         }
-                        tt_store(g, g.pos[ply].hash, f.depth, B_LOWER, m, score, f.raw_eval, ply);
+                        for (int i = 0; i < f.caps_n; i++)
+                            if (f.caps[i] != m) update_capture(g, p, f.caps[i], -malus);
+                        if (f.excl == MOVE_NULL) tt_store(g, p.hash, f.depth, B_LOWER, m, score, f.raw_eval, ply);
+                        if (f.excl == MOVE_NULL && !f.in_check && !m_noisy(m) && score < MATE_BOUND && score > -MATE_BOUND && score > f.static_eval)
+                            update_correction(h, p, score - f.static_eval, f.depth);
                         ret(g, score);
                         continue;
                     }
@@ -908,9 +1260,9 @@ FN u32 search_step(TB, NC, GM, u32 budget) {
                 }
                 if (m_promo(m) && m_promo_piece(m) != QUEEN) continue;
                 int v = captured_type(p, m);
-                if (!m_promo(m) && f.raw_eval + (v < 0 ? 0 : see_value(v)) + 498 <= f.alpha) continue;
-                if (!m_promo(m) && f.raw_eval + 52 <= f.alpha && !see_ge(T, p, m, 1)) {
-                    if (f.raw_eval + 52 > f.best) f.best = f.raw_eval + 52;
+                if (!m_promo(m) && f.static_eval + (v < 0 ? 0 : see_value(v)) + 498 <= f.alpha) continue;
+                if (!m_promo(m) && f.static_eval + 52 <= f.alpha && !see_ge(T, p, m, 1)) {
+                    if (f.static_eval + 52 > f.best) f.best = f.static_eval + 52;
                     continue;
                 }
                 if (!see_ge(T, p, m, 0)) continue;
@@ -920,7 +1272,7 @@ FN u32 search_step(TB, NC, GM, u32 budget) {
             make_child(T, N, g, ply, p, m, c);
             f.cur_move = m;
             f.state = S_Q_AFTER;
-            push_child(g, ply, f.depth > 0 ? 0 : f.depth - 1, -f.beta, -f.alpha, f.pv);
+            push_child(g, ply, f.depth > 0 ? 0 : f.depth - 1, -f.beta, -f.alpha, f.pv, 0);
             g.f[ply + 1].state = S_Q_ENTER;
             continue;
         }
@@ -947,9 +1299,9 @@ FN u32 search_step(TB, NC, GM, u32 budget) {
 }
 
 // A whole search on one thread (the CPU): scalar steps and network requests in turn.
-FN void search_run_sync(TB, NC, NetW W, GM) {
+FN void search_run_sync(TB, NC, NetW W, GM, SH) {
     while (!g.s.done) {
         nn_exec(N, W, g, 0, 1);
-        search_step(T, N, g, 1u << 30);
+        search_step(T, N, g, h, 1u << 30);
     }
 }

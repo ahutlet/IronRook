@@ -100,7 +100,7 @@ FN void dg_play_opening_move(TB, GM, DG, Move m) {
 
 // Advances the game's scalar side until it posts a network request, is over
 // (DG_OVER), or has spent `budget` nodes. Run nn_exec between calls.
-FN u32 dg_step(TB, NC, GM, DG, CSTC DgConfig &cfg, u32 budget) {
+FN u32 dg_step(TB, NC, GM, SH, DG, CSTC DgConfig &cfg, u32 budget) {
     u32 used = 0;
     while (used < budget && d.state != DG_OVER && !g.pending) {
         if (d.state == DG_NEW) {
@@ -108,6 +108,8 @@ FN u32 dg_step(TB, NC, GM, DG, CSTC DgConfig &cfg, u32 budget) {
             for (int i = 0; i < 6; i++) p.pieces[i] = 0;
             p.colors[0] = p.colors[1] = 0;
             p.hash = 0;
+            p.pawn_hash = 0;
+            p.np_hash[0] = p.np_hash[1] = 0;
             for (int i = 0; i < 64; i++) p.board[i] = NO_PIECE;
             const int back[8] = {ROOK, KNIGHT, BISHOP, QUEEN, KING, BISHOP, KNIGHT, ROOK};
             for (int f = 0; f < 8; f++) {
@@ -199,7 +201,7 @@ FN u32 dg_step(TB, NC, GM, DG, CSTC DgConfig &cfg, u32 budget) {
             continue;
         }
         if (d.state == DG_FIRST || d.state == DG_SEARCH) {
-            used += search_step(T, N, g, budget - used) + 1;
+            used += search_step(T, N, g, h, budget - used) + 1;
             if (!g.s.done) continue;
             int score = g.s.best_score;
             if (d.state == DG_FIRST) {

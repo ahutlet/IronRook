@@ -16,6 +16,8 @@ struct Position {
     u64 pieces[6];
     u64 colors[2];
     u64 hash;
+    u64 pawn_hash;   // the pawns alone (pawn correction history)
+    u64 np_hash[2];  // each side's pieces other than pawns (non-pawn correction)
     u64 checkers;  // enemy pieces giving check to the side to move
     u64 pinned;    // the side to move's pieces pinned to its own king
     u16 halfmove;
@@ -38,6 +40,8 @@ FN void pos_put(TB, THR Position &p, int sq, int pc) {
     p.colors[piece_color(pc)] |= b;
     p.board[sq] = (u8)pc;
     p.hash ^= T.zobrist_piece[pc][sq];
+    if (piece_type(pc) == PAWN) p.pawn_hash ^= T.zobrist_piece[pc][sq];
+    else p.np_hash[piece_color(pc)] ^= T.zobrist_piece[pc][sq];
 }
 
 FN int pos_remove(TB, THR Position &p, int sq) {
@@ -47,6 +51,8 @@ FN int pos_remove(TB, THR Position &p, int sq) {
     p.colors[piece_color(pc)] ^= b;
     p.board[sq] = NO_PIECE;
     p.hash ^= T.zobrist_piece[pc][sq];
+    if (piece_type(pc) == PAWN) p.pawn_hash ^= T.zobrist_piece[pc][sq];
+    else p.np_hash[piece_color(pc)] ^= T.zobrist_piece[pc][sq];
     return pc;
 }
 

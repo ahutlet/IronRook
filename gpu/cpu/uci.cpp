@@ -21,6 +21,7 @@ int main(int argc, char **argv) {
     }
     NetW W = host_weights(NET);
     std::unique_ptr<Game> g(new Game());
+    std::unique_ptr<SharedHist> sh(new SharedHist());
     clear_game_tables(*g);
     Position pos;
     std::vector<u64> keys;  // positions before `pos`
@@ -36,6 +37,7 @@ int main(int argc, char **argv) {
             std::cout << "readyok" << std::endl;
         } else if (cmd == "ucinewgame") {
             clear_game_tables(*g);
+            sh.reset(new SharedHist());
         } else if (cmd == "position") {
             std::string w, fen;
             in >> w;
@@ -68,7 +70,7 @@ int main(int argc, char **argv) {
             g->hist_n = (int)(keys.size() - k0);
             for (size_t i = k0; i < keys.size(); i++) g->hist_keys[i - k0] = keys[i];
             search_start(T, NET.c, *g, pos, nodes, nodes);
-            search_run_sync(T, NET.c, W, *g);
+            search_run_sync(T, NET.c, W, *g, *sh);
             std::cout << "info depth " << g->s.depth << " score cp " << g->s.best_score << " nodes " << g->s.nodes << "\n";
             std::cout << "bestmove " << move_uci(g->s.best_move) << std::endl;
 #ifdef DEBUG_SEARCH

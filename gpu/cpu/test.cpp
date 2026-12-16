@@ -180,6 +180,7 @@ static int gen_games(const char *out_path, int games, u32 nodes, u64 seed) {
     NetW W = host_weights(NET);
     std::unique_ptr<Game> g(new Game());
     std::unique_ptr<DataGame> d(new DataGame());
+    std::unique_ptr<SharedHist> sh(new SharedHist());
     DgConfig cfg = gen17_config(nodes);
     d->rng = seed;
     d->state = DG_NEW;
@@ -191,7 +192,7 @@ static int gen_games(const char *out_path, int games, u32 nodes, u64 seed) {
     for (int k = 0; k < games; k++) {
         while (d->state != DG_OVER) {
             nn_exec(NET.c, W, *g, 0, 1);
-            nodes_total += dg_step(T, NET.c, *g, *d, cfg, 1u << 30);
+            nodes_total += dg_step(T, NET.c, *g, *sh, *d, cfg, 1u << 30);
         }
         append_compact(*d, out);
         res[d->result]++;
