@@ -179,12 +179,16 @@ static REPEATS: AtomicU64 = AtomicU64::new(0);
 
 /// A start position's key as it appears in a games file: the header bytes
 /// without the result (board, side, counters, castling, en passant).
+/// A fixed function (FNV-1a, then a SplitMix64 finish), the same on every
+/// build, so keys could be shared between machines.
 fn start_key(head: &[u8]) -> u64 {
-    use std::hash::Hasher;
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    h.write(&head[..28]);
-    h.write(&head[29..32]);
-    h.finish()
+    let mut h: u64 = 0xCBF2_9CE4_8422_2325;
+    for &b in head[..28].iter().chain(&head[29..32]) {
+        h = (h ^ b as u64).wrapping_mul(0x0100_0000_01B3);
+    }
+    h = (h ^ (h >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h = (h ^ (h >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    h ^ (h >> 31)
 }
 
 fn start_key_of(pos: &Position) -> u64 {
