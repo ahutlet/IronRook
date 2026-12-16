@@ -145,6 +145,7 @@ struct SearchState {
 #define X_LIST (MAX_RECORDS + 8)
 struct NnOp {
     u8 kind, persp, src, dst;
+    u8 pad_kind0, pad_kind1, pad2, pad3;  // benchmark use: kinds to restore
     u16 n16a, n16s, n8a, n8s;
     u32 r16a[34];
     u32 r16s[4];
@@ -460,47 +461,26 @@ FN void null_child(TB, GM, int ply, THR const Position &p) {
     g.pending = 1;
 }
 
-// The vector side: every request of game `g`. The 1024 lanes are cut into
-// 64 chunks of 16; thread `lane` of `lanes` owns first-half chunks lane,
-// lane + lanes, ... and the second-half chunk 32 places after each, so the
-// pairwise products of the output layer never need another thread's lanes.
-// Each chunk stays in registers while every row is added (wrapping 16-bit
-// sums, exactly as the Rust engine).
+// The vector side: every request of game `g`. The 1024 lanes go in groups
+// of 4 ("quads", 256 of them): thread `lane` of `lanes` owns quads lane,
+// lane + lanes, ... With 32 threads, each load of the group reads one
+// contiguous block (32 quads), and a quad's pairwise partner (512 lanes on,
+// 128 quads) belongs to the same thread. Sums wrap in 16 bits, exactly as
+// the Rust engine; the order of integer additions does not matter.
 #if defined(__METAL_VERSION__)
-FN void chunk_load(DEV const i16 *p, thread short4 *v) {
-    DEV const short4 *q = (DEV const short4 *)p;
-    v[0] = q[0]; v[1] = q[1]; v[2] = q[2]; v[3] = q[3];
-}
-FN void chunk_store(DEV i16 *p, thread const short4 *v) {
-    DEV short4 *q = (DEV short4 *)p;
-    q[0] = v[0]; q[1] = v[1]; q[2] = v[2]; q[3] = v[3];
-}
-FN void chunk_add16(DEV const i16 *p, thread short4 *v, bool sub) {
-    DEV const short4 *q = (DEV const short4 *)p;
-    if (sub) { v[0] -= q[0]; v[1] -= q[1]; v[2] -= q[2]; v[3] -= q[3]; }
-    else { v[0] += q[0]; v[1] += q[1]; v[2] += q[2]; v[3] += q[3]; }
-}
-FN void chunk_add8(DEV const i8 *p, thread short4 *v, bool sub) {
-    DEV const char4 *q = (DEV const char4 *)p;
-    short4 a = short4(q[0]), b = short4(q[1]), c = short4(q[2]), d = short4(q[3]);
-    if (sub) { v[0] -= a; v[1] -= b; v[2] -= c; v[3] -= d; }
-    else { v[0] += a; v[1] += b; v[2] += c; v[3] += d; }
-}
-#define CHUNK_T short4
-#define CHUNK_N 4
-FN int chunk_get(thread const short4 *v, int j) { return v[j >> 2][j & 3]; }
+#define QV short4
+#define QV_LOAD16(p) (*(DEV const short4 *)(p))
+#define QV_LOAD8(p) short4(*(DEV const char4 *)(p))
+#define QV_STORE(p, v) (*(DEV short4 *)(p) = (v))
 #else
-FN void chunk_load(DEV const i16 *p, THR i16 *v) { for (int j = 0; j < 16; j++) v[j] = p[j]; }
-FN void chunk_store(DEV i16 *p, THR const i16 *v) { for (int j = 0; j < 16; j++) p[j] = v[j]; }
-FN void chunk_add16(DEV const i16 *p, THR i16 *v, bool sub) {
-    for (int j = 0; j < 16; j++) v[j] = (i16)(sub ? v[j] - p[j] : v[j] + p[j]);
-}
-FN void chunk_add8(DEV const i8 *p, THR i16 *v, bool sub) {
-    for (int j = 0; j < 16; j++) v[j] = (i16)(sub ? v[j] - (i16)p[j] : v[j] + (i16)p[j]);
-}
-#define CHUNK_T i16
-#define CHUNK_N 16
-FN int chunk_get(THR const i16 *v, int j) { return v[j]; }
+struct QV {
+    i16 v[4];
+};
+FN QV QV_LOAD16(DEV const i16 *p) { QV q; for (int j = 0; j < 4; j++) q.v[j] = p[j]; return q; }
+FN QV QV_LOAD8(DEV const i8 *p) { QV q; for (int j = 0; j < 4; j++) q.v[j] = (i16)p[j]; return q; }
+FN void QV_STORE(DEV i16 *p, QV q) { for (int j = 0; j < 4; j++) p[j] = q.v[j]; }
+FN QV operator+(QV a, QV b) { QV q; for (int j = 0; j < 4; j++) q.v[j] = (i16)(a.v[j] + b.v[j]); return q; }
+FN QV operator-(QV a, QV b) { QV q; for (int j = 0; j < 4; j++) q.v[j] = (i16)(a.v[j] - b.v[j]); return q; }
 #endif
 
 #if defined(DEBUG_SEARCH) && !defined(__METAL_VERSION__) && !defined(__CUDA_ARCH__)
@@ -551,19 +531,35 @@ FN void nn_exec(NC, NetW W, GM, int lane, int lanes) {
 #endif
         int persp = o.persp;
         DEV i16 *dst = g.acc[o.dst][persp];
-        DEV const i16 *src = g.acc[o.src][persp];
+        DEV const i16 *src = kind == OP_REFRESH ? W.ft_b : g.acc[o.src][persp];
         int n16a = o.n16a, n16s = o.n16s, n8a = o.n8a, n8s = o.n8s;
-        for (int c = lane; c < 64; c += lanes) {
-            int base = c < 32 ? 16 * c : NN_HALF + 16 * (c - 32);
-            CHUNK_T v[CHUNK_N];
-            chunk_load(kind == OP_REFRESH ? W.ft_b + base : src + base, v);
-            if (kind != OP_COPY) {
-                for (int r = 0; r < n16a; r++) chunk_add16(W.ft_w + (size_t)o.r16a[r] * NN_H + base, v, false);
-                for (int r = 0; r < n16s; r++) chunk_add16(W.ft_w + (size_t)o.r16s[r] * NN_H + base, v, true);
-                for (int r = 0; r < n8a; r++) chunk_add8(W.x_w + (size_t)o.r8a[r] * NN_H + base, v, false);
-                for (int r = 0; r < n8s; r++) chunk_add8(W.x_w + (size_t)o.r8s[r] * NN_H + base, v, true);
+        // Up to 8 quads per thread at a time, kept in registers over all rows.
+        for (int q0 = lane; q0 < 256; q0 += 8 * lanes) {
+            QV v[8];
+            int nq = 0;
+            for (int t = 0; t < 8; t++) {
+                int q = q0 + t * lanes;
+                if (q < 256) v[nq++] = QV_LOAD16(src + 4 * q);
             }
-            chunk_store(dst + base, v);
+            if (kind != OP_COPY) {
+                for (int r = 0; r < n16a; r++) {
+                    DEV const i16 *row = W.ft_w + (size_t)o.r16a[r] * NN_H;
+                    for (int t = 0; t < nq; t++) v[t] = v[t] + QV_LOAD16(row + 4 * (q0 + t * lanes));
+                }
+                for (int r = 0; r < n16s; r++) {
+                    DEV const i16 *row = W.ft_w + (size_t)o.r16s[r] * NN_H;
+                    for (int t = 0; t < nq; t++) v[t] = v[t] - QV_LOAD16(row + 4 * (q0 + t * lanes));
+                }
+                for (int r = 0; r < n8a; r++) {
+                    DEV const i8 *row = W.x_w + (size_t)o.r8a[r] * NN_H;
+                    for (int t = 0; t < nq; t++) v[t] = v[t] + QV_LOAD8(row + 4 * (q0 + t * lanes));
+                }
+                for (int r = 0; r < n8s; r++) {
+                    DEV const i8 *row = W.x_w + (size_t)o.r8s[r] * NN_H;
+                    for (int t = 0; t < nq; t++) v[t] = v[t] - QV_LOAD8(row + 4 * (q0 + t * lanes));
+                }
+            }
+            for (int t = 0; t < nq; t++) QV_STORE(dst + 4 * (q0 + t * lanes), v[t]);
         }
     }
 #ifdef PROF_NO_EVAL
@@ -577,32 +573,24 @@ FN void nn_exec(NC, NetW W, GM, int lane, int lanes) {
         for (int side = 0; side < 2; side++) {
             DEV const i16 *acc = g.acc[ply][side == 0 ? stm : stm ^ 1];
             DEV const i8 *w = W.l1_w + (size_t)b * NN_L1 * NN_H + side * NN_HALF;
-            for (int c = lane; c < 32; c += lanes) {
-                CHUNK_T x[CHUNK_N], y[CHUNK_N];
-                chunk_load(acc + 16 * c, x);
-                chunk_load(acc + NN_HALF + 16 * c, y);
+            // First-half quads of this thread; partners 128 quads on.
+            for (int q = lane; q < 128; q += lanes) {
 #if defined(__METAL_VERSION__)
-                // Pairwise products as four int4s, then each output's 16 weights
-                // as four char4 loads: integer sums, so any order is exact.
-                int4 sv[4];
-                for (int q = 0; q < 4; q++) {
-                    int4 xv = clamp(int4(x[q]), 0, 255), yv = clamp(int4(y[q]), 0, 255);
-                    sv[q] = (xv * yv + 256) >> 9;
-                }
+                int4 xv = clamp(int4(QV_LOAD16(acc + 4 * q)), 0, 255);
+                int4 yv = clamp(int4(QV_LOAD16(acc + NN_HALF + 4 * q)), 0, 255);
+                int4 sv = (xv * yv + 256) >> 9;
                 for (int j = 0; j < NN_L1; j++) {
-                    DEV const char4 *wq = (DEV const char4 *)(w + (size_t)j * NN_H + 16 * c);
-                    int4 t = sv[0] * int4(wq[0]) + sv[1] * int4(wq[1]) + sv[2] * int4(wq[2]) + sv[3] * int4(wq[3]);
+                    int4 t = sv * int4(*(DEV const char4 *)(w + (size_t)j * NN_H + 4 * q));
                     z[j] += t.x + t.y + t.z + t.w;
                 }
 #else
-                for (int e = 0; e < 16; e++) {
-                    int xv = chunk_get(x, e), yv = chunk_get(y, e);
-                    xv = xv < 0 ? 0 : xv > 255 ? 255 : xv;
-                    yv = yv < 0 ? 0 : yv > 255 ? 255 : yv;
+                for (int e = 0; e < 4; e++) {
+                    int i = 4 * q + e;
+                    int xv = acc[i] < 0 ? 0 : acc[i] > 255 ? 255 : acc[i];
+                    int yv = acc[i + NN_HALF] < 0 ? 0 : acc[i + NN_HALF] > 255 ? 255 : acc[i + NN_HALF];
                     int sv = (xv * yv + 256) >> 9;
                     if (!sv) continue;
-                    int col = 16 * c + e;
-                    for (int j = 0; j < NN_L1; j++) z[j] += sv * (int)w[(size_t)j * NN_H + col];
+                    for (int j = 0; j < NN_L1; j++) z[j] += sv * (int)w[(size_t)j * NN_H + i];
                 }
 #endif
             }

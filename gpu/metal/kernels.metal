@@ -139,3 +139,41 @@ kernel void nnexec_eval_kernel(constant Tables &T [[buffer(0)]],
         if (lane == 0) out[i] = g.eval_result;
     }
 }
+
+// Network-only benchmark: game slots hold prepared requests (a real move's
+// accumulator update for both sides, plus a score); each pass re-runs them,
+// SIMD-group by SIMD-group as gen_kernel does. No search.
+kernel void nnbench_kernel(constant NetConst &N [[buffer(1)]],
+                           device const short *ft_w [[buffer(2)]],
+                           device const short *ft_b [[buffer(3)]],
+                           device const char *x_w [[buffer(4)]],
+                           device const char *l1_w [[buffer(5)]],
+                           device Game *games [[buffer(6)]],
+                           constant uint &passes [[buffer(9)]],
+                           constant uint &count [[buffer(10)]],
+                           uint gid [[thread_position_in_grid]],
+                           uint lane [[thread_index_in_simdgroup]]) {
+    NetW W;
+    W.ft_w = ft_w;
+    W.ft_b = ft_b;
+    W.x_w = x_w;
+    W.l1_w = l1_w;
+    uint base = gid - lane;
+    for (uint pass = 0; pass < passes; pass++) {
+        for (uint k = 0; k < 32; k++) {
+            uint gk = base + k;
+            if (gk >= count) break;
+            device Game &g = games[gk];
+            u8 k0 = g.ops[1].pad_kind0, k1 = g.ops[1].pad_kind1;  // saved kinds
+            simdgroup_barrier(mem_flags::mem_device);
+            if (lane == 0) {
+                g.ops[0].kind = k0;
+                g.ops[1].kind = k1;
+                g.eval_req = 1;
+                g.pending = 1;
+            }
+            simdgroup_barrier(mem_flags::mem_device);
+            nn_exec(N, W, g, (int)lane, 32);
+        }
+    }
+}

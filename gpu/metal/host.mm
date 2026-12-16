@@ -358,15 +358,89 @@ static int gpu_gen(Gpu &g, const std::string &net_path, const std::string &out_p
         if (s - last_report >= 10 || s >= seconds) {
             last_report = s;
             u64 made = 0, snodes = 0, searches = 0;
-            for (int i = 0; i < games; i++) made += dg[i].made, snodes += dg[i].search_nodes, searches += dg[i].searches;
-            printf("%6.0f s: %ld games done; %llu training positions made (%.0f/s); %.2fM search nodes/s; %llu searches (%.0f nodes each); %.0f ms per launch\n",
-                   s, done, (unsigned long long)made, made / s, snodes / s / 1e6, (unsigned long long)searches, searches ? (double)snodes / searches : 0.0,
-                   gpu_s / launches * 1000);
+            for (int i = 0; i < games; i++) made += dg[i].made, snodes += (u64)dg[i].search_nodes, searches += dg[i].searches;
+            // Rates over the last interval (all games start together, so the
+            // first minutes are mostly openings).
+            static u64 pm = 0, pn = 0;
+            static double ps = 0;
+            double dt = s - ps;
+            printf("%6.0f s: %ld games done; last %.0f s: %.0f positions/s, %.2fM search nodes/s; %.0f nodes per search; %.0f ms per launch\n", s, done, dt,
+                   (made - pm) / dt, (double)(snodes - pn) / dt / 1e6, searches ? (double)snodes / searches : 0.0, gpu_s / launches * 1000);
+            pm = made, pn = snodes, ps = s;
             fflush(stdout);
         }
         if (s >= seconds) break;
     }
     fclose(out);
+    return 0;
+}
+
+// Network-only throughput: prepared real requests replayed on the GPU.
+static int gpu_nnbench(Gpu &g, const std::string &net_path, const std::string &fen_path, int games, u32 passes) {
+    HostNet net;
+    std::string err;
+    if (!load_net(net_path, net, err)) return fprintf(stderr, "%s\n", err.c_str()), 1;
+    std::vector<Position> pos;
+    std::ifstream in(fen_path);
+    std::string line;
+    while (std::getline(in, line))
+        if (!line.empty()) {
+            Position p;
+            if (from_fen(T, line, p)) pos.push_back(p);
+        }
+    id<MTLBuffer> gb = g.buffer(nullptr, (size_t)games * sizeof(Game));
+    Game *gs = (Game *)gb.contents;
+    memset(gs, 0, (size_t)games * sizeof(Game));
+    u64 rows16 = 0, rows8 = 0;
+    u64 seed = 12345;
+    for (int i = 0; i < games; i++) {
+        Game &gm = gs[i];
+        Position p = pos[(size_t)i % pos.size()];
+        Move list[MAX_MOVES];
+        int n = generate(T, p, list, false);
+        seed = seed * 6364136223846793005ull + 1442695040888963407ull;
+        Move m = list[(seed >> 33) % (u64)n];
+        gm.pos[0] = p;
+        Position c;
+        make_child(T, net.c, gm, 0, p, m, c);  // fills ops[0..1] for ply 0 -> 1
+        gm.eval_ply = 1;
+        gm.eval_stm = c.stm;
+        gm.eval_bucket = (u32)out_bucket(occ_of(c));
+        gm.ops[1].pad_kind0 = gm.ops[0].kind;
+        gm.ops[1].pad_kind1 = gm.ops[1].kind;
+        for (int k = 0; k < 2; k++) rows16 += gm.ops[k].n16a + gm.ops[k].n16s, rows8 += gm.ops[k].n8a + gm.ops[k].n8s;
+    }
+    uint32_t count = (uint32_t)games;
+    id<MTLBuffer> nc = g.buffer(&net.c, sizeof net.c);
+    id<MTLBuffer> fw = g.buffer(net.ft_w.data(), net.ft_w.size() * 2);
+    id<MTLBuffer> fb = g.buffer(net.ft_b.data(), net.ft_b.size() * 2);
+    id<MTLBuffer> xw = g.buffer(net.x_w.data(), net.x_w.size());
+    id<MTLBuffer> lw = g.buffer(net.l1_w.data(), net.l1_w.size());
+    id<MTLBuffer> pb = g.buffer(&passes, sizeof passes);
+    id<MTLBuffer> kb = g.buffer(&count, sizeof count);
+    id<MTLComputePipelineState> pl = g.pipeline("nnbench_kernel");
+    id<MTLCommandBuffer> cmd = [g.queue commandBuffer];
+    id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+    [enc setComputePipelineState:pl];
+    [enc setBuffer:nc offset:0 atIndex:1];
+    [enc setBuffer:fw offset:0 atIndex:2];
+    [enc setBuffer:fb offset:0 atIndex:3];
+    [enc setBuffer:xw offset:0 atIndex:4];
+    [enc setBuffer:lw offset:0 atIndex:5];
+    [enc setBuffer:gb offset:0 atIndex:6];
+    [enc setBuffer:pb offset:0 atIndex:9];
+    [enc setBuffer:kb offset:0 atIndex:10];
+    [enc dispatchThreads:MTLSizeMake((games + 31) / 32 * 32, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    [enc endEncoding];
+    auto t0 = std::chrono::steady_clock::now();
+    [cmd commit];
+    [cmd waitUntilCompleted];
+    double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    if (cmd.error) return fprintf(stderr, "GPU error: %s\n", cmd.error.localizedDescription.UTF8String), 1;
+    double nodes = (double)games * passes;
+    double bytes_per = (2.0 * rows16 * NN_H + 1.0 * rows8 * NN_H) / games + 2 * 2 * 2 * NN_H + 2 * 2 * NN_H + NN_L1 * NN_H;
+    printf("network only, %d games: %.2fM node updates+scores/s; %.1f psq + %.1f extra rows per node (both sides); ~%.0f KB read per node -> %.0f GB/s\n",
+           games, nodes / sec / 1e6, (double)rows16 / games, (double)rows8 / games, bytes_per / 1024, nodes * bytes_per / sec / 1e9);
     return 0;
 }
 
@@ -380,6 +454,7 @@ int main(int argc, char **argv) {
         std::string what = argc > 1 ? argv[1] : "perft";
         if (what == "perft") return gpu_perft(g);
         if (what == "eval" && argc > 4) return gpu_eval(g, argv[3], argv[4]);
+        if (what == "nnbench" && argc > 4) return gpu_nnbench(g, argv[3], argv[4], argc > 5 ? atoi(argv[5]) : 4096, argc > 6 ? (u32)atoi(argv[6]) : 50);
         if (what == "gen" && argc > 4)
             return gpu_gen(g, argv[3], argv[4], argc > 5 ? atoi(argv[5]) : 256, argc > 6 ? (u32)atoi(argv[6]) : 2000,
                            argc > 7 ? atof(argv[7]) : 60, argc > 8 ? (u32)atoi(argv[8]) : 5000);
