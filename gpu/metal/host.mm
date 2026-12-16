@@ -10,7 +10,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
-#include "../core/board.h"
+#include "../core/net_host.h"
 #include <chrono>
 #include <cstdio>
 #include <fstream>
@@ -34,7 +34,8 @@ static std::string read_file(const std::string &path) {
 // The core headers in dependency order, without their #pragma/#include lines.
 static std::string kernel_source(const std::string &dir) {
     std::string out;
-    for (const char *h : {"core/defs.h", "core/tables.h", "core/board.h"}) {
+    out += "#pragma METAL fp contract(off)\n";
+    for (const char *h : {"core/defs.h", "core/tables.h", "core/board.h", "core/nnue.h"}) {
         std::istringstream in(read_file(dir + "/" + h));
         std::string line;
         while (std::getline(in, line)) {
@@ -189,6 +190,64 @@ static int gpu_perft(Gpu &g) {
     return bad;
 }
 
+// Gate 2 on the GPU: network scores for a file of FENs, against the CPU.
+static int gpu_eval(Gpu &g, const std::string &net_path, const std::string &fen_path) {
+    HostNet net;
+    std::string err;
+    if (!load_net(net_path, net, err)) return fprintf(stderr, "%s\n", err.c_str()), 1;
+    std::vector<Position> pos;
+    std::ifstream in(fen_path);
+    std::string line;
+    while (std::getline(in, line)) {
+        if (line.empty()) continue;
+        Position p;
+        if (!from_fen(T, line, p)) return fprintf(stderr, "bad fen %s\n", line.c_str()), 1;
+        pos.push_back(p);
+    }
+    size_t n = pos.size();
+    uint32_t count = (uint32_t)n;
+    id<MTLBuffer> nc = g.buffer(&net.c, sizeof net.c);
+    id<MTLBuffer> fw = g.buffer(net.ft_w.data(), net.ft_w.size() * 2);
+    id<MTLBuffer> fb = g.buffer(net.ft_b.data(), net.ft_b.size() * 2);
+    id<MTLBuffer> xw = g.buffer(net.x_w.data(), net.x_w.size());
+    id<MTLBuffer> lw = g.buffer(net.l1_w.data(), net.l1_w.size());
+    id<MTLBuffer> pb = g.buffer(pos.data(), n * sizeof(Position));
+    id<MTLBuffer> ab = g.buffer(nullptr, n * 2 * NN_H * sizeof(i16));
+    id<MTLBuffer> ob = g.buffer(nullptr, n * sizeof(int));
+    id<MTLBuffer> cb = g.buffer(&count, sizeof count);
+    id<MTLComputePipelineState> pl = g.pipeline("eval_kernel");
+    id<MTLCommandBuffer> cmd = [g.queue commandBuffer];
+    id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+    [enc setComputePipelineState:pl];
+    id<MTLBuffer> bufs[] = {g.tables, nc, fw, fb, xw, lw, pb, ab, ob, cb};
+    for (int i = 0; i < 10; i++) [enc setBuffer:bufs[i] offset:0 atIndex:i];
+    [enc dispatchThreadgroups:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    [enc endEncoding];
+    auto t0 = std::chrono::steady_clock::now();
+    [cmd commit];
+    [cmd waitUntilCompleted];
+    double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    if (cmd.error) return fprintf(stderr, "GPU error: %s\n", cmd.error.localizedDescription.UTF8String), 1;
+    const int *out = (const int *)ob.contents;
+    // The same core on this CPU.
+    NetW W = host_weights(net);
+    std::vector<i16> acc(2 * NN_H);
+    u16 rows[512];
+    int bad = 0;
+    for (size_t i = 0; i < n; i++) {
+        for (int persp = 0; persp < 2; persp++) acc_refresh(T, net.c, W, pos[i], persp, acc.data() + persp * NN_H, rows, 0, 1);
+        int b = out_bucket(occ_of(pos[i]));
+        i32 z[NN_L1];
+        l1_partial(W, acc.data() + pos[i].stm * NN_H, acc.data() + (pos[i].stm ^ 1) * NN_H, b, z, 0, 1);
+        int cpu = nn_tail(net.c, b, z);
+        if (cpu != out[i] && bad++ < 5) printf("differs: %s GPU %d CPU %d\n", to_fen(pos[i]).c_str(), out[i], cpu);
+    }
+    printf("GPU eval: %zu positions, %d differ from the CPU (%.1f ms, full refresh each)\n", n, bad, s * 1000);
+    for (size_t i = 0; i < 3 && i < n; i++) printf("  %d", out[i]);
+    printf("\n");
+    return bad != 0;
+}
+
 int main(int argc, char **argv) {
     @autoreleasepool {
         build_tables(T);
@@ -198,6 +257,7 @@ int main(int argc, char **argv) {
         if (check_layout(g)) return 1;
         std::string what = argc > 1 ? argv[1] : "perft";
         if (what == "perft") return gpu_perft(g);
+        if (what == "eval" && argc > 4) return gpu_eval(g, argv[3], argv[4]);
         fprintf(stderr, "unknown mode %s\n", what.c_str());
         return 1;
     }

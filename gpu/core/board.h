@@ -342,6 +342,40 @@ static bool from_fen(const Tables &T, const std::string &fen, Position &p) {
     return true;
 }
 
+static std::string to_fen(const Position &p) {
+    std::string s;
+    for (int r = 7; r >= 0; r--) {
+        int empty = 0;
+        for (int f = 0; f < 8; f++) {
+            int pc = p.board[r * 8 + f];
+            if (pc == NO_PIECE) {
+                empty++;
+                continue;
+            }
+            if (empty) s += (char)('0' + empty), empty = 0;
+            s += "PpNnBbRrQqKk"[pc];
+        }
+        if (empty) s += (char)('0' + empty);
+        if (r) s += '/';
+    }
+    s += p.stm == WHITE ? " w " : " b ";
+    std::string c;
+    if (p.castling & WK) c += 'K';
+    if (p.castling & WQ) c += 'Q';
+    if (p.castling & BK) c += 'k';
+    if (p.castling & BQ) c += 'q';
+    s += c.empty() ? "-" : c;
+    s += " ";
+    if (p.ep != NO_SQ) {
+        s += (char)('a' + file_of(p.ep));
+        s += (char)('1' + rank_of(p.ep));
+    } else {
+        s += "-";
+    }
+    s += " " + std::to_string(p.halfmove) + " " + std::to_string(p.fullmove);
+    return s;
+}
+
 static std::string move_uci(Move m) {
     if (m == MOVE_NULL) return "0000";
     std::string s;
