@@ -1,0 +1,204 @@
+// Metal host for the GPU chess core (Apple GPUs).
+//
+//   clang++ -std=c++17 -O2 -fobjc-arc -framework Metal -framework Foundation \
+//       -o gpudg gpu/metal/host.mm
+//   ./gpudg perft            # gate 1: perft on the GPU, against tests/perft.rs
+//
+// The kernels are gpu/core's headers plus gpu/metal/kernels.metal, joined and
+// compiled at run time, with fast math off (the network's float layers must
+// round exactly as the Rust engine's do).
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+
+#include "../core/board.h"
+#include <chrono>
+#include <cstdio>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <vector>
+
+static Tables T;
+
+static std::string read_file(const std::string &path) {
+    std::ifstream f(path);
+    if (!f) {
+        fprintf(stderr, "cannot read %s\n", path.c_str());
+        exit(1);
+    }
+    std::stringstream s;
+    s << f.rdbuf();
+    return s.str();
+}
+
+// The core headers in dependency order, without their #pragma/#include lines.
+static std::string kernel_source(const std::string &dir) {
+    std::string out;
+    for (const char *h : {"core/defs.h", "core/tables.h", "core/board.h"}) {
+        std::istringstream in(read_file(dir + "/" + h));
+        std::string line;
+        while (std::getline(in, line)) {
+            if (line.rfind("#pragma once", 0) == 0 || line.rfind("#include \"", 0) == 0) continue;
+            out += line + "\n";
+        }
+    }
+    return out + read_file(dir + "/metal/kernels.metal");
+}
+
+struct Gpu {
+    id<MTLDevice> dev;
+    id<MTLCommandQueue> queue;
+    id<MTLLibrary> lib;
+    id<MTLBuffer> tables;
+
+    explicit Gpu(const std::string &dir) {
+        dev = MTLCreateSystemDefaultDevice();
+        if (!dev) {
+            fprintf(stderr, "no Metal device\n");
+            exit(1);
+        }
+        queue = [dev newCommandQueue];
+        MTLCompileOptions *opt = [MTLCompileOptions new];
+        opt.mathMode = MTLMathModeSafe;
+        opt.languageVersion = MTLLanguageVersion3_0;
+        NSError *err = nil;
+        std::string src = kernel_source(dir);
+        lib = [dev newLibraryWithSource:[NSString stringWithUTF8String:src.c_str()] options:opt error:&err];
+        if (!lib) {
+            fprintf(stderr, "Metal compile failed:\n%s\n", err.localizedDescription.UTF8String);
+            exit(1);
+        }
+        tables = [dev newBufferWithBytes:&T length:sizeof T options:MTLResourceStorageModeShared];
+    }
+
+    id<MTLComputePipelineState> pipeline(const char *name) {
+        NSError *err = nil;
+        id<MTLFunction> fn = [lib newFunctionWithName:[NSString stringWithUTF8String:name]];
+        if (!fn) {
+            fprintf(stderr, "no kernel %s\n", name);
+            exit(1);
+        }
+        id<MTLComputePipelineState> p = [dev newComputePipelineStateWithFunction:fn error:&err];
+        if (!p) {
+            fprintf(stderr, "pipeline %s: %s\n", name, err.localizedDescription.UTF8String);
+            exit(1);
+        }
+        return p;
+    }
+
+    id<MTLBuffer> buffer(const void *data, size_t bytes) {
+        return data ? [dev newBufferWithBytes:data length:bytes options:MTLResourceStorageModeShared]
+                    : [dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+    }
+
+    // Runs `p` over n threads with the given buffers bound in order; waits.
+    double run(id<MTLComputePipelineState> p, std::vector<id<MTLBuffer>> bufs, size_t n) {
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:p];
+        for (size_t i = 0; i < bufs.size(); i++) [enc setBuffer:bufs[i] offset:0 atIndex:i];
+        NSUInteger w = p.threadExecutionWidth;
+        [enc dispatchThreads:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(w, 1, 1)];
+        [enc endEncoding];
+        auto t0 = std::chrono::steady_clock::now();
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.error) {
+            fprintf(stderr, "GPU error: %s\n", cb.error.localizedDescription.UTF8String);
+            exit(1);
+        }
+        return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    }
+};
+
+static int check_layout(Gpu &g) {
+    std::vector<uint32_t> zero(2, 0);
+    id<MTLBuffer> out = g.buffer(zero.data(), 8);
+    g.run(g.pipeline("sizes_kernel"), {out}, 1);
+    const uint32_t *s = (const uint32_t *)out.contents;
+    if (s[0] != sizeof(Position) || s[1] != sizeof(Tables)) {
+        fprintf(stderr, "layout differs: Position %u vs %zu, Tables %u vs %zu\n", s[0], sizeof(Position), s[1], sizeof(Tables));
+        return 1;
+    }
+    return 0;
+}
+
+struct Case {
+    const char *fen;
+    std::vector<u64> counts;
+};
+static const std::vector<Case> CASES = {
+    {"rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1", {20, 400, 8902, 197281, 4865609, 119060324}},
+    {"r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1", {48, 2039, 97862, 4085603, 193690690}},
+    {"8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1", {14, 191, 2812, 43238, 674624, 11030083}},
+    {"r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1", {6, 264, 9467, 422333, 15833292}},
+    {"r2q1rk1/pP1p2pp/Q4n2/bbp1p3/Np6/1B3NBn/pPPP1PPP/R3K2R b KQ - 0 1", {6, 264, 9467, 422333, 15833292}},
+    {"rnbq1k1r/pp1Pbppp/2p5/8/2B5/8/PPP1NnPP/RNBQK2R w KQ - 1 8", {44, 1486, 62379, 2103487, 89941194}},
+    {"r4rk1/1pp1qppp/p1np1n2/2b1p1B1/2B1P1b1/P1NP1N2/1PP1QPPP/R4RK1 w - - 0 10", {46, 2079, 89890, 3894594, 164075551}},
+};
+
+// Gate 1 on the GPU: each case's deepest depth, split on the host into its
+// depth-2 subtrees, one GPU thread per subtree.
+static int gpu_perft(Gpu &g) {
+    std::vector<Position> roots;
+    std::vector<int> depths;
+    std::vector<size_t> first;
+    for (const Case &c : CASES) {
+        Position p;
+        from_fen(T, c.fen, p);
+        int d = (int)c.counts.size();
+        first.push_back(roots.size());
+        Move l1[MAX_MOVES], l2[MAX_MOVES];
+        int n1 = generate(T, p, l1, false);
+        for (int i = 0; i < n1; i++) {
+            Position c1 = p;
+            make_move(T, c1, l1[i]);
+            int n2 = generate(T, c1, l2, false);
+            for (int j = 0; j < n2; j++) {
+                Position c2 = c1;
+                make_move(T, c2, l2[j]);
+                roots.push_back(c2);
+                depths.push_back(d - 2);
+            }
+        }
+    }
+    first.push_back(roots.size());
+    size_t n = roots.size();
+    uint32_t count = (uint32_t)n;
+    id<MTLBuffer> rb = g.buffer(roots.data(), n * sizeof(Position));
+    id<MTLBuffer> db = g.buffer(depths.data(), n * sizeof(int));
+    id<MTLBuffer> ob = g.buffer(nullptr, n * sizeof(u64));
+    id<MTLBuffer> cb = g.buffer(&count, sizeof count);
+    double s = g.run(g.pipeline("perft_kernel"), {g.tables, rb, db, ob, cb}, n);
+    const u64 *out = (const u64 *)ob.contents;
+    int bad = 0;
+    u64 total = 0;
+    for (size_t c = 0; c < CASES.size(); c++) {
+        u64 sum = 0;
+        for (size_t i = first[c]; i < first[c + 1]; i++) sum += out[i];
+        total += sum;
+        u64 want = CASES[c].counts.back();
+        if (sum != want) {
+            printf("MISMATCH %s depth %zu: %llu, want %llu\n", CASES[c].fen, CASES[c].counts.size(), (unsigned long long)sum,
+                   (unsigned long long)want);
+            bad++;
+        }
+    }
+    printf("GPU perft: %s, %llu nodes in %.2f s (%.1f M/s, %zu threads)\n", bad ? "FAILED" : "all counts match",
+           (unsigned long long)total, s, total / s / 1e6, n);
+    return bad;
+}
+
+int main(int argc, char **argv) {
+    @autoreleasepool {
+        build_tables(T);
+        std::string dir = argc > 2 ? argv[2] : ".";
+        Gpu g(dir);
+        printf("device: %s\n", g.dev.name.UTF8String);
+        if (check_layout(g)) return 1;
+        std::string what = argc > 1 ? argv[1] : "perft";
+        if (what == "perft") return gpu_perft(g);
+        fprintf(stderr, "unknown mode %s\n", what.c_str());
+        return 1;
+    }
+}
