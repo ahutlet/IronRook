@@ -11,6 +11,7 @@
 #import <Metal/Metal.h>
 
 #include "../core/net_host.h"
+#include "../core/datagen.h"
 #include <chrono>
 #include <cstdio>
 #include <fstream>
@@ -35,7 +36,7 @@ static std::string read_file(const std::string &path) {
 static std::string kernel_source(const std::string &dir) {
     std::string out;
     out += "#pragma METAL fp contract(off)\n";
-    for (const char *h : {"core/defs.h", "core/tables.h", "core/board.h", "core/nnue.h"}) {
+    for (const char *h : {"core/defs.h", "core/tables.h", "core/board.h", "core/nnue.h", "core/search.h", "core/datagen.h"}) {
         std::istringstream in(read_file(dir + "/" + h));
         std::string line;
         while (std::getline(in, line)) {
@@ -62,6 +63,17 @@ struct Gpu {
         MTLCompileOptions *opt = [MTLCompileOptions new];
         opt.mathMode = MTLMathModeSafe;
         opt.languageVersion = MTLLanguageVersion3_0;
+        // Profiling switches: GPUDG_DEFINES="NAME=1 OTHER=1" become preprocessor macros.
+        if (const char *defs = getenv("GPUDG_DEFINES")) {
+            NSMutableDictionary *m = [NSMutableDictionary dictionary];
+            std::istringstream in(defs);
+            std::string kv;
+            while (in >> kv) {
+                size_t eq = kv.find('=');
+                m[[NSString stringWithUTF8String:kv.substr(0, eq).c_str()]] = @(atoi(eq == std::string::npos ? "1" : kv.substr(eq + 1).c_str()));
+            }
+            opt.preprocessorMacros = m;
+        }
         NSError *err = nil;
         std::string src = kernel_source(dir);
         lib = [dev newLibraryWithSource:[NSString stringWithUTF8String:src.c_str()] options:opt error:&err];
@@ -248,6 +260,90 @@ static int gpu_eval(Gpu &g, const std::string &net_path, const std::string &fen_
     return bad != 0;
 }
 
+// Self-play on the GPU: `games` games at once, each launch advancing every
+// game by `budget` nodes; finished games are appended to `out` (.games).
+static int gpu_gen(Gpu &g, const std::string &net_path, const std::string &out_path, int games, u32 budget, double seconds, u32 nodes) {
+    HostNet net;
+    std::string err;
+    if (!load_net(net_path, net, err)) return fprintf(stderr, "%s\n", err.c_str()), 1;
+    // Layouts must agree between this host and the kernels.
+    {
+        std::vector<uint32_t> z(4, 0);
+        id<MTLBuffer> o = g.buffer(z.data(), 16);
+        g.run(g.pipeline("game_sizes_kernel"), {o}, 1);
+        const uint32_t *v = (const uint32_t *)o.contents;
+        if (v[0] != sizeof(Game) || v[1] != sizeof(DataGame) || v[2] != sizeof(DgConfig) || v[3] != sizeof(NetConst))
+            return fprintf(stderr, "layout differs: Game %u/%zu DataGame %u/%zu DgConfig %u/%zu NetConst %u/%zu\n", v[0], sizeof(Game), v[1],
+                           sizeof(DataGame), v[2], sizeof(DgConfig), v[3], sizeof(NetConst)), 1;
+    }
+    DgConfig cfg = gen17_config(nodes);
+    id<MTLBuffer> nc = g.buffer(&net.c, sizeof net.c);
+    id<MTLBuffer> fw = g.buffer(net.ft_w.data(), net.ft_w.size() * 2);
+    id<MTLBuffer> fb = g.buffer(net.ft_b.data(), net.ft_b.size() * 2);
+    id<MTLBuffer> xw = g.buffer(net.x_w.data(), net.x_w.size());
+    id<MTLBuffer> lw = g.buffer(net.l1_w.data(), net.l1_w.size());
+    id<MTLBuffer> gb = g.buffer(nullptr, (size_t)games * sizeof(Game));
+    id<MTLBuffer> db = g.buffer(nullptr, (size_t)games * sizeof(DataGame));
+    memset(gb.contents, 0, (size_t)games * sizeof(Game));
+    memset(db.contents, 0, (size_t)games * sizeof(DataGame));
+    DataGame *dg = (DataGame *)db.contents;
+    u64 seed = (u64)std::chrono::steady_clock::now().time_since_epoch().count();
+    for (int i = 0; i < games; i++) {
+        dg[i].rng = seed + (u64)i * 0x9E3779B97F4A7C15ull;
+        dg[i].state = DG_NEW;
+    }
+    id<MTLBuffer> cb = g.buffer(&cfg, sizeof cfg);
+    id<MTLBuffer> bb = g.buffer(&budget, sizeof budget);
+    uint32_t count = (uint32_t)games;
+    id<MTLBuffer> kb = g.buffer(&count, sizeof count);
+    id<MTLComputePipelineState> pl = g.pipeline("gen_kernel");
+    FILE *out = fopen(out_path.c_str(), "ab");
+    if (!out) return fprintf(stderr, "cannot open %s\n", out_path.c_str()), 1;
+    printf("%d games at once, %u nodes per launch each, %.0f MB of game memory; pipeline: %lu threads per group max\n", games, budget,
+           (double)games * (sizeof(Game) + sizeof(DataGame)) / 1e6, (unsigned long)pl.maxTotalThreadsPerThreadgroup);
+    auto t0 = std::chrono::steady_clock::now();
+    long done = 0, positions = 0, launches = 0;
+    double gpu_s = 0, last_report = 0;
+    std::vector<u8> buf;
+    for (;;) {
+        id<MTLCommandBuffer> cmd = [g.queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+        [enc setComputePipelineState:pl];
+        id<MTLBuffer> bufs[] = {g.tables, nc, fw, fb, xw, lw, gb, db, cb, bb, kb};
+        for (int i = 0; i < 11; i++) [enc setBuffer:bufs[i] offset:0 atIndex:i];
+        [enc dispatchThreadgroups:MTLSizeMake(games, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        [enc endEncoding];
+        auto l0 = std::chrono::steady_clock::now();
+        [cmd commit];
+        [cmd waitUntilCompleted];
+        gpu_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - l0).count();
+        launches++;
+        if (cmd.error) return fprintf(stderr, "GPU error: %s\n", cmd.error.localizedDescription.UTF8String), 1;
+        buf.clear();
+        for (int i = 0; i < games; i++) {
+            if (dg[i].state != DG_OVER) continue;
+            append_compact(dg[i], buf);
+            for (u32 k = 0; k < dg[i].n; k++) positions += dg[i].scores[k] != SKIP_SCORE;
+            done++;
+            dg[i].state = DG_NEW;
+        }
+        if (!buf.empty()) {
+            fwrite(buf.data(), 1, buf.size(), out);
+            fflush(out);
+        }
+        double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        if (s - last_report >= 10 || s >= seconds) {
+            last_report = s;
+            printf("%6.0f s: %ld games, %ld positions (%.0f/s), %ld launches (%.0f ms each)\n", s, done, positions, positions / s, launches,
+                   gpu_s / launches * 1000);
+            fflush(stdout);
+        }
+        if (s >= seconds) break;
+    }
+    fclose(out);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     @autoreleasepool {
         build_tables(T);
@@ -258,6 +354,9 @@ int main(int argc, char **argv) {
         std::string what = argc > 1 ? argv[1] : "perft";
         if (what == "perft") return gpu_perft(g);
         if (what == "eval" && argc > 4) return gpu_eval(g, argv[3], argv[4]);
+        if (what == "gen" && argc > 4)
+            return gpu_gen(g, argv[3], argv[4], argc > 5 ? atoi(argv[5]) : 256, argc > 6 ? (u32)atoi(argv[6]) : 2000,
+                           argc > 7 ? atof(argv[7]) : 60, argc > 8 ? (u32)atoi(argv[8]) : 5000);
         fprintf(stderr, "unknown mode %s\n", what.c_str());
         return 1;
     }

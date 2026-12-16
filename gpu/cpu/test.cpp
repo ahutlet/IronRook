@@ -1,6 +1,8 @@
 // CPU checks of the GPU chess core against the Rust engine's numbers.
 //   g++ -O2 -std=c++17 -o test test.cpp && ./test perft
 #include "../core/net_host.h"
+#include "../core/datagen.h"
+#include <memory>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -173,6 +175,40 @@ static int test_incremental(int games, u64 seed) {
     return bad;
 }
 
+// Self-play games on the CPU with the portable datagen loop (one game at a time).
+static int gen_games(const char *out_path, int games, u32 nodes, u64 seed) {
+    NetW W = host_weights(NET);
+    std::unique_ptr<Game> g(new Game());
+    std::unique_ptr<DataGame> d(new DataGame());
+    DgConfig cfg = gen17_config(nodes);
+    d->rng = seed;
+    d->state = DG_NEW;
+    std::vector<u8> out;
+    long positions = 0, plies = 0;
+    u64 nodes_total = 0;
+    int res[3] = {0, 0, 0};
+    auto t0 = std::chrono::steady_clock::now();
+    for (int k = 0; k < games; k++) {
+        while (d->state != DG_OVER) {
+            u32 before = g->s.nodes;
+            dg_step(T, NET.c, W, *g, *d, cfg, 100000, 0, 1);
+            nodes_total += (u64)(u32)(g->s.nodes - before);
+        }
+        append_compact(*d, out);
+        res[d->result]++;
+        plies += d->n;
+        for (u32 i = 0; i < d->n; i++) positions += d->scores[i] != SKIP_SCORE;
+        d->state = DG_NEW;
+    }
+    double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    FILE *f = fopen(out_path, "wb");
+    fwrite(out.data(), 1, out.size(), f);
+    fclose(f);
+    printf("%d games (white %d, draws %d, black %d, %u rejected openings): %ld plies, %ld training positions, %zu bytes; %.1f s, %.0f positions/s, ~%.0fk nodes/s\n",
+           games, res[2], res[1], res[0], d->rejected, plies, positions, out.size(), s, positions / s, nodes_total / s / 1000);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     build_tables(T);
     const char *what = argc > 1 ? argv[1] : "perft";
@@ -182,6 +218,7 @@ int main(int argc, char **argv) {
     std::string err;
     if (!load_net(argv[2], NET, err)) return printf("%s\n", err.c_str()), 1;
     if (!strcmp(what, "eval")) return eval_fens(argv[3]);
+    if (!strcmp(what, "gen")) return gen_games(argv[3], argc > 4 ? atoi(argv[4]) : 10, argc > 5 ? (u32)atoi(argv[5]) : 5000, 12345);
     if (!strcmp(what, "incr")) return test_incremental(argc > 3 ? atoi(argv[3]) : 200, 7);
     printf("unknown test %s\n", what);
     return 1;

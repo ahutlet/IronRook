@@ -282,6 +282,9 @@ FN void acc_refresh(TB, NC, NetW W, THR const Position &p, int persp, ACC i16 *a
 // dst = src + added rows - removed rows (piece-square rows 16-bit, extra rows 8-bit).
 FN void acc_update(NetW W, ACC const i16 *src, ACC i16 *dst, THR const u32 *psq_add, int npa, THR const u32 *psq_sub, int nps,
                    THR const u16 *x_add, int nxa, THR const u16 *x_sub, int nxs, int lane, int lanes) {
+#ifdef PROF_NO_ACC
+    return;
+#endif
     for (int i = lane; i < NN_H; i += lanes) {
         i16 v = src[i];
         for (int k = 0; k < npa; k++) v = (i16)(v + W.ft_w[(size_t)psq_add[k] * NN_H + i]);

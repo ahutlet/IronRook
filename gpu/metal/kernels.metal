@@ -51,3 +51,39 @@ kernel void eval_kernel(constant Tables &T [[buffer(0)]],
     for (int j = 0; j < NN_L1; j++) z[j] = simd_sum(z[j]);
     if (lane == 0) out[gid] = nn_tail(N, b, z);
 }
+
+kernel void game_sizes_kernel(device uint *out [[buffer(0)]], uint i [[thread_position_in_grid]]) {
+    if (i == 0) {
+        out[0] = sizeof(Game);
+        out[1] = sizeof(DataGame);
+        out[2] = sizeof(DgConfig);
+        out[3] = sizeof(NetConst);
+    }
+}
+
+// Self-play: one SIMD-group (32 threads) per game, each launch advancing
+// every game by up to `budget` nodes. Finished games wait in DG_OVER until
+// the host has written them out and set them back to DG_NEW.
+kernel void gen_kernel(constant Tables &T [[buffer(0)]],
+                       constant NetConst &N [[buffer(1)]],
+                       device const short *ft_w [[buffer(2)]],
+                       device const short *ft_b [[buffer(3)]],
+                       device const char *x_w [[buffer(4)]],
+                       device const char *l1_w [[buffer(5)]],
+                       device Game *games [[buffer(6)]],
+                       device DataGame *dgs [[buffer(7)]],
+                       constant DgConfig &cfg [[buffer(8)]],
+                       constant uint &budget [[buffer(9)]],
+                       constant uint &count [[buffer(10)]],
+                       uint gid [[threadgroup_position_in_grid]],
+                       uint lane [[thread_index_in_simdgroup]]) {
+    if (gid >= count) return;
+    device DataGame &d = dgs[gid];
+    if (d.state == DG_OVER) return;
+    NetW W;
+    W.ft_w = ft_w;
+    W.ft_b = ft_b;
+    W.x_w = x_w;
+    W.l1_w = l1_w;
+    dg_step(T, N, W, games[gid], d, cfg, budget, (int)lane, 32);
+}
