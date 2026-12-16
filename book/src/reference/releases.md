@@ -5,6 +5,18 @@ IronRook's own test games (one version against the previous), with 95%
 error margins and the time control used. The downloads are on the
 [releases page](https://github.com/ahutlet/IronRook/releases).
 
+## 1.2.1, 16 December 2026
+
+Bench: `804645 nodes`. Plays exactly like 1.2.0 (same network and search).
+
+- **A short option list:** the UCI handshake lists 19 options instead of
+  307, the usual ones plus three time-management options for online play.
+  The search's internal tuning values are still set by `setoption`;
+  `IRONROOK_ALL_OPTIONS=1` lists them ([all options](./all-options.md)).
+- **Self-play:** `datagen` takes `unique_starts=1`, which never plays the
+  same start position twice in a run.
+- The macOS build is made by the release workflow again.
+
 ## 1.2.0, 13 December 2026
 
 Bench: `804645 nodes`.
