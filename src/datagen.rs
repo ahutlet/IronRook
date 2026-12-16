@@ -49,6 +49,11 @@ pub struct Config {
     /// so that a repeated opening still leads to a different game (with a
     /// fixed node count the search is deterministic).
     pub node_jitter_pct: u64,
+    /// Never play the same start position twice in one run (starts already
+    /// in the output file count): repeated openings (the plausible ones
+    /// converge) give exact duplicate games, which unpack drops, or
+    /// near-duplicates. A repeat draws a new opening instead.
+    pub unique_starts: bool,
     pub hash_mb: usize,
     /// Win adjudication: |score| >= `win_score` for `win_plies` plies in a
     /// row (one side). Draw adjudication: from ply `draw_ply`, |score| <=
@@ -87,6 +92,7 @@ impl Config {
             plausible_extra_plies: 4,
             plausible_random_first: 2,
             node_jitter_pct: 20,
+            unique_starts: false,
             hash_mb: 16,
             win_score: 2000,
             win_plies: 4,
@@ -113,6 +119,7 @@ impl Config {
                 "plausible_extra" => c.plausible_extra_plies = num()? as usize,
                 "plausible_random_first" => c.plausible_random_first = num()? as usize,
                 "node_jitter" => c.node_jitter_pct = num()?.min(90),
+                "unique_starts" => c.unique_starts = num()? != 0,
                 "hash" => c.hash_mb = num()? as usize,
                 "win_score" => c.win_score = num()? as i32,
                 "win_plies" => c.win_plies = num()?.max(1) as i32,
@@ -165,6 +172,26 @@ struct Stats {
     white: AtomicU64,
     draws: AtomicU64,
     black: AtomicU64,
+}
+
+/// Openings redrawn because their start was already played (unique_starts).
+static REPEATS: AtomicU64 = AtomicU64::new(0);
+
+/// A start position's key as it appears in a games file: the header bytes
+/// without the result (board, side, counters, castling, en passant).
+fn start_key(head: &[u8]) -> u64 {
+    use std::hash::Hasher;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    h.write(&head[..28]);
+    h.write(&head[29..32]);
+    h.finish()
+}
+
+fn start_key_of(pos: &Position) -> u64 {
+    let mut head = pack(pos, 0, Move::NULL);
+    head[29] = pos.castling;
+    head[30..32].copy_from_slice(&(pos.ep as u16).to_le_bytes());
+    start_key(&head)
 }
 
 /// A game-ending repetition, by the rule the search applies to positions from
@@ -367,26 +394,42 @@ fn plausible_move(pos: &Position, list: &MoveList, margin: i32, rng: &mut Rng) -
 }
 
 /// Plays one game, or None if the random opening was unusable.
-fn play_game(cfg: &Config, rng: &mut Rng, searcher: &mut Searcher, shared: &Shared) -> Option<GameData> {
-    let mut pos = Position::from_fen(START_FEN).unwrap();
+fn play_game(cfg: &Config, rng: &mut Rng, searcher: &mut Searcher, shared: &Shared, starts: Option<&Mutex<std::collections::HashSet<u64>>>) -> Option<GameData> {
+    let mut pos;
     let mut game: Vec<u64> = Vec::with_capacity(512);
     let mut list;
 
     let plausible = (rng.next() % 100) < cfg.plausible_pct;
-    let plies = cfg.random_plies + rng.below(2) + if plausible { cfg.plausible_extra_plies } else { 0 };
-    for i in 0..plies {
-        list = MoveList::new();
-        generate_all(&pos, &mut list);
-        if list.is_empty() {
-            return None;
+    // With unique starts, a start already played is redrawn as an opening of
+    // the same kind (plausible ones repeat; random ones almost never), so the
+    // mix of kinds stays as configured. After many tries a repeat is kept.
+    let mut tries = 0;
+    let mut plies;
+    loop {
+        pos = Position::from_fen(START_FEN).unwrap();
+        game.clear();
+        plies = cfg.random_plies + rng.below(2) + if plausible { cfg.plausible_extra_plies } else { 0 };
+        for i in 0..plies {
+            list = MoveList::new();
+            generate_all(&pos, &mut list);
+            if list.is_empty() {
+                return None;
+            }
+            let m = if plausible && i >= cfg.plausible_random_first {
+                plausible_move(&pos, &list, cfg.plausible_margin, rng)
+            } else {
+                list.get(rng.below(list.len()))
+            };
+            game.push(pos.hash);
+            pos.make(m);
         }
-        let m = if plausible && i >= cfg.plausible_random_first {
-            plausible_move(&pos, &list, cfg.plausible_margin, rng)
-        } else {
-            list.get(rng.below(list.len()))
-        };
-        game.push(pos.hash);
-        pos.make(m);
+        tries += 1;
+        match starts {
+            Some(s) if tries < 64 && !s.lock().unwrap().insert(start_key_of(&pos)) => {
+                REPEATS.fetch_add(1, Relaxed);
+            }
+            _ => break,
+        }
     }
 
     shared.tt.clear();
@@ -494,11 +537,19 @@ pub fn run(cfg: Config) {
     if let Some(dir) = cfg.out.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
+    let mut known = std::collections::HashSet::new();
     if cfg.games_format {
         // Resuming after an abrupt stop: drop a partial last game, or the
         // games appended after it would be misread.
         if let Ok(bytes) = std::fs::read(&cfg.out) {
             let whole = GameData::complete_len(&bytes);
+            if cfg.unique_starts {
+                let mut i = 0;
+                while i + GAME_HEADER <= whole {
+                    known.insert(start_key(&bytes[i..i + 32]));
+                    i += GAME_HEADER + 4 * u16::from_le_bytes([bytes[i + 32], bytes[i + 33]]) as usize;
+                }
+            }
             if whole < bytes.len() {
                 let f = OpenOptions::new().write(true).open(&cfg.out).expect("open output file");
                 f.set_len(whole as u64).expect("trim a partial game");
@@ -509,6 +560,10 @@ pub fn run(cfg: Config) {
     let file = OpenOptions::new().create(true).append(true).open(&cfg.out).expect("open output file");
     let existing = if cfg.games_format { 0 } else { file.metadata().map(|m| m.len()).unwrap_or(0) / RECORD_SIZE as u64 };
     let out = Mutex::new(file);
+    if cfg.unique_starts {
+        println!("datagen: unique starts, {} already in {}", known.len(), cfg.out.display());
+    }
+    let starts = cfg.unique_starts.then(|| Mutex::new(known));
     let tree_out = (cfg.tree > 0).then(|| {
         let p = PathBuf::from(format!("{}.tree", cfg.out.display()));
         Mutex::new(OpenOptions::new().create(true).append(true).open(&p).expect("open tree sample file"))
@@ -529,7 +584,7 @@ pub fn run(cfg: Config) {
 
     std::thread::scope(|s| {
         for t in 0..cfg.threads {
-            let (cfg, out, stats, done, tree_out) = (&cfg, &out, &stats, &done, &tree_out);
+            let (cfg, out, stats, done, tree_out, starts) = (&cfg, &out, &stats, &done, &tree_out, starts.as_ref());
             std::thread::Builder::new()
                 .stack_size(64 << 20)
                 .spawn_scoped(s, move || {
@@ -538,7 +593,7 @@ pub fn run(cfg: Config) {
                     let mut searcher = Box::new(Searcher::new());
                     searcher.print_info = false;
                     while !done.load(Relaxed) {
-                        let Some(g) = play_game(cfg, &mut rng, &mut searcher, &shared) else {
+                        let Some(g) = play_game(cfg, &mut rng, &mut searcher, &shared, starts) else {
                             continue;
                         };
                         let bytes = if cfg.games_format { g.compact() } else { g.records() };
@@ -570,7 +625,7 @@ pub fn run(cfg: Config) {
                 let g = stats.games.load(Relaxed).max(1);
                 let rate = (n - last.1) as f64 / last.0.elapsed().as_secs_f64();
                 println!(
-                    "{:>7.1} min  {} positions  {:.0}/s  {} games  white {:.1}% draw {:.1}% black {:.1}%",
+                    "{:>7.1} min  {} positions  {:.0}/s  {} games  white {:.1}% draw {:.1}% black {:.1}%{}",
                     start.elapsed().as_secs_f64() / 60.0,
                     n,
                     rate,
@@ -578,6 +633,7 @@ pub fn run(cfg: Config) {
                     100.0 * stats.white.load(Relaxed) as f64 / g as f64,
                     100.0 * stats.draws.load(Relaxed) as f64 / g as f64,
                     100.0 * stats.black.load(Relaxed) as f64 / g as f64,
+                    if cfg.unique_starts { format!("  repeated starts redrawn {}", REPEATS.load(Relaxed)) } else { String::new() },
                 );
                 last = (Instant::now(), n);
             }
@@ -1032,6 +1088,29 @@ pub fn unpack_all(out_dir: &str, val_ppm: u64, tb: Option<&str>, inputs: &[Strin
 mod tests {
     use super::*;
 
+    /// A start's key from a games file equals the key of the position the
+    /// game started from (castling and en passant included).
+    #[test]
+    fn start_key_matches_the_file() {
+        crate::attacks::init();
+        for fen in [
+            START_FEN,
+            "rnbqkbnr/ppp1p1pp/8/3pPp2/8/8/PPPP1PPP/RNBQKBNR w KQkq f6 0 3",
+            "r3k2r/8/8/8/8/8/8/R3K2R b Kq - 7 30",
+        ] {
+            let start = Position::from_fen(fen).unwrap();
+            let g = GameData { start: start.clone(), moves: vec![(Move::NULL, 0)], result: 2, tree: Vec::new() };
+            let bytes = g.compact();
+            assert_eq!(start_key(&bytes[..32]), start_key_of(&start), "{fen}");
+            let mut other = g;
+            other.result = 0;
+            assert_eq!(start_key(&other.compact()[..32]), start_key_of(&start), "result is not part of the key");
+        }
+        let a = Position::from_fen("rnbqkbnr/ppp1p1pp/8/3pPp2/8/8/PPPP1PPP/RNBQKBNR w KQkq f6 0 3").unwrap();
+        let b = Position::from_fen("rnbqkbnr/ppp1p1pp/8/3pPp2/8/8/PPPP1PPP/RNBQKBNR w KQkq - 0 3").unwrap();
+        assert_ne!(start_key_of(&a), start_key_of(&b), "en passant square counts");
+    }
+
     /// Games end on the third occurrence of a position (with RepThreefold on,
     /// the default), not the second.
     #[test]
@@ -1064,7 +1143,7 @@ mod tests {
         let mut rng = Rng(42);
         let mut games = Vec::new();
         while games.len() < 4 {
-            if let Some(g) = play_game(&cfg, &mut rng, &mut searcher, &shared) {
+            if let Some(g) = play_game(&cfg, &mut rng, &mut searcher, &shared, None) {
                 games.push(g);
             }
         }
