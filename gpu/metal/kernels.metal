@@ -89,17 +89,20 @@ kernel void gen_kernel(constant Tables &T [[buffer(0)]],
     W.l1_w = l1_w;
     uint base = gid - lane;
     bool valid = gid < count;
-    uint used = 0;
+    // `budget` counts real search nodes; the pass cap ends launches whose
+    // games spend passes on network work only (openings).
+    uint used = 0, passes = 0;
     for (;;) {
+        passes++;
         if (valid && dgs[gid].state != DG_OVER && used < budget && !games[gid].pending)
-            used += dg_step(T, N, games[gid], h, dgs[gid], cfg, budget - used) + 1;
+            used += dg_step(T, N, games[gid], h, dgs[gid], cfg, budget - used);
         simdgroup_barrier(mem_flags::mem_device);
         for (uint k = 0; k < 32; k++) {
             uint gk = base + k;
             if (gk < count && games[gk].pending) nn_exec(N, W, games[gk], (int)lane, 32);
         }
         simdgroup_barrier(mem_flags::mem_device);
-        bool finished = !valid || dgs[gid].state == DG_OVER || used >= budget;
+        bool finished = !valid || dgs[gid].state == DG_OVER || used >= budget || passes >= 4 * budget;
         if (simd_all(finished)) break;
     }
 }

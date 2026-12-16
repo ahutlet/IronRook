@@ -125,12 +125,13 @@ struct SharedHist {
     i16 cont[PIECE_SQ * PIECE_SQ];
     i16 corr_pawn[2 * CORR_SIZE];
     i16 corr_np[4 * CORR_SIZE];
+    i16 corr_cont[PIECE_SQ * PIECE_SQ];  // by the last two moves' keys
 };
 #define SH DEV SharedHist &h
 
 struct SearchState {
     u32 nodes, soft, hard;
-    i32 depth, asp_alpha, asp_beta, asp_delta;
+    i32 depth, asp_alpha, asp_beta, asp_delta, asp_depth;
     i32 best_score;
     u16 best_move;
     u8 done, pad;
@@ -342,11 +343,18 @@ FN int threat_bonus(TB, THR const Position &p, Move m) {
 }
 
 // ---- correction history (pawn and non-pawn, as the engine) ----
-FN int correction(SH, THR const Position &p) {
+FN int cont_corr_index(GM, int ply) {
+    if (ply < 2 || g.cont_key[ply - 1] == NO_KEY || g.cont_key[ply] == NO_KEY) return -1;
+    return (int)g.cont_key[ply - 1] * PIECE_SQ + (int)g.cont_key[ply];
+}
+
+FN int correction(GM, SH, int ply, THR const Position &p) {
     int pawn = h.corr_pawn[p.stm * CORR_SIZE + (int)(p.pawn_hash & (CORR_SIZE - 1))];
     int np = (h.corr_np[(p.stm * 2 + WHITE) * CORR_SIZE + (int)(p.np_hash[WHITE] & (CORR_SIZE - 1))] +
               h.corr_np[(p.stm * 2 + BLACK) * CORR_SIZE + (int)(p.np_hash[BLACK] & (CORR_SIZE - 1))]) / 2;
-    return (124 * pawn + 154 * np) / (256 * CORR_GRAIN);
+    int ci = cont_corr_index(g, ply);
+    int cont = ci >= 0 ? h.corr_cont[ci] : 0;
+    return (124 * pawn + 154 * np + 63 * cont) / (256 * CORR_GRAIN);
 }
 
 FN void corr_blend(DEV i16 &c, int diff, int w) {
@@ -354,8 +362,10 @@ FN void corr_blend(DEV i16 &c, int diff, int w) {
     c = (i16)(v > CORR_MAX ? CORR_MAX : v < -CORR_MAX ? -CORR_MAX : v);
 }
 
-FN void update_correction(SH, THR const Position &p, int diff, int depth) {
+FN void update_correction(GM, SH, int ply, THR const Position &p, int diff, int depth) {
     int w = depth + 1 < 14 ? depth + 1 : 14;
+    int ci = cont_corr_index(g, ply);
+    if (ci >= 0) corr_blend(h.corr_cont[ci], diff, w);
     corr_blend(h.corr_pawn[p.stm * CORR_SIZE + (int)(p.pawn_hash & (CORR_SIZE - 1))], diff, w);
     corr_blend(h.corr_np[(p.stm * 2 + WHITE) * CORR_SIZE + (int)(p.np_hash[WHITE] & (CORR_SIZE - 1))], diff, w);
     corr_blend(h.corr_np[(p.stm * 2 + BLACK) * CORR_SIZE + (int)(p.np_hash[BLACK] & (CORR_SIZE - 1))], diff, w);
@@ -598,6 +608,27 @@ FN void nn_exec(NC, NetW W, GM, int lane, int lanes) {
             }
         }
         for (int j = 0; j < NN_L1; j++) z[j] = lanes_sum(z[j]);
+#if defined(__METAL_VERSION__)
+        // The float tail split over the SIMD-group: thread k computes L2
+        // output k (its sum in the engine's order), then the output's tree
+        // sum pairs lanes exactly as the engine pairs array halves.
+        if (lanes == 32) {
+            float h1[NN_L1];
+            for (int j = 0; j < NN_L1; j++) {
+                float c = fadd(fmul((float)z[j], N.l1_s[b][j]), N.l1_b[b][j]);
+                c = c < 0.0f ? 0.0f : c > 1.0f ? 1.0f : c;
+                h1[j] = fmul(c, c);
+            }
+            int k = lane;
+            float z2 = N.l2_b[b][k];
+            for (int j = 0; j < NN_L1; j++) z2 = fadd(z2, fmul(h1[j], N.l2_w[b][k][j]));
+            float c = z2 < 0.0f ? 0.0f : z2 > 1.0f ? 1.0f : z2;
+            float t = fmul(fmul(c, c), N.l3_w[b][k]);
+            for (ushort w = NN_L2 / 2; w >= 1; w /= 2) t = fadd(t, simd_shuffle_down(t, w));
+            float out = simd_broadcast(t, 0);
+            g.eval_result = (int)fmul(fadd(N.l3_b[b], out), 400.0f);
+        } else
+#endif
         g.eval_result = nn_tail(N, b, z);
     }
 #if defined(DEBUG_SEARCH) && !defined(__METAL_VERSION__) && !defined(__CUDA_ARCH__)
@@ -611,9 +642,9 @@ FN void nn_exec(NC, NetW W, GM, int lane, int lanes) {
 
 // The network's score as the search uses it: corrected, faded towards a
 // draw as the fifty-move counter runs, kept clear of mate scores.
-FN int corrected_eval(SH, THR const Position &p, int raw) {
+FN int corrected_eval(GM, SH, int ply, THR const Position &p, int raw) {
     int hm = p.halfmove < 100 ? (int)p.halfmove : 100;
-    int e = (raw + correction(h, p)) * (200 - hm) / 200;
+    int e = (raw + correction(g, h, ply, p)) * (200 - hm) / 200;
     return e > MATE_BOUND - 1 ? MATE_BOUND - 1 : e < -MATE_BOUND + 1 ? -MATE_BOUND + 1 : e;
 }
 
@@ -747,11 +778,11 @@ FN void push_singular(GM, int ply, int depth, int alpha, int beta, Move excl) {
     g.f[ply + 1].excl = excl;
 }
 
-FN void start_root(GM, int depth, int alpha, int beta) {
+FN void start_root(GM, int depth, int alpha, int beta, int search_depth) {
     DEV Frame &r = g.f[0];
     r.alpha = alpha;
     r.beta = beta;
-    r.depth = depth;
+    r.depth = search_depth;
     r.pv = 1;
     r.state = S_ENTER;
     r.skip_quiets = 0;
@@ -760,6 +791,7 @@ FN void start_root(GM, int depth, int alpha, int beta) {
     r.cut = 0;
     g.ply = 0;
     g.s.depth = depth;
+    g.s.asp_depth = search_depth;
     g.s.asp_alpha = alpha;
     g.s.asp_beta = beta;
 }
@@ -770,12 +802,15 @@ FN void root_done(GM, int score) {
     int d = g.s.asp_delta;
     if (score <= g.s.asp_alpha && g.s.asp_alpha > -INF) {
         g.s.asp_delta = d + d * 58 / 100;
-        start_root(g, g.s.depth, score - d > -INF ? score - d : -INF, g.s.asp_beta);
+        start_root(g, g.s.depth, score - d > -INF ? score - d : -INF, g.s.asp_beta, g.s.depth);
         return;
     }
     if (score >= g.s.asp_beta && g.s.asp_beta < INF) {
         g.s.asp_delta = d + d * 58 / 100;
-        start_root(g, g.s.depth, g.s.asp_alpha, score + d < INF ? score + d : INF);
+        int sd = g.s.asp_depth - 1;
+        if (sd < g.s.depth - 3) sd = g.s.depth - 3;
+        if (sd < 1) sd = 1;
+        start_root(g, g.s.depth, g.s.asp_alpha, score + d < INF ? score + d : INF, sd);
         return;
     }
     g.s.best_move = g.f[0].best_move;
@@ -786,8 +821,8 @@ FN void root_done(GM, int score) {
     }
     int nd = g.s.depth + 1;
     g.s.asp_delta = 16;
-    if (nd >= 4 && score > -MATE_BOUND && score < MATE_BOUND) start_root(g, nd, score - 16, score + 16);
-    else start_root(g, nd, -INF, INF);
+    if (nd >= 4 && score > -MATE_BOUND && score < MATE_BOUND) start_root(g, nd, score - 16, score + 16, nd);
+    else start_root(g, nd, -INF, INF, nd);
 }
 
 // Hands `score` to the parent frame (or ends the root search).
@@ -814,7 +849,7 @@ FN void search_start(TB, NC, GM, THR const Position &root, u32 soft, u32 hard) {
     g.s.asp_delta = 16;
     for (int i = 0; i <= MAX_PLY; i++) g.killers[i][0] = g.killers[i][1] = MOVE_NULL;
     g.cont_key[0] = (u16)NO_KEY;
-    start_root(g, 1, -INF, INF);
+    start_root(g, 1, -INF, INF, 1);
 }
 
 FN void clear_game_tables(GM) {
@@ -910,7 +945,7 @@ FN u32 search_step(TB, NC, GM, SH, u32 budget) {
             Position p = g.pos[ply];
             bool qs = state == S_Q_EVAL;
             int alpha = f.alpha, beta = f.beta;
-            f.static_eval = f.in_check ? NO_EVAL : corrected_eval(h, p, f.raw_eval);
+            f.static_eval = f.in_check ? NO_EVAL : corrected_eval(g, h, ply, p, f.raw_eval);
             int eval = f.static_eval;
             if (!NO_TTEVAL && !f.in_check && f.tt_bound &&
                 ((f.tt_bound == B_LOWER && f.tt_score > eval) || (f.tt_bound == B_UPPER && f.tt_score < eval) || f.tt_bound == B_EXACT) &&
@@ -944,7 +979,15 @@ FN u32 search_step(TB, NC, GM, SH, u32 budget) {
                 continue;
             }
 
-            f.improving = (ply >= 2 && !f.in_check && g.f[ply - 2].static_eval != NO_EVAL && f.static_eval > g.f[ply - 2].static_eval) ? 1 : 0;
+            // Hindsight extension: reduced a lot to get here, yet neither side
+            // stands well: search this node one deeper.
+            if (!f.in_check && f.excl == MOVE_NULL && ply >= 1 && g.f[ply - 1].ckind == C_RED && g.f[ply - 1].red >= 3 &&
+                g.f[ply - 1].static_eval != NO_EVAL && f.static_eval + g.f[ply - 1].static_eval <= 0)
+                f.depth++;
+            if (f.in_check || ply < 2) f.improving = 0;
+            else if (g.f[ply - 2].static_eval == NO_EVAL)  // two plies back was in check: compare with four back
+                f.improving = (ply < 4 || g.f[ply - 4].static_eval == NO_EVAL || f.static_eval > g.f[ply - 4].static_eval) ? 1 : 0;
+            else f.improving = f.static_eval > g.f[ply - 2].static_eval ? 1 : 0;
             if (!f.pv && !f.in_check && ply > 0) {
                 // Reverse futility pruning.
                 if (!NO_RFP && f.depth <= 2 && eval - 118 * (f.depth - f.improving) >= beta && eval < MATE_BOUND && eval > -MATE_BOUND) {
@@ -1083,7 +1126,7 @@ FN u32 search_step(TB, NC, GM, SH, u32 budget) {
                 if (f.excl == MOVE_NULL) tt_store(g, p.hash, f.depth, bound, f.best_move, f.best, f.raw_eval, ply);
                 if (f.excl == MOVE_NULL && !f.in_check && (f.best_move == MOVE_NULL || !m_noisy(f.best_move)) && f.best < MATE_BOUND && f.best > -MATE_BOUND &&
                     !(bound == B_UPPER && f.best >= f.static_eval))
-                    update_correction(h, p, f.best - f.static_eval, f.depth);
+                    update_correction(g, h, ply, p, f.best - f.static_eval, f.depth);
                 ret(g, f.best);
                 continue;
             }
@@ -1165,7 +1208,7 @@ FN u32 search_step(TB, NC, GM, SH, u32 budget) {
                 int frac = (f.pv ? 0 : 1215) - (f.improving ? 1165 : 0) - (gives_check ? 949 : 0) - (f.in_check ? 1070 : 0);
                 if (quiet && (m == g.killers[ply][0] || m == g.killers[ply][1])) frac -= 1126;
                 if (!f.in_check) {
-                    int ca = correction(h, p);
+                    int ca = correction(g, h, ply, p);
                     frac -= (ca < 0 ? -ca : ca) * 6;
                 }
                 r += frac / 1024;
@@ -1219,6 +1262,10 @@ FN u32 search_step(TB, NC, GM, SH, u32 budget) {
                     if (score >= f.beta) {
                         Position p = g.pos[ply];
                         int bonus = stat_bonus(f.depth), malus = stat_malus(f.depth);
+                        // A fail high is only a lower bound: pull it toward beta,
+                        // less so the deeper the search that found it.
+                        if (ply > 0 && score < MATE_BOUND && score > -MATE_BOUND && f.beta < MATE_BOUND && f.beta > -MATE_BOUND)
+                            score = (score * f.depth + f.beta) / (f.depth + 1);
                         if (!m_noisy(m)) {
                             if (g.killers[ply][0] != m) {
                                 g.killers[ply][1] = g.killers[ply][0];
@@ -1234,7 +1281,7 @@ FN u32 search_step(TB, NC, GM, SH, u32 budget) {
                             if (f.caps[i] != m) update_capture(g, p, f.caps[i], -malus);
                         if (f.excl == MOVE_NULL) tt_store(g, p.hash, f.depth, B_LOWER, m, score, f.raw_eval, ply);
                         if (f.excl == MOVE_NULL && !f.in_check && !m_noisy(m) && score < MATE_BOUND && score > -MATE_BOUND && score > f.static_eval)
-                            update_correction(h, p, score - f.static_eval, f.depth);
+                            update_correction(g, h, ply, p, score - f.static_eval, f.depth);
                         ret(g, score);
                         continue;
                     }

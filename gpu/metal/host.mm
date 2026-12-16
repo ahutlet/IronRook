@@ -357,7 +357,10 @@ static int gpu_gen(Gpu &g, const std::string &net_path, const std::string &out_p
         double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         if (s - last_report >= 10 || s >= seconds) {
             last_report = s;
-            printf("%6.0f s: %ld games, %ld positions (%.0f/s), %ld launches (%.0f ms each)\n", s, done, positions, positions / s, launches,
+            u64 made = 0, snodes = 0, searches = 0;
+            for (int i = 0; i < games; i++) made += dg[i].made, snodes += dg[i].search_nodes, searches += dg[i].searches;
+            printf("%6.0f s: %ld games done; %llu training positions made (%.0f/s); %.2fM search nodes/s; %llu searches (%.0f nodes each); %.0f ms per launch\n",
+                   s, done, (unsigned long long)made, made / s, snodes / s / 1e6, (unsigned long long)searches, searches ? (double)snodes / searches : 0.0,
                    gpu_s / launches * 1000);
             fflush(stdout);
         }

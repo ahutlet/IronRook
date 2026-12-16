@@ -37,6 +37,9 @@ struct DataGame {
     u32 games_done, rejected;
     u32 pl_k, pl_n;  // plausible-move scoring: next candidate, candidates
     i32 pl_best;
+    u32 searches;      // statistics: searches finished,
+    u32 search_nodes;  // their nodes (wraps; read as a rate),
+    u32 made;          // training positions recorded so far (all games of this slot)
     Position cur;
     Position start;
     Move moves[DG_MAX_MOVES];
@@ -201,8 +204,10 @@ FN u32 dg_step(TB, NC, GM, SH, DG, CSTC DgConfig &cfg, u32 budget) {
             continue;
         }
         if (d.state == DG_FIRST || d.state == DG_SEARCH) {
-            used += search_step(T, N, g, h, budget - used) + 1;
+            used += search_step(T, N, g, h, budget - used);
             if (!g.s.done) continue;
+            d.searches++;
+            d.search_nodes += g.s.nodes;
             int score = g.s.best_score;
             if (d.state == DG_FIRST) {
                 if (score > 1000 || score < -1000) {
@@ -243,6 +248,7 @@ FN u32 dg_step(TB, NC, GM, SH, DG, CSTC DgConfig &cfg, u32 budget) {
                 d.moves[d.n] = m;
                 d.scores[d.n] = trainable ? (i16)white : (i16)SKIP_SCORE;
                 d.n++;
+                d.made += trainable ? 1u : 0u;
             }
             dg_push_key(g, p.hash);
             make_move(T, p, m);

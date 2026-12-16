@@ -192,7 +192,10 @@ static int gen_games(const char *out_path, int games, u32 nodes, u64 seed) {
     for (int k = 0; k < games; k++) {
         while (d->state != DG_OVER) {
             nn_exec(NET.c, W, *g, 0, 1);
+            u32 st = d->state;
             nodes_total += dg_step(T, NET.c, *g, *sh, *d, cfg, 1u << 30);
+            if ((st == DG_SEARCH || st == DG_FIRST) && g->s.done && getenv("GEN_TRACE"))
+                fprintf(stderr, "search: %u nodes (soft %u), depth %d, score %d\n", g->s.nodes, g->s.soft, g->s.depth, g->s.best_score);
         }
         append_compact(*d, out);
         res[d->result]++;
@@ -204,6 +207,7 @@ static int gen_games(const char *out_path, int games, u32 nodes, u64 seed) {
     FILE *f = fopen(out_path, "wb");
     fwrite(out.data(), 1, out.size(), f);
     fclose(f);
+    printf("searches: %u, %.0f nodes each on average\n", d->searches, (double)d->search_nodes / (d->searches ? d->searches : 1));
     printf("%d games (white %d, draws %d, black %d, %u rejected openings): %ld plies, %ld training positions, %zu bytes; %.1f s, %.0f positions/s, ~%.0fk nodes/s\n",
            games, res[2], res[1], res[0], d->rejected, plies, positions, out.size(), s, positions / s, nodes_total / s / 1000);
     return 0;
