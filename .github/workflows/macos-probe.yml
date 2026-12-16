@@ -1,0 +1,15 @@
+name: macOS runner probe
+
+# Temporary: checks which hosted macOS runner labels pick up jobs.
+on:
+  workflow_dispatch:
+
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, macos-15, macos-14]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - run: uname -a && sw_vers && sysctl -n machdep.cpu.brand_string
