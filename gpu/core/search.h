@@ -159,6 +159,8 @@ struct Game {
     u32 pending;     // requests waiting for nn_exec
     u32 eval_req, eval_ply, eval_stm, eval_bucket;
     i32 eval_result;  // the network's raw score (side to move)
+    u32 eval_valid;   // eval_result belongs to the position with key eval_hash
+    u64 eval_hash;
     i32 ply;
     i32 hist_n;              // game positions before the root (hist_keys)
     u64 hist_keys[HIST_KEYS];
@@ -405,6 +407,8 @@ FN void request_both_refresh(TB, NC, GM, int dst, THR const Position &p) {
 
 FN void request_eval(GM, int ply, THR const Position &p) {
     g.eval_req = 1;
+    g.eval_valid = 0;
+    g.eval_hash = p.hash;
     g.eval_ply = (u32)ply;
     g.eval_stm = p.stm;
     g.eval_bucket = (u32)out_bucket(occ_of(p));
@@ -444,6 +448,9 @@ FN void make_child(TB, NC, GM, int ply, THR const Position &p, Move m, THR Posit
     }
     g.pos[ply + 1] = c;
     g.cont_key[ply + 1] = (u16)piece_key(p, m);
+    // The child's score too, from the update's registers (nearly free); the
+    // child takes it if it needs one.
+    if (!in_check(c)) request_eval(g, ply + 1, c);
     g.pending = 1;
 }
 
@@ -522,6 +529,14 @@ static void nn_debug_check(NC, NetW W, GM) {
 
 FN void nn_exec(NC, NetW W, GM, int lane, int lanes) {
     if (!g.pending) return;
+    // A score of the ply the updates produce is taken from the registers as
+    // each perspective is finished (no second read of the accumulators).
+    i32 z[NN_L1];
+    for (int j = 0; j < NN_L1; j++) z[j] = 0;
+    int fused = 0;  // perspectives scored on the way
+    int ebucket = (int)g.eval_bucket, estm = (int)g.eval_stm;
+    (void)ebucket;
+    (void)estm;
     for (int k = 0; k < 2; k++) {
         DEV NnOp &o = g.ops[k];
         int kind = o.kind;
@@ -560,6 +575,24 @@ FN void nn_exec(NC, NetW W, GM, int lane, int lanes) {
                 }
             }
             for (int t = 0; t < nq; t++) QV_STORE(dst + 4 * (q0 + t * lanes), v[t]);
+#if defined(__METAL_VERSION__)
+            // lanes == 32: this thread's quads are q0 + 32t, t = 0..7; quads
+            // t < 4 are first-half lanes, t + 4 their pairwise partners.
+            if (g.eval_req && (int)g.eval_ply == (int)o.dst && lanes == 32) {
+                int side = persp == estm ? 0 : 1;
+                DEV const i8 *w = W.l1_w + (size_t)ebucket * NN_L1 * NN_H + side * NN_HALF;
+                for (int t = 0; t < 4; t++) {
+                    int q = q0 + t * lanes;
+                    int4 xv = clamp(int4(v[t]), 0, 255), yv = clamp(int4(v[t + 4]), 0, 255);
+                    int4 sv = (xv * yv + 256) >> 9;
+                    for (int j = 0; j < NN_L1; j++) {
+                        int4 tt = sv * int4(*(DEV const char4 *)(w + (size_t)j * NN_H + 4 * q));
+                        z[j] += tt.x + tt.y + tt.z + tt.w;
+                    }
+                }
+                if (q0 == lane) fused |= 1 << persp;
+            }
+#endif
         }
     }
 #ifdef PROF_NO_EVAL
@@ -568,9 +601,8 @@ FN void nn_exec(NC, NetW W, GM, int lane, int lanes) {
 #endif
     if (g.eval_req) {
         int ply = (int)g.eval_ply, stm = (int)g.eval_stm, b = (int)g.eval_bucket;
-        i32 z[NN_L1];
-        for (int j = 0; j < NN_L1; j++) z[j] = 0;
         for (int side = 0; side < 2; side++) {
+            if (fused & (1 << (side == 0 ? stm : stm ^ 1))) continue;  // done from registers
             DEV const i16 *acc = g.acc[ply][side == 0 ? stm : stm ^ 1];
             DEV const i8 *w = W.l1_w + (size_t)b * NN_L1 * NN_H + side * NN_HALF;
             // First-half quads of this thread; partners 128 quads on.
@@ -618,6 +650,7 @@ FN void nn_exec(NC, NetW W, GM, int lane, int lanes) {
         } else
 #endif
         g.eval_result = nn_tail(N, b, z);
+        g.eval_valid = 1;
     }
 #if defined(DEBUG_SEARCH) && !defined(__METAL_VERSION__) && !defined(__CUDA_ARCH__)
     nn_debug_check(N, W, g);
@@ -916,6 +949,8 @@ FN u32 search_step(TB, NC, GM, SH, u32 budget) {
             if (!f.in_check) {
                 if (hit && e.eval != NO_EVAL) {
                     f.raw_eval = e.eval;
+                } else if (g.eval_valid && (int)g.eval_ply == ply && g.eval_hash == p.hash) {
+                    f.raw_eval = g.eval_result;
                 } else {
                     request_eval(g, ply, p);
                     f.state = qs ? S_Q_EVAL : S_EVAL;
