@@ -16,6 +16,12 @@ export default defineConfig({
     ["link", { rel: "icon", type: "image/png", href: "/docs/images/logo.png" }],
     ["meta", { name: "theme-color", content: "#191d22" }],
   ],
+  // Each page names its own address (the one in the sitemap) as the canonical one.
+  transformPageData(pageData) {
+    const path = pageData.relativePath.replace(/(^|\/)index\.md$/, "$1").replace(/\.md$/, "");
+    pageData.frontmatter.head ??= [];
+    pageData.frontmatter.head.push(["link", { rel: "canonical", href: `https://ironrook.dev/docs/${path}` }]);
+  },
   themeConfig: {
     logo: "/images/logo.png",
     siteTitle: "IronRook Docs",
