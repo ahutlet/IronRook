@@ -1004,7 +1004,16 @@ fn game_id(compact: &[u8]) -> u128 {
 /// games. Writes `<out dir>/<name>.bin` per input and `<out dir>/val.bin`.
 /// With `tb` (Syzygy WDL directories), labels come from the tablebases once a
 /// game reaches them (`GameData::records_tb`).
-pub fn unpack_all(out_dir: &str, val_ppm: u64, tb: Option<&str>, inputs: &[String]) {
+///
+/// With `shuffle = Some((mem_gb, seed))` the training records are written in
+/// a uniformly random order to one `<out dir>/train.bin` instead of one file
+/// per input: each record goes to one of k random bucket files as it is
+/// unpacked (k chosen so a bucket fits in `mem_gb` with room to spare), then
+/// each bucket is shuffled in memory and appended, and removed. Unpacked
+/// files otherwise keep each game's positions together, which the trainer's
+/// reader only partly undoes. Disk use stays about one copy of the records.
+/// `val.bin` is the same either way.
+pub fn unpack_all(out_dir: &str, val_ppm: u64, tb: Option<&str>, shuffle: Option<(f64, u64)>, inputs: &[String]) {
     crate::attacks::init();
     if let Some(dirs) = tb {
         let (n, maxp) = crate::tb::init(dirs);
@@ -1021,10 +1030,28 @@ pub fn unpack_all(out_dir: &str, val_ppm: u64, tb: Option<&str>, inputs: &[Strin
     // big an input is (a whole 3 GB file parsed at once needs several times
     // that). IRONROOK_UNPACK_BLOCK (bytes) overrides the block size, for testing.
     let block = std::env::var("IRONROOK_UNPACK_BLOCK").ok().and_then(|v| v.parse().ok()).unwrap_or(256usize << 20);
+    // Shuffle buckets: a games file spends at least 4 bytes on a position, so
+    // its records take at most 8 times its size; buckets average ~70% of the
+    // memory budget for that bound, so the largest still fits.
+    let mut buckets = shuffle.map(|(mem_gb, seed)| {
+        let total_in: u64 = inputs.iter().map(|p| std::fs::metadata(p).expect("games file").len()).sum();
+        let mem = ((mem_gb * 1e9) as u64).max(1 << 20);
+        let k = (total_in * 8).div_ceil(mem * 7 / 10).max(1) as usize;
+        let names: Vec<String> = (0..k).map(|i| format!("{out_dir}/train.bucket{i}")).collect();
+        let files: Vec<_> = names
+            .iter()
+            .map(|n| std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(n).expect("create bucket")))
+            .collect();
+        println!("shuffling through {k} bucket files (seed {seed})");
+        (names, files, Rng(seed ^ 0x5348_5546_464C_4521))
+    });
     for input in inputs {
         let stem = std::path::Path::new(input).file_stem().and_then(|s| s.to_str()).expect("input name").to_string();
         let tmp = format!("{out_dir}/{stem}.bin.part");
-        let mut out = std::io::BufWriter::new(std::fs::File::create(&tmp).expect("create output"));
+        let mut out = match buckets {
+            None => Some(std::io::BufWriter::new(std::fs::File::create(&tmp).expect("create output"))),
+            Some(_) => None,
+        };
         let (mut dups, mut kept, mut pos, mut to_val) = (0usize, 0usize, 0usize, 0usize);
         let mut file = std::fs::File::open(input).expect("open games file");
         let (mut buf, mut eof, mut n_games, mut tail) = (Vec::with_capacity(block.min(1 << 30)), false, 0usize, 0usize);
@@ -1057,7 +1084,16 @@ pub fn unpack_all(out_dir: &str, val_ppm: u64, tb: Option<&str>, inputs: &[Strin
                     to_val += 1;
                     val_pos += r.len() / RECORD_SIZE;
                 } else {
-                    out.write_all(&r).expect("write records");
+                    match (&mut out, &mut buckets) {
+                        (Some(out), _) => out.write_all(&r).expect("write records"),
+                        (None, Some((_, files, rng))) => {
+                            for rec in r.chunks_exact(RECORD_SIZE) {
+                                let k = files.len();
+                                files[rng.below(k)].write_all(rec).expect("write bucket");
+                            }
+                        }
+                        (None, None) => unreachable!(),
+                    }
                     kept += 1;
                     pos += r.len() / RECORD_SIZE;
                 }
@@ -1066,11 +1102,16 @@ pub fn unpack_all(out_dir: &str, val_ppm: u64, tb: Option<&str>, inputs: &[Strin
         if tail > 0 {
             println!("{input}: {tail} bytes of a partial game at the end ignored");
         }
-        out.flush().expect("flush records");
-        drop(out);
-        std::fs::rename(&tmp, format!("{out_dir}/{stem}.bin")).expect("rename output");
+        let dest = if let Some(mut out) = out {
+            out.flush().expect("flush records");
+            drop(out);
+            std::fs::rename(&tmp, format!("{out_dir}/{stem}.bin")).expect("rename output");
+            format!("{out_dir}/{stem}.bin")
+        } else {
+            "the shuffle buckets".to_string()
+        };
         println!(
-            "{input}: {n_games} games, {dups} duplicates of earlier games dropped, {to_val} to validation, {kept} games / {pos} positions to {out_dir}/{stem}.bin"
+            "{input}: {n_games} games, {dups} duplicates of earlier games dropped, {to_val} to validation, {kept} games / {pos} positions to {dest}"
         );
         all_dups += dups;
         all_games += kept;
@@ -1080,6 +1121,29 @@ pub fn unpack_all(out_dir: &str, val_ppm: u64, tb: Option<&str>, inputs: &[Strin
     val.flush().expect("flush val.bin");
     drop(val);
     std::fs::rename(&val_tmp, format!("{out_dir}/val.bin")).expect("rename val.bin");
+    if let Some((names, files, mut rng)) = buckets {
+        for mut f in files {
+            f.flush().expect("flush bucket");
+        }
+        let part = format!("{out_dir}/train.bin.part");
+        let mut w = std::io::BufWriter::with_capacity(8 << 20, std::fs::File::create(&part).expect("create train.bin"));
+        for n in &names {
+            let mut buf = std::fs::read(n).expect("read bucket");
+            let (recs, rest) = buf.as_chunks_mut::<RECORD_SIZE>();
+            assert!(rest.is_empty(), "{n}: not a whole number of records");
+            for i in (1..recs.len()).rev() {
+                recs.swap(i, rng.below(i + 1));
+            }
+            w.write_all(&buf).expect("write train.bin");
+            std::fs::remove_file(n).expect("remove bucket");
+        }
+        w.flush().expect("flush train.bin");
+        drop(w);
+        let got = std::fs::metadata(&part).expect("train.bin").len();
+        assert_eq!(got, (all_pos * RECORD_SIZE) as u64, "train.bin has {got} bytes, expected {all_pos} records; left as {part}");
+        std::fs::rename(&part, format!("{out_dir}/train.bin")).expect("rename train.bin");
+        println!("{out_dir}/train.bin: {all_pos} positions in random order");
+    }
     println!(
         "total: {all_games} training games ({all_pos} positions), {val_games} validation games ({val_pos} positions), {all_dups} duplicates dropped"
     );

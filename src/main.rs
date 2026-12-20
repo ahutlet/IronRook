@@ -40,13 +40,23 @@ fn main() {
             args.get(3).expect("unpack <games file> <records file>"),
         ),
         Some("unpackall") => {
-            let usage = "unpackall <out dir> <validation games per million> [tb=<syzygy dirs>] <games files...>";
-            let tb = args.get(4).and_then(|a| a.strip_prefix("tb="));
+            let usage = "unpackall <out dir> <validation games per million> [tb=<syzygy dirs>] [shuffle=<memory GB>] [seed=<n>] <games files...>";
+            let (mut tb, mut shuffle, mut seed, mut i) = (None, None, 1u64, 4);
+            while let Some((k, v)) = args.get(i).and_then(|a| a.split_once('=')) {
+                match k {
+                    "tb" => tb = Some(v),
+                    "shuffle" => shuffle = Some(v.parse::<f64>().expect(usage)),
+                    "seed" => seed = v.parse().expect(usage),
+                    _ => break,
+                }
+                i += 1;
+            }
             ironrook::datagen::unpack_all(
                 args.get(2).expect(usage),
                 args.get(3).and_then(|v| v.parse().ok()).expect(usage),
                 tb,
-                &args[4 + tb.is_some() as usize..],
+                shuffle.map(|m| (m, seed)),
+                &args[i..],
             )
         }
         Some("tbprobe") => ironrook::tb::tbprobe_cmd(

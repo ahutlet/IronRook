@@ -36,6 +36,25 @@ per million go to `val.bin` (chosen by hash, so whole games), and with `tb=`
 every position the Syzygy tables cover gets their result instead of the
 played one. `ironrook datastats <file>` summarises a record file.
 
+For any long run, shuffle the records while unpacking:
+
+```sh
+ironrook unpackall data/n1 200 tb=/path/to/syzygy shuffle=40 data/*.games
+```
+
+Unpacked files keep each game's positions together, and the trainer's reader
+only mixes runs of them within a 16M-position buffer (about 160k games), so
+neighbouring samples come from the same few games. In a test on the same data
+at 512 wide, the run on shuffled records won by 8.5 Elo, and the game-order
+run's loss had stopped falling halfway through. With `shuffle=<GB>` every
+training record goes to one of a few bucket files as it is unpacked, each
+bucket is then shuffled in memory (about that many GB) and appended to one
+`train.bin`, and the bucket is removed: the result is in uniformly random
+order, the disk holds little more than one copy of the records, and `seed=`
+makes it reproducible. `val.bin` is the same with or without it.
+`ironrook-shuffle` does the same for record files that already exist, but
+needs room for a second copy.
+
 ## 3. Training with bullet
 
 ```sh
@@ -51,6 +70,15 @@ sigmoid output against `(1 - wdl) * sigmoid(score / 400) + wdl * result`
 (`wdl` 0.25). Fine-tuning resumes from a checkpoint: `resume=<dir> lr=...
 final_lr=...`; `ft8=1` trains 8-bit piece-square weights. The threat trainer
 computes its inputs with the engine's own code, so the two cannot disagree.
+
+The threat trainer can also choose which positions train: `filter=1` turns on
+the whole set (no positions in check or with a capture as the recorded move,
+results that agree with the score, 1 in 3 kept at random, fewer opening
+plies, fewer long-decided positions, piece counts balanced). At 512 wide the
+full set gained 14 Elo, and most of that came from the random skip and the
+balance: a run without those two kept little of the gain. Filters and
+shuffled records may overlap (both spread a buffer over more games), so try
+them together on a short 512-wide run before a long one.
 
 Checkpoint directories sort as text (`N1-100` lists before `N1-20`): the last
 one is `ls runs/N1 | sort -t- -k3 -n | tail -1`.
