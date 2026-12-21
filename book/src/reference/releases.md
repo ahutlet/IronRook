@@ -5,6 +5,17 @@ IronRook's own test games (one version against the previous), with 95%
 error margins and the time control used. The downloads are on the
 [releases page](https://github.com/ahutlet/IronRook/releases).
 
+## 1.2.3, 21 December 2026
+
+Bench: `804645 nodes`. Plays exactly like 1.2.0 to 1.2.2.
+
+- **New builds** for 64-bit ARM Linux (Neoverse-N1 and newer: Oracle
+  Ampere, AWS Graviton 2 on, Raspberry Pi 5) and Intel Macs with AVX2.
+- **Self-play:** `datagen` takes `shard=i/n`, which gives each machine its
+  own slice of openings, so machines never play the same opening (with
+  `unique_starts` alone, 9.4% of recent games were still exact copies, almost
+  all of another machine's game).
+
 ## 1.2.2, 21 December 2026
 
 Bench: `804645 nodes`. Plays exactly like 1.2.0 and 1.2.1.
