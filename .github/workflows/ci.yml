@@ -85,3 +85,39 @@ jobs:
         env:
           CARGO_TARGET_DIR: target-verify
           RUSTFLAGS: -C target-cpu=x86-64-v3
+
+  # The same tests and bench signatures on 64-bit ARM: it has its own kernels
+  # (NEON, with and without the dot-product instructions), and until
+  # 2026-12-21 nothing checked them on a push.
+  arm:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Tests (plain NEON)
+        run: cargo test --release
+
+      - name: Tests and build (dot-product instructions)
+        run: cargo test --release && cargo build --release
+        env:
+          RUSTFLAGS: -C target-cpu=neoverse-n1
+
+      - name: Nets
+        run: gh release download nets --pattern '*.nnue' --dir nets
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      - name: Bench signatures (bench.txt)
+        run: |
+          fail=0
+          while read -r net want; do
+            case "$net" in ''|\#*) continue ;; esac
+            arg=""; [ "$net" != none ] && arg="EvalFile=nets/$net"
+            got=$(./target/release/ironrook bench $arg | tail -1 | cut -d' ' -f1)
+            echo "$net: $got nodes (bench.txt: $want)"
+            [ "$got" = "$want" ] || fail=1
+          done < bench.txt
+          [ $fail = 0 ] || { echo "::error::bench differs from bench.txt"; exit 1; }

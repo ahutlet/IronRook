@@ -198,7 +198,7 @@ pub struct IntHeads {
     /// [buckets][2·L1 / 4][L2][4] i8 (x64): L1's block layout, so L2 runs
     /// on the same single-pass kernels (`l1_sums`) as L1 itself.
     pub l2_blocks: Vec<i8>,
-    /// [buckets][L2] (x INT_K).
+    /// [buckets][L2] (x INT_K), plus `L2_SHIFT` x the sum of the output's weights.
     pub l2_bq: Vec<i32>,
     /// [buckets][DUAL_OUT] i16 (x1024), zero past 2·L1 + 2·L2.
     pub l3_q: Vec<i16>,
@@ -596,6 +596,12 @@ const DUAL_OUT: usize = 128;
 /// (128·1024). (128 x 127 still fits `vpmaddubsw`'s 16-bit pair sums.)
 const V5_INT: u32 = 64;
 const INT_K: i32 = 128 * 64;
+/// The ARM kernels read L1's inputs as signed bytes (`sdot`; the unsigned
+/// `usdot` needs newer cores than the M1 or Neoverse-N1). L1's inputs stop at
+/// 127, but the integer heads' L2 inputs reach 128, so on ARM they are moved
+/// down by 64 (-64..64) and L2's biases carry 64 x the sum of each output's
+/// weights: the same integers. x86 reads unsigned bytes and needs no shift.
+const L2_SHIFT: u8 = if cfg!(target_arch = "aarch64") { 64 } else { 0 };
 
 impl Network {
     pub fn from_bytes(b: &[u8]) -> Result<Box<Network>, String> {
@@ -692,14 +698,8 @@ impl Network {
                 let w3 = b[at..at + 2 * buckets * l3_in].chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect::<Vec<i16>>();
                 at += 2 * buckets * l3_in;
                 let l3_bq = b[at..at + 4 * buckets].chunks_exact(4).map(|c| i32::from_le_bytes(c.try_into().unwrap())).collect::<Vec<i32>>();
-                // L2 in L1's block layout; the output weights padded to DUAL_OUT lanes.
-                let l2_blocks = block_layout(&w2, buckets, l2_in, L2);
-                let mut l3_q = vec![0i16; buckets * DUAL_OUT];
-                for bb in 0..buckets {
-                    l3_q[bb * DUAL_OUT..bb * DUAL_OUT + l3_in].copy_from_slice(&w3[bb * l3_in..(bb + 1) * l3_in]);
-                }
                 let l1_blocks = block_layout(&l1_w, buckets, hidden, l1);
-                let ints = IntHeads { l1_m, l1_c, l2_blocks, l2_bq, l3_q, l3_bq };
+                let ints = IntHeads::new(buckets, l1, l1_m, l1_c, &w2, l2_bq, &w3, l3_bq);
                 let layers = Some(Box::new(Layers {
                     l1, dual, int: Some(ints), l3_pad: Vec::new(), l1_w, l1_blocks: l1_blocks.into(), l1_b: Vec::new(), l1_s: Vec::new(),
                     l2_w: Vec::new(), l2_wt: Vec::new(), l2_b: Vec::new(), l3_w: Vec::new(), l3_b: Vec::new(), sparse: false,
@@ -1287,6 +1287,24 @@ impl Network {
     }
 }
 
+impl IntHeads {
+    /// From the file's order: `w2` is [buckets][L2][2·L1], `w3` [buckets][2·L1 + 2·L2].
+    #[allow(clippy::too_many_arguments)]
+    fn new(buckets: usize, l1: usize, l1_m: Vec<i32>, l1_c: Vec<i32>, w2: &[i8], mut l2_bq: Vec<i32>, w3: &[i16], l3_bq: Vec<i32>) -> IntHeads {
+        let (l2_in, l3_in) = (2 * l1, 2 * l1 + 2 * L2);
+        for (bias, row) in l2_bq.iter_mut().zip(w2.chunks_exact(l2_in)) {
+            *bias += L2_SHIFT as i32 * row.iter().map(|&w| w as i32).sum::<i32>();
+        }
+        // L2 in L1's block layout; the output weights padded to DUAL_OUT lanes.
+        let l2_blocks = block_layout(w2, buckets, l2_in, L2);
+        let mut l3_q = vec![0i16; buckets * DUAL_OUT];
+        for b in 0..buckets {
+            l3_q[b * DUAL_OUT..b * DUAL_OUT + l3_in].copy_from_slice(&w3[b * l3_in..(b + 1) * l3_in]);
+        }
+        IntHeads { l1_m, l1_c, l2_blocks, l2_bq, l3_q, l3_bq }
+    }
+}
+
 /// L1 weights [buckets][l1][hidden] -> [buckets][hidden / 4][l1][4]: a
 /// block of 4 inputs holds its weights for every output, 16 outputs (64
 /// bytes) after another; the kernels below work on one such 16-output chunk.
@@ -1404,7 +1422,8 @@ fn l1_sums<const N: usize>(s: &[u8], blocks: &[i8], h: usize) -> [i32; N] {
 /// ARM with the dot-product extension (Apple M-series, recent Cortex). Dense:
 /// trained nets leave ~90% of the 4-input blocks non-zero, so skipping them
 /// costs more than it saves. 16 inputs per step: each lane of `x` holds one
-/// block of 4 activations (0..127, so they fit an i8) and `sdot` by lane adds
+/// block of 4 activations (read as signed bytes: L1's are 0..127, L2's are
+/// moved into range first, see `L2_SHIFT`) and `sdot` by lane adds
 /// that block's 4-term dot product to 4 outputs. 16 independent sums (4 per
 /// lane) keep the multiply units busy instead of waiting on each other. Exact.
 #[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
@@ -1555,7 +1574,16 @@ fn layered_tail_int<const N: usize>(q: &IntHeads, z: &[i32; N], b: usize) -> i32
         act[N + j] = (v >> 6) as u8;
     }
     // L2: the 2·L1 activations x i8 weights on L1's single-pass kernel.
-    let z2 = l1_sums::<L2>(&act[..2 * N], &q.l2_blocks[b * 2 * N * L2..(b + 1) * 2 * N * L2], 2 * N);
+    let mut shifted = [0u8; DUAL_OUT];
+    let l2_in = if L2_SHIFT == 0 {
+        &act[..2 * N]
+    } else {
+        for i in 0..2 * N {
+            shifted[i] = act[i].wrapping_sub(L2_SHIFT);
+        }
+        &shifted[..2 * N]
+    };
+    let z2 = l1_sums::<L2>(l2_in, &q.l2_blocks[b * 2 * N * L2..(b + 1) * 2 * N * L2], 2 * N);
     let b2: &[i32; L2] = q.l2_bq[b * L2..(b + 1) * L2].try_into().unwrap();
     for k in 0..L2 {
         let v = (z2[k] + b2[k]).clamp(0, INT_K);
@@ -2550,6 +2578,61 @@ mod tests {
                 check::<32>(&s, h, &nz[..n], &mut next, &what);
             }
         }
+    }
+
+    /// The integer heads against the same steps written out plainly, with many
+    /// L1 outputs at and past full activation (128, one more than a signed
+    /// byte holds: until 2026-12-21 the ARM kernels read it as -128).
+    #[test]
+    fn integer_heads_match_plain_arithmetic() {
+        let mut rng = 0x9E3779B97F4A7C15u64;
+        let mut next = move || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        fn check<const N: usize>(next: &mut dyn FnMut() -> u64) {
+            const BUCKETS: usize = 2;
+            let (l2_in, l3_in) = (2 * N, 2 * N + 2 * L2);
+            let mut full = 0;
+            for round in 0..200 {
+                let mut range = |n: usize, lo: i64, hi: i64| (0..n).map(|_| lo + (next() % (hi - lo + 1) as u64) as i64).collect::<Vec<i64>>();
+                let m = range(BUCKETS * N, 1, 1 << 16);
+                let c = range(BUCKETS * N, -(1 << 28), 1 << 29);
+                let w2 = range(BUCKETS * L2 * l2_in, -127, 127);
+                let b2 = range(BUCKETS * L2, -INT_K as i64, INT_K as i64);
+                let w3 = range(BUCKETS * l3_in, -2000, 2000);
+                let b3 = range(BUCKETS, -100_000, 100_000);
+                let z: [i32; N] = range(N, -20_000, 20_000).iter().map(|&v| v as i32).collect::<Vec<_>>().try_into().unwrap();
+                let i32s = |v: &[i64]| v.iter().map(|&x| x as i32).collect::<Vec<i32>>();
+                let heads = IntHeads::new(
+                    BUCKETS, N, i32s(&m), i32s(&c),
+                    &w2.iter().map(|&x| x as i8).collect::<Vec<i8>>(), i32s(&b2),
+                    &w3.iter().map(|&x| x as i16).collect::<Vec<i16>>(), i32s(&b3),
+                );
+                let k = INT_K as i64;
+                for b in 0..BUCKETS {
+                    let x: Vec<i64> = (0..N).map(|j| (z[j] as i64 * m[b * N + j] + c[b * N + j]) >> 16).collect();
+                    let copies = |v: &[i64]| -> Vec<i64> {
+                        let v: Vec<i64> = v.iter().map(|x| x.clamp(&0, &k)).copied().collect();
+                        v.iter().map(|x| (x * x) >> 19).chain(v.iter().map(|x| x >> 6)).collect()
+                    };
+                    let mut act = copies(&x);
+                    full += act.iter().filter(|&&a| a == 128).count();
+                    let z2: Vec<i64> = (0..L2)
+                        .map(|o| (0..l2_in).map(|i| act[i] * w2[(b * L2 + o) * l2_in + i]).sum::<i64>() + b2[b * L2 + o])
+                        .collect();
+                    act.extend(copies(&z2));
+                    let out = b3[b] + act.iter().zip(&w3[b * l3_in..]).map(|(a, w)| a * w).sum::<i64>() + 16 * x[N - 1];
+                    let want = (out * SCALE as i64 / (128 * 1024)) as i32;
+                    assert_eq!(layered_tail_int::<N>(&heads, &z, b), want, "L1 {N}, round {round}, bucket {b}");
+                }
+            }
+            assert!(full > 1000, "only {full} fully active inputs: the test misses its case");
+        }
+        check::<16>(&mut next);
+        check::<32>(&mut next);
     }
 
     #[test]
