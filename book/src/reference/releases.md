@@ -5,6 +5,16 @@ IronRook's own test games (one version against the previous), with 95%
 error margins and the time control used. The downloads are on the
 [releases page](https://github.com/ahutlet/IronRook/releases).
 
+## 1.2.2, 21 December 2026
+
+Bench: `804645 nodes`. Plays exactly like 1.2.0 and 1.2.1.
+
+- **Profile-guided builds:** every binary is optimised with a profile of
+  its own bench run. The Linux AVX2 build searches about 3.6% faster than
+  1.2.1's (median of 8 paired `bench 16` runs on one core).
+- **Self-play tools:** `unpackall shuffle=<GB>` writes one training file in
+  random order.
+
 ## 1.2.1, 16 December 2026
 
 Bench: `804645 nodes`. Plays exactly like 1.2.0 (same network and search).
