@@ -9,9 +9,10 @@ error margins and the time control used. The downloads are on the
 
 Bench: `804645 nodes`. Plays exactly like 1.2.0 and 1.2.1.
 
-- **Profile-guided builds:** every binary is optimised with a profile of
-  its own bench run. The Linux AVX2 build searches about 3.6% faster than
-  1.2.1's (median of 8 paired `bench 16` runs on one core).
+- **Profile-guided builds:** the binaries are optimised with a profile of a
+  bench run. The Linux AVX2 build searches about 3.6% faster than 1.2.1's
+  (median of 8 paired `bench 16` runs on one core); the AVX-512 build, made
+  with the AVX2 build's profile, is unchanged.
 - **Self-play tools:** `unpackall shuffle=<GB>` writes one training file in
   random order.
 

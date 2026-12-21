@@ -83,7 +83,7 @@ jobs:
           # otherwise the AVX2 build's profile is used (search, move generation
           # and game code are the same; only the AVX-512 kernels go unprofiled).
           if [ "${{ matrix.name }}" = linux-x86-64-avx512 ]; then
-            if grep -q avx512bw /proc/cpuinfo && grep -q avx512vnni /proc/cpuinfo; then run=true; else cpu=x86-64-v3; fi
+            if grep -qw avx512bw /proc/cpuinfo && grep -qw avx512_vnni /proc/cpuinfo; then run=true; else cpu=x86-64-v3; fi
           fi
           echo "run=$run" >> "$GITHUB_OUTPUT"
           RUSTFLAGS="-C target-cpu=$cpu -Cprofile-generate=$dir/pgo-raw" cargo build --release --target ${{ matrix.target }} --bin ironrook
