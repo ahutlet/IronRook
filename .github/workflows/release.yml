@@ -1,9 +1,11 @@
 name: Release
 
 # Push a tag vX.Y.Z: builds the engine with the current net built in for
-# Linux (static; AVX2 and AVX-512), Windows and macOS (Apple silicon), checks
-# the bench signature where the build can run, and attaches the binaries and
-# the net to a draft release of that tag. Write the notes, then publish.
+# Linux (static; AVX2 and AVX-512), Windows and macOS (Apple silicon), each
+# with profile-guided optimisation (an instrumented build runs the bench, then
+# the release build uses that profile), checks the bench signature where the
+# build can run, and attaches the binaries and the net to a draft release of
+# that tag. Write the notes, then publish.
 
 on:
   push:
@@ -11,8 +13,12 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing tag to build"
+        description: "Existing tag to build (or a branch, with upload off)"
         required: true
+      upload:
+        description: "Attach the builds to the tag's release (off: build and check only)"
+        type: boolean
+        default: true
 
 permissions:
   contents: write
@@ -26,6 +32,7 @@ env:
 
 jobs:
   draft:
+    if: github.event_name == 'push' || inputs.upload
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -35,11 +42,12 @@ jobs:
         run: |
           gh release download nets --pattern "$NET" --dir nets
           gh release view "$TAG" > /dev/null 2>&1 || gh release create "$TAG" --draft --verify-tag \
-            --title "IronRook $TAG" --notes "Binaries have the net $NET built in (bench $BENCH)."
+            --title "IronRook $TAG" --notes "Binaries have the net $NET built in (bench $BENCH); built with profile-guided optimisation."
           gh release upload "$TAG" "nets/$NET" --clobber
 
   build:
     needs: draft
+    if: ${{ !cancelled() && (needs.draft.result == 'success' || needs.draft.result == 'skipped') }}
     strategy:
       fail-fast: false
       matrix:
@@ -58,23 +66,47 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+          components: llvm-tools-preview
       - name: Net
         shell: bash
         run: gh release download nets --pattern "$NET" --dir nets
-      - name: Build
+      - name: Profile (instrumented build runs the bench)
+        id: profile
         shell: bash
-        run: cargo build --release --target ${{ matrix.target }} --bin ironrook
         env:
           IRONROOK_NET: nets/${{ env.NET }}
-          RUSTFLAGS: -C target-cpu=${{ matrix.cpu }}
+        run: |
+          dir=$(pwd -W 2>/dev/null || pwd)
+          cpu="${{ matrix.cpu }}"
+          run="${{ matrix.run }}"
+          # An AVX-512 build can only be profiled on a runner that has AVX-512;
+          # otherwise the AVX2 build's profile is used (search, move generation
+          # and game code are the same; only the AVX-512 kernels go unprofiled).
+          if [ "${{ matrix.name }}" = linux-x86-64-avx512 ]; then
+            if grep -q avx512bw /proc/cpuinfo && grep -q avx512vnni /proc/cpuinfo; then run=true; else cpu=x86-64-v3; fi
+          fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+          RUSTFLAGS="-C target-cpu=$cpu -Cprofile-generate=$dir/pgo-raw" cargo build --release --target ${{ matrix.target }} --bin ironrook
+          ./target/${{ matrix.target }}/release/ironrook bench > /dev/null
+          host=$(rustc -vV | sed -n 's/^host: //p')
+          "$(rustc --print sysroot)/lib/rustlib/$host/bin/llvm-profdata" merge -o pgo.profdata pgo-raw
+          echo "profile: $(ls pgo-raw | wc -l) runs merged, built for $cpu"
+      - name: Build
+        shell: bash
+        env:
+          IRONROOK_NET: nets/${{ env.NET }}
+        run: |
+          dir=$(pwd -W 2>/dev/null || pwd)
+          RUSTFLAGS="-C target-cpu=${{ matrix.cpu }} -Cprofile-use=$dir/pgo.profdata" cargo build --release --target ${{ matrix.target }} --bin ironrook
       - name: Bench signature
-        if: matrix.run
+        if: steps.profile.outputs.run == 'true'
         shell: bash
         run: |
           got=$(./target/${{ matrix.target }}/release/ironrook bench | tail -1 | cut -d' ' -f1)
           echo "bench: $got nodes (expected $BENCH)"
           [ "$got" = "$BENCH" ]
       - name: Upload
+        if: github.event_name == 'push' || inputs.upload
         shell: bash
         run: |
           ext=""; [ "${{ runner.os }}" = Windows ] && ext=.exe
