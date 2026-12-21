@@ -16,7 +16,10 @@ gen10/gen10-r03-p002.games.zst   generation 5 on: whole games
 
 Each file is zstd-compressed. A generation was played by several runs (`r01`,
 `r02`, ...: separate processes or machines with the same engine and net), and
-a run's output was uploaded in parts (`p001`, `p002`, ...) as it grew. Every
+a run's output was uploaded in parts (`p001`, `p002`, ...) as it grew. Since
+21 December 2026 new games come from
+[IronFarm](https://github.com/ahutlet/ironfarm), which names its runs `f01`,
+`f02`, ... (one per machine) and uploads their parts every night. Every
 part holds whole games, so each file can be read on its own; a run's parts in
 order are its complete output. The dataset card lists, for every generation,
 the engine, the net that played, the node budget and the opening and
