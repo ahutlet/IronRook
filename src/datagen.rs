@@ -54,6 +54,13 @@ pub struct Config {
     /// converge) give exact duplicate games, which unpack drops, or
     /// near-duplicates. A repeat draws a new opening instead.
     pub unique_starts: bool,
+    /// `shard=i/n`: play only openings whose first two moves are prefix
+    /// number i (mod n) of the 400 possible ones (both drawn uniformly at
+    /// random). Machines given different shards of the same n can never play
+    /// the same opening: without it, 9.4% of gen17's games after unique_starts
+    /// were exact copies, 98% of them of another machine's game. Off: the
+    /// random draws are exactly as before.
+    pub shard: Option<(usize, usize)>,
     pub hash_mb: usize,
     /// Win adjudication: |score| >= `win_score` for `win_plies` plies in a
     /// row (one side). Draw adjudication: from ply `draw_ply`, |score| <=
@@ -93,6 +100,7 @@ impl Config {
             plausible_random_first: 2,
             node_jitter_pct: 20,
             unique_starts: false,
+            shard: None,
             hash_mb: 16,
             win_score: 2000,
             win_plies: 4,
@@ -120,6 +128,14 @@ impl Config {
                 "plausible_random_first" => c.plausible_random_first = num()? as usize,
                 "node_jitter" => c.node_jitter_pct = num()?.min(90),
                 "unique_starts" => c.unique_starts = num()? != 0,
+                "shard" => {
+                    let (i, n) = v.split_once('/').ok_or("shard: expected i/n, e.g. shard=3/64")?;
+                    let (i, n) = (i.parse::<usize>().map_err(|e| format!("shard: {e}"))?, n.parse::<usize>().map_err(|e| format!("shard: {e}"))?);
+                    if n == 0 || n > 400 || i >= n {
+                        return Err(format!("shard: need 0 <= i < n <= 400, got {v}"));
+                    }
+                    c.shard = (n > 1).then_some((i, n));
+                }
                 "hash" => c.hash_mb = num()? as usize,
                 "win_score" => c.win_score = num()? as i32,
                 "win_plies" => c.win_plies = num()?.max(1) as i32,
@@ -409,23 +425,36 @@ fn play_game(cfg: &Config, rng: &mut Rng, searcher: &mut Searcher, shared: &Shar
     // mix of kinds stays as configured. After many tries a repeat is kept.
     let mut tries = 0;
     let mut plies;
-    loop {
+    'draw: loop {
         pos = Position::from_fen(START_FEN).unwrap();
         game.clear();
         plies = cfg.random_plies + rng.below(2) + if plausible { cfg.plausible_extra_plies } else { 0 };
+        // The first two moves are always uniformly random under shard=: their
+        // indices (20 x 20 = 400 prefixes from the start position) pick the shard.
+        let mut prefix = 0;
         for i in 0..plies {
             list = MoveList::new();
             generate_all(&pos, &mut list);
             if list.is_empty() {
                 return None;
             }
-            let m = if plausible && i >= cfg.plausible_random_first {
+            let m = if plausible && i >= cfg.plausible_random_first && !(cfg.shard.is_some() && i < 2) {
                 plausible_move(&pos, &list, cfg.plausible_margin, rng)
             } else {
-                list.get(rng.below(list.len()))
+                let k = rng.below(list.len());
+                if i < 2 {
+                    prefix = prefix * list.len() + k;
+                }
+                list.get(k)
             };
             game.push(pos.hash);
             pos.make(m);
+            if let Some((s, n)) = cfg.shard
+                && i == 1
+                && prefix % n != s
+            {
+                continue 'draw;
+            }
         }
         tries += 1;
         match starts {

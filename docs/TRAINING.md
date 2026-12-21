@@ -21,6 +21,15 @@ training records directly), appended to; `touch data/gen1.games.stop` ends it
 cleanly. The net comes from `net=` or is built into the binary
 (`IRONROOK_NET` at build time).
 
+Openings repeat: `unique_starts=1` makes a run never play the same start
+position twice (the starts already in its output file count too), and
+`shard=i/n` gives machines disjoint sets of openings. The first two moves are
+drawn uniformly at random, and with `shard=i/n` a machine plays only the
+prefixes whose number (of the 400 possible) is i modulo n, so machines with
+different shards of the same n never play the same opening. On gen17, after
+`unique_starts`, 9.4% of games were still exact copies, 98% of them of
+another machine's game; IronFarm sets the shard for each machine.
+
 The project's self-play data is kept per generation on Hugging Face; its
 layout and formats are in [DATA.md](DATA.md).
 
