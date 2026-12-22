@@ -22,6 +22,8 @@ release fixes faults found in a review of the whole code.
   standard notation.
 - **Self-play tools:** `unpack` and `unpackall` skip and count damaged games
   instead of stopping.
+- **ARM:** nets with integer heads evaluate correctly (no released net has
+  this shape).
 - Every release now has a `SHA256SUMS` file.
 
 ## 1.2.3, 21 December 2026
