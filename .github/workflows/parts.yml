@@ -1,0 +1,112 @@
+name: Other parts
+
+# What is not the engine itself: the browser build, the GPU datagen core, the
+# trainer, the scripts and the documentation. They use the engine's code, so
+# an engine change runs these too.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "src/**"
+      - "Cargo.*"
+      - "web/**"
+      - "gpu/**"
+      - "bullet/**"
+      - "train/**"
+      - "tools/**"
+      - "lichess/**"
+      - "book/**"
+      - "docs/**"
+      - "CONTRIBUTING.md"
+      - ".github/workflows/parts.yml"
+  pull_request:
+    paths:
+      - "src/**"
+      - "Cargo.*"
+      - "web/**"
+      - "gpu/**"
+      - "bullet/**"
+      - "train/**"
+      - "tools/**"
+      - "lichess/**"
+      - "book/**"
+      - "docs/**"
+      - "CONTRIBUTING.md"
+      - ".github/workflows/parts.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: parts-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  web:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: wasm32-wasip1
+      - name: Browser build
+        working-directory: web
+        run: cargo build --release --target wasm32-wasip1
+        env:
+          RUSTFLAGS: -C target-feature=+simd128 -D warnings
+
+  gpu:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - name: Net
+        run: gh release download nets --pattern TF16-1024.nnue --dir nets
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - name: The GPU core on the CPU (perft, the net's scores against the engine's, updates against rebuilds)
+        run: |
+          g++ -O2 -std=c++17 -ffp-contract=off -o gputest gpu/cpu/test.cpp
+          ./gputest perft
+          ./gputest fens 2000 > fens.txt
+          ./gputest eval nets/TF16-1024.nnue fens.txt > evals.txt
+          paste -d';' fens.txt evals.txt > check.txt
+          RUSTFLAGS="-C target-cpu=x86-64-v3" cargo build --release --bin ironrook
+          ./target/release/ironrook checknet nets/TF16-1024.nnue check.txt
+          ./gputest incr nets/TF16-1024.nnue
+
+  trainer:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - name: The trainer compiles (training itself needs a GPU)
+        working-directory: bullet
+        run: cargo check --release
+
+  scripts-and-docs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - name: Scripts parse
+        run: |
+          python3 -m compileall -q tools train lichess
+          bash -n lichess/ironrook.sh && bash -n tools/gauntlet.sh
+      - name: The options page matches the engine
+        run: |
+          cargo build --release --bin ironrook
+          python3 tools/book_options.py ./target/release/ironrook
+          git diff --exit-code -- book/src/reference/all-options.md
+      - name: Documentation builds
+        working-directory: book
+        run: npm ci && npm run build

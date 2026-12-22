@@ -36,7 +36,7 @@ jobs:
     if: github.event_name == 'push' || inputs.upload
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ env.TAG }}
       - name: Draft release with the net
@@ -66,10 +66,10 @@ jobs:
           - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, cpu: neoverse-n1, name: linux-arm64, run: true }
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ env.TAG }}
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: ${{ matrix.target }}
           components: llvm-tools-preview
@@ -111,6 +111,9 @@ jobs:
           got=$(./target/${{ matrix.target }}/release/ironrook bench | tail -1 | cut -d' ' -f1)
           echo "bench: $got nodes (expected $BENCH)"
           [ "$got" = "$BENCH" ]
+      - name: Not checked
+        if: steps.profile.outputs.run != 'true'
+        run: echo "::warning title=${{ matrix.name }} not checked::This runner cannot run the build (no AVX-512). Run its bench elsewhere before publishing (expected $BENCH)."
       - name: Upload
         if: github.event_name == 'push' || inputs.upload
         shell: bash
@@ -119,3 +122,16 @@ jobs:
           out="ironrook-$TAG-${{ matrix.name }}$ext"
           cp "target/${{ matrix.target }}/release/ironrook$ext" "$out"
           gh release upload "$TAG" "$out" --clobber
+
+  # One file with everyone's checksums, once all the builds are in.
+  checksums:
+    needs: build
+    if: ${{ !cancelled() && needs.build.result == 'success' && (github.event_name == 'push' || inputs.upload) }}
+    runs-on: ubuntu-latest
+    env:
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - run: |
+          gh release download "$TAG" --dir files
+          cd files && rm -f SHA256SUMS && sha256sum -- * | tee ../SHA256SUMS
+          gh release upload "$TAG" ../SHA256SUMS --clobber
