@@ -263,12 +263,14 @@ fn read_test(files: &[std::path::PathBuf], seed: u64, threads: usize, filtering:
     let inputs = kept.len() as f64 / t0.elapsed().as_secs_f64();
     // Whole buffers only: a buffer is read in full before any of it is handed out.
     let reader = RecordReader { files: Arc::new(files.to_vec()), seed, threads, convert: |r| Rec(r.try_into().unwrap()), keep: if filtering { Some(keep) } else { None } };
-    let (t0, mut n) = (Instant::now(), 0usize);
+    // (Timed here, not after the call: the reader finishes one more buffer before it ends.)
+    let (t0, mut n, mut took) = (Instant::now(), 0usize, 0.0);
     reader.read_chunks(0, |chunk: &[Rec]| {
         n += chunk.len();
-        n.is_multiple_of(BUFFER) && t0.elapsed().as_secs_f64() >= secs
+        took = t0.elapsed().as_secs_f64();
+        n.is_multiple_of(BUFFER) && took >= secs
     });
-    let rate = n as f64 / t0.elapsed().as_secs_f64();
+    let rate = n as f64 / took;
     println!(
         "read test: {:.0}k positions/s with {threads} threads, {:.0}% of the records read are kept, so {:.0} MB/s from {:.1} GB of files (what fits in memory is read from the disk only once); inputs: {:.0}k positions/s per thread",
         rate / 1e3, share * 100.0, rate / share * 32.0 / 1e6, bytes as f64 / 1e9, inputs / 1e3

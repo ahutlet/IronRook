@@ -57,10 +57,15 @@ impl<T: Copy + Default + Send + Sync + 'static> DataReader<T> for RecordReader<T
         let total = *starts.last().unwrap();
         let block = block();
         assert!(total > block, "no data");
-        let mut buf = vec![T::default(); BUFFER];
-        let mut round = 0u64;
-        loop {
-            round += 1;
+        // Two buffers: the next one is filled in the background while this one is
+        // handed out, so the GPU does not wait for it. The records and their
+        // order do not depend on this.
+        let (to_fill, empty) = std::sync::mpsc::channel();
+        let (filled, full) = std::sync::mpsc::channel();
+        for _ in 0..2 {
+            to_fill.send(vec![T::default(); BUFFER]).unwrap();
+        }
+        let fill = |round: u64, buf: &mut [T]| {
             let part = BUFFER.div_ceil(self.threads);
             std::thread::scope(|s| {
                 for (t, out) in buf.chunks_mut(part).enumerate() {
@@ -100,15 +105,29 @@ impl<T: Copy + Default + Send + Sync + 'static> DataReader<T> for RecordReader<T
             for i in (1..buf.len()).rev() {
                 buf.swap(i, (rng.next() % (i as u64 + 1)) as usize);
             }
-            for chunk in buf.chunks(1 << 18) {
-                if f(chunk) {
-                    return;
+        };
+        std::thread::scope(|s| {
+            // Ends when the other side is gone: at the latest one buffer later.
+            s.spawn(move || {
+                for (round, mut buf) in (1u64..).zip(empty) {
+                    fill(round, &mut buf);
+                    if filled.send(buf).is_err() {
+                        return;
+                    }
                 }
+            });
+            let to_fill = to_fill; // dropped on return, which ends the thread above
+            for buf in full {
+                for chunk in buf.chunks(1 << 18) {
+                    if f(chunk) {
+                        return;
+                    }
+                }
+                let _ = to_fill.send(buf);
             }
-        }
+        });
     }
 }
-
 
 /// The `.bin` files of `data`: a directory (val.bin left out) or a comma-separated list.
 pub fn data_files(data: &str) -> Vec<PathBuf> {
