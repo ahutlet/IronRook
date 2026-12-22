@@ -179,6 +179,11 @@ impl Rng {
     fn below(&mut self, n: usize) -> usize {
         (self.next() % n as u64) as usize
     }
+
+    /// This generator after `n` more numbers.
+    fn ahead(&self, n: u64) -> Rng {
+        Rng(self.0.wrapping_add(n.wrapping_mul(0x9E37_79B9_7F4A_7C15)))
+    }
 }
 
 #[derive(Default)]
@@ -259,6 +264,11 @@ fn skip_plies() -> usize {
 impl GameData {
     pub fn positions(&self) -> usize {
         self.moves.iter().filter(|&&(_, s)| s != SKIP).count()
+    }
+
+    /// How many training records this game yields.
+    fn record_count(&self) -> usize {
+        self.moves.iter().skip(skip_plies()).filter(|&&(_, s)| s != SKIP).count()
     }
 
     /// The training records this game yields.
@@ -1147,6 +1157,99 @@ impl SipHash13 {
     }
 }
 
+/// The share of a list that each of `threads` threads gets: pieces of about
+/// equal length, in order.
+fn pieces<T>(list: &[T], threads: usize) -> std::slice::Chunks<'_, T> {
+    list.chunks(list.len().div_ceil(threads.max(1)).max(1))
+}
+
+/// `parse_all` with each game's id, on several threads: the block is cut
+/// where the games' lengths say one ends, and each thread checks its own
+/// games. The last piece carries whatever follows the last whole game. Damage
+/// anywhere can move those boundaries, so then the block is read again by one
+/// thread: the result is always what one thread would give.
+fn parse_with_ids(bytes: &[u8], threads: usize) -> (Vec<(GameData, u128)>, usize, usize) {
+    let with_ids = |games: Vec<GameData>| games.into_iter().map(|g| { let id = game_id(&g.compact()); (g, id) }).collect::<Vec<_>>();
+    let mut cuts = vec![0];
+    let mut i = 0;
+    while cuts.len() < threads && i + GAME_HEADER <= bytes.len() {
+        let end = i + GAME_HEADER + 4 * u16::from_le_bytes([bytes[i + 32], bytes[i + 33]]) as usize;
+        if end > bytes.len() {
+            break;
+        }
+        i = end;
+        if i >= bytes.len() / threads * cuts.len() {
+            cuts.push(i);
+        }
+    }
+    cuts.push(bytes.len());
+    let parts: Vec<_> = std::thread::scope(|s| {
+        let running: Vec<_> = cuts
+            .windows(2)
+            .map(|c| {
+                let part = &bytes[c[0]..c[1]];
+                s.spawn(move || {
+                    let (games, bad, read) = GameData::parse_all(part);
+                    (with_ids(games), bad, read)
+                })
+            })
+            .collect();
+        running.into_iter().map(|t| t.join().expect("parse thread")).collect()
+    });
+    let last = parts.len() - 1;
+    if parts.iter().zip(cuts.windows(2)).take(last).any(|((_, bad, read), c)| *bad > 0 || *read != c[1] - c[0]) {
+        let (games, bad, read) = GameData::parse_all(bytes);
+        return (with_ids(games), bad, read);
+    }
+    let (bad, read) = (parts[last].1, cuts[last] + parts[last].2);
+    (parts.into_iter().flat_map(|p| p.0).collect(), bad, read)
+}
+
+/// Shuffle buckets held in memory at once (one per thread, at most): a fixed
+/// number, so that the same seed gives the same file on any machine.
+const BUCKETS_AT_ONCE: usize = 8;
+
+/// Shuffles each bucket file in memory and writes it to its place in `out`,
+/// several at a time, removing it when written.
+fn shuffle_buckets(names: &[String], out: &str, rng: &Rng, threads: usize) {
+    let sizes: Vec<u64> = names.iter().map(|n| std::fs::metadata(n).expect("bucket").len()).collect();
+    std::fs::File::create(out).expect("create train.bin");
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..threads.clamp(1, BUCKETS_AT_ONCE) {
+            s.spawn(|| {
+                let mut w = OpenOptions::new().write(true).open(out).expect("open train.bin");
+                loop {
+                    let b = next.fetch_add(1, Relaxed);
+                    let Some(name) = names.get(b) else { return };
+                    // Where the buckets before this one end, and the random numbers they use.
+                    let at: u64 = sizes[..b].iter().sum();
+                    let mut rng = rng.ahead(sizes[..b].iter().map(|n| (n / RECORD_SIZE as u64).saturating_sub(1)).sum());
+                    let mut buf = std::fs::read(name).expect("read bucket");
+                    let (recs, rest) = buf.as_chunks_mut::<RECORD_SIZE>();
+                    assert!(rest.is_empty(), "{name}: not a whole number of records");
+                    for i in (1..recs.len()).rev() {
+                        recs.swap(i, rng.below(i + 1));
+                    }
+                    std::io::Seek::seek(&mut w, std::io::SeekFrom::Start(at)).expect("seek in train.bin");
+                    w.write_all(&buf).expect("write train.bin");
+                    std::fs::remove_file(name).expect("remove bucket");
+                }
+            });
+        }
+    });
+}
+
+/// What one thread makes of its share of a block's games.
+#[derive(Default)]
+struct Unpacked {
+    /// Training records: one list, or one per shuffle bucket.
+    train: Vec<Vec<u8>>,
+    val: Vec<u8>,
+    tb_games: usize,
+    tb_records: usize,
+}
+
 /// `ironrook unpackall <out dir> <validation games per million> <games files...>`:
 /// unpacks several games files together, dropping every game that already
 /// appeared in any earlier file (generators on different machines repeat
@@ -1159,12 +1262,15 @@ impl SipHash13 {
 /// With `shuffle = Some((mem_gb, seed))` the training records are written in
 /// a uniformly random order to one `<out dir>/train.bin` instead of one file
 /// per input: each record goes to one of k random bucket files as it is
-/// unpacked (k chosen so a bucket fits in `mem_gb` with room to spare), then
-/// each bucket is shuffled in memory and appended, and removed. Unpacked
-/// files otherwise keep each game's positions together, which the trainer's
-/// reader only partly undoes. Disk use stays about one copy of the records.
-/// `val.bin` is the same either way.
-pub fn unpack_all(out_dir: &str, val_ppm: u64, tb: Option<&str>, shuffle: Option<(f64, u64)>, inputs: &[String]) {
+/// unpacked (k chosen so that `BUCKETS_AT_ONCE` buckets fit in `mem_gb` with
+/// room to spare), then each bucket is shuffled in memory, written to its
+/// place and removed. Unpacked files otherwise keep each game's positions
+/// together, which the trainer's reader only partly undoes. Disk use stays
+/// about one copy of the records. `val.bin` is the same either way.
+///
+/// The files written do not depend on `threads`.
+pub fn unpack_all(out_dir: &str, val_ppm: u64, tb: Option<&str>, shuffle: Option<(f64, u64)>, threads: usize, inputs: &[String]) {
+    let threads = threads.max(1);
     crate::attacks::init();
     if let Some(dirs) = tb {
         let (n, maxp) = crate::tb::init(dirs);
@@ -1172,21 +1278,21 @@ pub fn unpack_all(out_dir: &str, val_ppm: u64, tb: Option<&str>, shuffle: Option
         println!("tablebase labels: {n} tables, up to {maxp} pieces");
     }
     let (mut tb_games, mut tb_records) = (0usize, 0usize);
+    let with_tb = tb.is_some();
     std::fs::create_dir_all(out_dir).expect("create output directory");
     let mut seen: std::collections::HashSet<u128> = std::collections::HashSet::new();
     let val_tmp = format!("{out_dir}/val.bin.part");
     let mut val = std::io::BufWriter::new(std::fs::File::create(&val_tmp).expect("create val.bin"));
     let (mut val_games, mut val_pos, mut all_dups, mut all_games, mut all_pos) = (0usize, 0usize, 0usize, 0usize, 0usize);
     // Files are read in blocks of whole games, so memory stays bounded however
-    // big an input is (a whole 3 GB file parsed at once needs several times
-    // that). IRONROOK_UNPACK_BLOCK (bytes) overrides the block size, for testing.
-    let block = std::env::var("IRONROOK_UNPACK_BLOCK").ok().and_then(|v| v.parse().ok()).unwrap_or(256usize << 20);
+    // big an input is (a block's games and records need ~20 times its size). IRONROOK_UNPACK_BLOCK (bytes) overrides the block size, for testing.
+    let block = std::env::var("IRONROOK_UNPACK_BLOCK").ok().and_then(|v| v.parse().ok()).unwrap_or(64usize << 20);
     // Shuffle buckets: a games file spends at least 4 bytes on a position, so
-    // its records take at most 8 times its size; buckets average ~70% of the
-    // memory budget for that bound, so the largest still fits.
+    // its records take at most 8 times its size; buckets average ~70% of their
+    // share of the memory for that bound, so the largest still fits.
     let mut buckets = shuffle.map(|(mem_gb, seed)| {
         let total_in: u64 = inputs.iter().map(|p| std::fs::metadata(p).expect("games file").len()).sum();
-        let mem = ((mem_gb * 1e9) as u64).max(1 << 20);
+        let mem = ((mem_gb * 1e9) as u64 / BUCKETS_AT_ONCE as u64).max(1 << 20);
         let k = (total_in * 8).div_ceil(mem * 7 / 10).max(1) as usize;
         let names: Vec<String> = (0..k).map(|i| format!("{out_dir}/train.bucket{i}")).collect();
         let files: Vec<_> = names
@@ -1207,48 +1313,85 @@ pub fn unpack_all(out_dir: &str, val_ppm: u64, tb: Option<&str>, shuffle: Option
         let mut file = std::fs::File::open(input).expect("open games file");
         let (mut buf, mut eof, mut n_games, mut tail) = (Vec::with_capacity(block.min(1 << 30)), false, 0usize, 0usize);
         while !eof {
+            let before = n_games;
             let want = block.saturating_sub(buf.len()).max(GAME_HEADER + 4 * 65536);
             let got = std::io::Read::read_to_end(&mut std::io::Read::take(&mut file, want as u64), &mut buf)
                 .expect("read games file");
             eof = got < want;
-            let (games, bad, read) = GameData::parse_all(&buf);
+            let (mut games, bad, read) = parse_with_ids(&buf, threads);
             damaged += bad;
             buf.drain(..read);
             tail = buf.len();
             n_games += games.len();
-            for g in &games {
-                let id = game_id(&g.compact());
-                if !seen.insert(id) {
-                    dups += 1;
-                    continue;
-                }
-                let r = if tb.is_some() {
-                    let (r, changed, n) = g.records_tb();
-                    tb_games += changed as usize;
-                    tb_records += n;
-                    r
-                } else {
-                    g.records()
-                };
-                if (id as u64) % 1_000_000 < val_ppm {
-                    val.write_all(&r).expect("write val.bin");
-                    to_val += 1;
-                    val_pos += r.len() / RECORD_SIZE;
-                } else {
-                    match (&mut out, &mut buckets) {
-                        (Some(out), _) => out.write_all(&r).expect("write records"),
-                        (None, Some((_, files, rng))) => {
-                            for rec in r.chunks_exact(RECORD_SIZE) {
-                                let k = files.len();
-                                files[rng.below(k)].write_all(rec).expect("write bucket");
+            games.retain(|(_, id)| seen.insert(*id));
+            dups += n_games - before - games.len();
+            // Which games are for validation, and how many training records
+            // come before each thread's share: its bucket choices start there.
+            let is_val = |id: u128| (id as u64) % 1_000_000 < val_ppm;
+            let n_buckets = buckets.as_ref().map_or(1, |(_, files, _)| files.len());
+            let mut done: Vec<Unpacked> = std::thread::scope(|s| {
+                let mut start = 0;
+                let running: Vec<_> = pieces(&games, threads)
+                    .map(|share| {
+                        let first = start;
+                        let count: usize = share.iter().filter(|(_, id)| !is_val(*id)).map(|(g, _)| g.record_count()).sum();
+                        start += count;
+                        let mut rng = buckets.as_ref().map(|(_, _, rng)| rng.ahead(first as u64));
+                        s.spawn(move || {
+                            let mut u = Unpacked { train: vec![Vec::new(); n_buckets], ..Default::default() };
+                            for (g, id) in share {
+                                let r = if with_tb {
+                                    let (r, changed, n) = g.records_tb();
+                                    u.tb_games += changed as usize;
+                                    u.tb_records += n;
+                                    r
+                                } else {
+                                    g.records()
+                                };
+                                match &mut rng {
+                                    _ if is_val(*id) => u.val.extend_from_slice(&r),
+                                    None => u.train[0].extend_from_slice(&r),
+                                    Some(rng) => r.as_chunks::<RECORD_SIZE>().0.iter().for_each(|rec| u.train[rng.below(n_buckets)].extend_from_slice(rec)),
+                                }
                             }
-                        }
-                        (None, None) => unreachable!(),
-                    }
-                    kept += 1;
-                    pos += r.len() / RECORD_SIZE;
-                }
+                            assert_eq!(u.train.iter().map(Vec::len).sum::<usize>(), count * RECORD_SIZE, "records counted and written differ");
+                            u
+                        })
+                    })
+                    .collect();
+                running.into_iter().map(|t| t.join().expect("unpack thread")).collect()
+            });
+            let new_val = games.iter().filter(|(_, id)| is_val(*id)).count();
+            to_val += new_val;
+            kept += games.len() - new_val;
+            let written: usize = done.iter().flat_map(|u| &u.train).map(Vec::len).sum();
+            pos += written / RECORD_SIZE;
+            for u in &done {
+                val.write_all(&u.val).expect("write val.bin");
+                val_pos += u.val.len() / RECORD_SIZE;
+                tb_games += u.tb_games;
+                tb_records += u.tb_records;
             }
+            match (&mut out, &mut buckets) {
+                (Some(out), _) => done.iter().for_each(|u| out.write_all(&u.train[0]).expect("write records")),
+                (None, Some((_, files, rng))) => {
+                    *rng = rng.ahead((written / RECORD_SIZE) as u64);
+                    // Each thread fills some of the bucket files, in the games' order.
+                    let size = files.len().div_ceil(threads);
+                    let done = &done;
+                    std::thread::scope(|s| {
+                        for (t, files) in files.chunks_mut(size).enumerate() {
+                            s.spawn(move || {
+                                for (b, f) in files.iter_mut().enumerate() {
+                                    done.iter().for_each(|u| f.write_all(&u.train[t * size + b]).expect("write bucket"));
+                                }
+                            });
+                        }
+                    });
+                }
+                (None, None) => unreachable!(),
+            }
+            done.clear();
         }
         if damaged > 0 {
             println!("{input}: {damaged} damaged games (not legal chess) left out");
@@ -1275,24 +1418,13 @@ pub fn unpack_all(out_dir: &str, val_ppm: u64, tb: Option<&str>, shuffle: Option
     val.flush().expect("flush val.bin");
     drop(val);
     std::fs::rename(&val_tmp, format!("{out_dir}/val.bin")).expect("rename val.bin");
-    if let Some((names, files, mut rng)) = buckets {
+    if let Some((names, files, rng)) = buckets {
         for mut f in files {
             f.flush().expect("flush bucket");
         }
+        drop(seen); // gigabytes, for a big set
         let part = format!("{out_dir}/train.bin.part");
-        let mut w = std::io::BufWriter::with_capacity(8 << 20, std::fs::File::create(&part).expect("create train.bin"));
-        for n in &names {
-            let mut buf = std::fs::read(n).expect("read bucket");
-            let (recs, rest) = buf.as_chunks_mut::<RECORD_SIZE>();
-            assert!(rest.is_empty(), "{n}: not a whole number of records");
-            for i in (1..recs.len()).rev() {
-                recs.swap(i, rng.below(i + 1));
-            }
-            w.write_all(&buf).expect("write train.bin");
-            std::fs::remove_file(n).expect("remove bucket");
-        }
-        w.flush().expect("flush train.bin");
-        drop(w);
+        shuffle_buckets(&names, &part, &rng, threads);
         let got = std::fs::metadata(&part).expect("train.bin").len();
         assert_eq!(got, (all_pos * RECORD_SIZE) as u64, "train.bin has {got} bytes, expected {all_pos} records; left as {part}");
         std::fs::rename(&part, format!("{out_dir}/train.bin")).expect("rename train.bin");
@@ -1352,6 +1484,100 @@ mod tests {
                 assert!(!repeated(&game, &pos));
             }
         }
+    }
+
+    /// Random legal games: enough of them, quickly, to unpack.
+    fn random_games(n: usize, rng: &mut Rng) -> Vec<GameData> {
+        let start = Position::from_fen(START_FEN).unwrap();
+        (0..n)
+            .map(|_| {
+                let (mut pos, mut moves) = (start.clone(), Vec::new());
+                for _ in 0..rng.below(80) {
+                    let mut list = MoveList::new();
+                    generate_all(&pos, &mut list);
+                    if list.is_empty() {
+                        break;
+                    }
+                    let m = list.iter().nth(rng.below(list.len())).unwrap();
+                    moves.push((m, if rng.below(4) == 0 { SKIP } else { rng.below(600) as i16 - 300 }));
+                    pos.make(m);
+                }
+                GameData { start: start.clone(), moves, result: rng.below(3) as u8, tree: Vec::new() }
+            })
+            .collect()
+    }
+
+    /// Several threads read a block exactly as one does, damaged or cut off
+    /// anywhere.
+    #[test]
+    fn threads_read_the_same_games() {
+        crate::attacks::init();
+        let mut rng = Rng(9);
+        let good: Vec<u8> = random_games(60, &mut rng).iter().flat_map(|g| g.compact()).collect();
+        for case in 0..40 {
+            let mut bytes = good.clone();
+            for _ in 0..case % 4 {
+                let at = rng.below(bytes.len());
+                bytes[at] ^= 1 + rng.below(255) as u8;
+            }
+            if case % 5 == 4 {
+                bytes.truncate(rng.below(good.len()));
+            }
+            let (games, damaged, read) = GameData::parse_all(&bytes);
+            for threads in [1, 2, 7, 100] {
+                let (got, d, r) = parse_with_ids(&bytes, threads);
+                assert_eq!((got.len(), d, r), (games.len(), damaged, read), "case {case}, {threads} threads");
+                for ((g, id), want) in got.iter().zip(&games) {
+                    let want = want.compact();
+                    assert!(g.compact() == want && *id == game_id(&want), "case {case}, {threads} threads");
+                }
+            }
+        }
+    }
+
+    /// The files `unpack_all` writes do not depend on the number of threads,
+    /// and the shuffled one holds the same records as the plain ones.
+    #[test]
+    fn threads_unpack_the_same_files() {
+        let mut rng = Rng(10);
+        crate::attacks::init();
+        let dir = std::env::temp_dir().join(format!("ironrook-unpack-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut games = random_games(3000, &mut rng);
+        games.extend_from_within(..200);
+        let inputs: Vec<String> = games
+            .chunks(1700)
+            .enumerate()
+            .map(|(i, part)| {
+                let name = dir.join(format!("{i}.games")).to_str().unwrap().to_string();
+                std::fs::write(&name, part.iter().flat_map(|g| g.compact()).collect::<Vec<u8>>()).unwrap();
+                name
+            })
+            .collect();
+        let unpack = |shuffle, threads: usize| {
+            let out = dir.join(format!("out{threads}"));
+            unpack_all(out.to_str().unwrap(), 50_000, None, shuffle, threads, &inputs);
+            let files: Vec<Vec<u8>> = ["val.bin", "train.bin", "0.bin", "1.bin"].iter().filter_map(|f| std::fs::read(out.join(f)).ok()).collect();
+            std::fs::remove_dir_all(&out).unwrap();
+            files
+        };
+        let sorted = |bytes: &[u8]| {
+            let mut recs = bytes.as_chunks::<RECORD_SIZE>().0.to_vec();
+            recs.sort();
+            recs
+        };
+        let plain = unpack(None, 1);
+        // The least memory: several buckets.
+        let shuffled = unpack(Some((0.0, 3)), 1);
+        assert_eq!((plain.len(), shuffled.len()), (3, 2));
+        for threads in [2, 5, 16] {
+            assert!(unpack(None, threads) == plain, "{threads} threads");
+            assert!(unpack(Some((0.0, 3)), threads) == shuffled, "{threads} threads, shuffled");
+        }
+        assert!(!plain[0].is_empty() && plain[0] == shuffled[0], "the same validation games");
+        let all = [&plain[1][..], &plain[2][..]].concat();
+        assert!(shuffled[1] != all && sorted(&shuffled[1]) == sorted(&all), "the same records in another order");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Compact games must expand to exactly the records written directly.

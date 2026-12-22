@@ -56,11 +56,13 @@ only mixes runs of them within a 16M-position buffer (about 160k games), so
 neighbouring samples come from the same few games. In a test on the same data
 at 512 wide, the run on shuffled records won by 8.5 Elo, and the game-order
 run's loss had stopped falling halfway through. With `shuffle=<GB>` every
-training record goes to one of a few bucket files as it is unpacked, each
-bucket is then shuffled in memory (about that many GB) and appended to one
-`train.bin`, and the bucket is removed: the result is in uniformly random
-order, the disk holds little more than one copy of the records, and `seed=`
-makes it reproducible. `val.bin` is the same with or without it.
+training record goes to one of many bucket files as it is unpacked, the
+buckets are then shuffled in memory (several at once, about that many GB
+together) and written to one `train.bin`, and each bucket is removed: the
+result is in uniformly random order, the disk holds little more than one copy
+of the records, and `seed=` makes it reproducible (with the same games and the
+same `shuffle=`). `val.bin` is the same with or without it. All of the
+processor's threads are used; `threads=<n>` uses fewer, for the same files.
 `ironrook-shuffle` does the same for record files that already exist, but
 needs room for a second copy.
 
