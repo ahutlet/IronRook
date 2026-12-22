@@ -11,7 +11,7 @@
 //! `<out>.stop` to make every thread finish its game and exit.
 
 use crate::data::{RECORD_SIZE, TREE_SAMPLE, pack, set_ply, set_result};
-use crate::movegen::{MoveList, generate_all};
+use crate::movegen::{MoveList, generate_all, is_legal};
 use crate::params::{P, get};
 use crate::position::{Position, START_FEN};
 use crate::search::{Limits, MATE_BOUND, Searcher, Shared};
@@ -247,17 +247,13 @@ pub struct GameData {
 /// none; then u16 move count), then per move u16 move + i16 score.
 const GAME_HEADER: usize = 34;
 
-/// Positions before this ply of the game (counted from the initial position,
-/// via the move counter) are left out of training records: `IRONROOK_SKIP_PLIES`
-/// (default 0). Opening positions repeat across games and teach little.
-fn skip_plies() -> u32 {
-    static S: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+/// This many plies from the game's recorded start (which comes after the
+/// random opening moves) are left out of training records:
+/// `IRONROOK_SKIP_PLIES` (default 0). Opening positions repeat across games
+/// and teach little.
+fn skip_plies() -> usize {
+    static S: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *S.get_or_init(|| std::env::var("IRONROOK_SKIP_PLIES").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
-}
-
-#[inline]
-fn game_ply(pos: &Position) -> u32 {
-    (pos.fullmove.max(1) as u32 - 1) * 2 + pos.stm as u32
 }
 
 impl GameData {
@@ -270,7 +266,7 @@ impl GameData {
         let mut out = Vec::with_capacity(self.positions() * RECORD_SIZE);
         let mut pos = self.start.clone();
         for (ply, &(m, score)) in self.moves.iter().enumerate() {
-            if score != SKIP && game_ply(&pos) >= skip_plies() {
+            if score != SKIP && ply >= skip_plies() {
                 let mut rec = pack(&pos, score, m);
                 set_result(&mut rec, self.result);
                 set_ply(&mut rec, ply);
@@ -306,7 +302,7 @@ impl GameData {
         let mut changed = 0;
         let mut pos = self.start.clone();
         for (ply, &(m, score)) in self.moves.iter().enumerate() {
-            if score != SKIP && game_ply(&pos) >= skip_plies() {
+            if score != SKIP && ply >= skip_plies() {
                 let label = if covered(&pos) { tb_result(&pos).unwrap_or(base) } else { base };
                 changed += (label != self.result) as usize;
                 let mut rec = pack(&pos, score, m);
@@ -349,39 +345,84 @@ impl GameData {
         i
     }
 
-    /// Reads games written by `compact`; stops at a truncated tail.
-    pub fn parse_all(bytes: &[u8]) -> Vec<GameData> {
+    /// The game written at `i` and where it ends, if it is one: a position
+    /// that can be, and every move legal where it stands.
+    fn parse_at(bytes: &[u8], i: usize) -> Option<(GameData, usize)> {
+        let head = bytes.get(i..i + GAME_HEADER)?;
+        let end = i + GAME_HEADER + 4 * u16::from_le_bytes([head[32], head[33]]) as usize;
+        let moves = bytes.get(i + GAME_HEADER..end)?;
+        let occ = u64::from_le_bytes(head[..8].try_into().unwrap());
+        if occ.count_ones() > 32 || head[8..24].iter().any(|b| b & 7 > 5 || b >> 4 & 7 > 5) || head[24] > 1 || head[28] > 2 {
+            return None;
+        }
+        let rec = crate::data::unpack(&head[..32]);
+        let castling = head[29];
+        let ep = u16::from_le_bytes([head[30], head[31]]) as usize;
+        let mut fields: Vec<String> = rec.fen().split(' ').map(String::from).collect();
+        fields[2] = [(1u8, 'K'), (2, 'Q'), (4, 'k'), (8, 'q')]
+            .iter()
+            .filter(|(b, _)| castling & b != 0)
+            .map(|(_, c)| *c)
+            .collect();
+        if fields[2].is_empty() {
+            fields[2] = "-".into();
+        }
+        fields[3] = if ep < 64 { square_name(ep) } else { "-".into() };
+        let start = Position::from_fen(&fields.join(" ")).ok()?;
+        let moves: Vec<(Move, i16)> = moves
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| (Move(u16::from_le_bytes([c[0], c[1]])), i16::from_le_bytes([c[2], c[3]])))
+            .collect();
+        let mut pos = start.clone();
+        for &(m, _) in &moves {
+            if !is_legal(&pos, m) {
+                return None;
+            }
+            pos.make(m);
+        }
+        Some((GameData { start, moves, result: head[28], tree: Vec::new() }, end))
+    }
+
+    /// Reads games written by `compact`; stops at a truncated tail. Damaged
+    /// games are left out; returns how many places were damaged, and how many
+    /// bytes were read. After damage, reading goes on where the game's length
+    /// says or, if that is wrong too, at the next place a real game starts.
+    pub fn parse_all(bytes: &[u8]) -> (Vec<GameData>, usize, usize) {
         let mut games = Vec::new();
-        let mut i = 0;
+        let (mut i, mut damaged) = (0, 0);
         while i + GAME_HEADER <= bytes.len() {
-            let head = &bytes[i..i + 32];
-            let n = u16::from_le_bytes([bytes[i + 32], bytes[i + 33]]) as usize;
-            let end = i + GAME_HEADER + 4 * n;
+            if let Some((g, end)) = Self::parse_at(bytes, i) {
+                games.push(g);
+                i = end;
+                continue;
+            }
+            let end = i + GAME_HEADER + 4 * u16::from_le_bytes([bytes[i + 32], bytes[i + 33]]) as usize;
+            let real = |&at: &usize| Self::parse_at(bytes, at).is_some_and(|(g, _)| !g.moves.is_empty());
+            // Games have an even length, so they start at even distances.
+            let next = Some(end).filter(real).or_else(|| (i + 2..bytes.len()).step_by(2).find(real));
+            if next.is_none() && end > bytes.len() {
+                break;
+            }
+            damaged += 1;
+            i = next.unwrap_or(bytes.len());
+        }
+        (games, damaged, i)
+    }
+
+    /// Scored positions in the whole games at the start of `bytes`.
+    fn count_positions(bytes: &[u8]) -> u64 {
+        let (mut i, mut n) = (0, 0);
+        while i + GAME_HEADER <= bytes.len() {
+            let end = i + GAME_HEADER + 4 * u16::from_le_bytes([bytes[i + 32], bytes[i + 33]]) as usize;
             if end > bytes.len() {
                 break;
             }
-            let rec = crate::data::unpack(head);
-            let castling = head[29];
-            let ep = u16::from_le_bytes([head[30], head[31]]) as usize;
-            let mut fields: Vec<String> = rec.fen().split(' ').map(String::from).collect();
-            fields[2] = [(1u8, 'K'), (2, 'Q'), (4, 'k'), (8, 'q')]
-                .iter()
-                .filter(|(b, _)| castling & b != 0)
-                .map(|(_, c)| *c)
-                .collect();
-            if fields[2].is_empty() {
-                fields[2] = "-".into();
-            }
-            fields[3] = if ep < 64 { square_name(ep) } else { "-".into() };
-            let start = Position::from_fen(&fields.join(" ")).expect("game header position");
-            let moves = bytes[i + GAME_HEADER..end]
-                .chunks_exact(4)
-                .map(|c| (Move(u16::from_le_bytes([c[0], c[1]])), i16::from_le_bytes([c[2], c[3]])))
-                .collect();
-            games.push(GameData { start, moves, result: head[28], tree: Vec::new() });
+            n += bytes[i + GAME_HEADER..end].as_chunks::<4>().0.iter().filter(|c| i16::from_le_bytes([c[2], c[3]]) != SKIP).count() as u64;
             i = end;
         }
-        games
+        n
     }
 }
 
@@ -571,11 +612,13 @@ pub fn run(cfg: Config) {
         let _ = std::fs::create_dir_all(dir);
     }
     let mut known = std::collections::HashSet::new();
+    let mut existing = 0;
     if cfg.games_format {
         // Resuming after an abrupt stop: drop a partial last game, or the
         // games appended after it would be misread.
         if let Ok(bytes) = std::fs::read(&cfg.out) {
             let whole = GameData::complete_len(&bytes);
+            existing = GameData::count_positions(&bytes);
             if cfg.unique_starts {
                 let mut i = 0;
                 while i + GAME_HEADER <= whole {
@@ -591,7 +634,9 @@ pub fn run(cfg: Config) {
         }
     }
     let file = OpenOptions::new().create(true).append(true).open(&cfg.out).expect("open output file");
-    let existing = if cfg.games_format { 0 } else { file.metadata().map(|m| m.len()).unwrap_or(0) / RECORD_SIZE as u64 };
+    if !cfg.games_format {
+        existing = file.metadata().map(|m| m.len()).unwrap_or(0) / RECORD_SIZE as u64;
+    }
     let out = Mutex::new(file);
     if cfg.unique_starts {
         println!("datagen: unique starts, {} already in {}", known.len(), cfg.out.display());
@@ -707,8 +752,26 @@ pub fn stats(path: &str) {
     }
 }
 
+/// The net's evaluation with accumulators built from nothing.
+fn eval_afresh(net: &crate::nnue::Network, pos: &Position) -> i32 {
+    let mut acc = crate::nnue::Accumulator::default();
+    net.refresh(pos, &mut acc);
+    if net.x.rows == 0 {
+        return net.evaluate(&acc, pos);
+    }
+    for persp in [WHITE, BLACK] {
+        let mut rows = Vec::new();
+        net.x.active(pos, persp, acc.orient[persp].flip, &mut rows);
+        let v = acc.v[persp].as_mut_ptr();
+        // SAFETY: the accumulator holds MAX_HIDDEN lanes; in place is allowed.
+        unsafe { net.combined_update(v, v, &[], &[], &rows, &[]) }
+    }
+    net.evaluate_combined(&acc, pos)
+}
+
 /// `ironrook checknet <net> <check file>`: every line is `fen;eval` as the
-/// trainer computed it with integer arithmetic; the engine must match exactly.
+/// trainer (or the GPU code, for nets with extra inputs) computed it with
+/// integer arithmetic; the engine must match exactly.
 pub fn checknet(net_path: &str, check_path: &str) -> bool {
     crate::attacks::init();
     let net = match crate::nnue::Network::load(net_path) {
@@ -724,9 +787,7 @@ pub fn checknet(net_path: &str, check_path: &str) -> bool {
         let (fen, want) = line.rsplit_once(';').expect("fen;eval");
         let want: i32 = want.trim().parse().expect("eval");
         let pos = Position::from_fen(fen).expect("check FEN");
-        let mut acc = crate::nnue::Accumulator::default();
-        net.refresh(&pos, &mut acc);
-        let got = net.evaluate(&acc, &pos);
+        let got = eval_afresh(&net, &pos);
         n += 1;
         if got != want {
             bad += 1;
@@ -750,7 +811,7 @@ pub fn checknet(net_path: &str, check_path: &str) -> bool {
 /// orientation is hundreds. Also reports how much the extra rows move the float
 /// evaluation, so a check on zero rows cannot pass unnoticed.
 pub fn xcheck(ckpt: &str, net_path: &str, val_path: &str, n: usize) -> bool {
-    use crate::nnue::{bucket, inputs_of, Accumulator, Network};
+    use crate::nnue::{bucket, inputs_of, Network};
     crate::attacks::init();
     // The trainer's king buckets (bullet/src/bin/threats.rs layout64, train/ironrook.py
     // _kb16 / _kb32): kb16, or with 32 buckets each square of the mirrored half.
@@ -854,16 +915,7 @@ pub fn xcheck(ckpt: &str, net_path: &str, val_path: &str, n: usize) -> bool {
         let pos = r.position();
         let want = float_eval(&pos, true);
         x_abs += (want - float_eval(&pos, false)).abs();
-        let mut acc = Accumulator::default();
-        net.refresh(&pos, &mut acc);
-        for persp in [crate::types::WHITE, crate::types::BLACK] {
-            let mut rows = Vec::new();
-            net.x.active(&pos, persp, acc.orient[persp].flip, &mut rows);
-            let v = acc.v[persp].as_mut_ptr();
-            // SAFETY: the accumulator holds MAX_HIDDEN lanes; in place is allowed.
-            unsafe { net.combined_update(v, v, &[], &[], &rows, &[]) }
-        }
-        let got = net.evaluate_combined(&acc, &pos);
+        let got = eval_afresh(&net, &pos);
         let d = f64::from(got) - want;
         let g = f64::from(got);
         (sx, sy, sxx, sxy) = (sx + want, sy + g, sxx + want * want, sxy + want * g);
@@ -972,15 +1024,13 @@ pub fn genbook(args: &[String]) {
 pub fn unpack_file(input: &str, output: &str) {
     crate::attacks::init();
     let bytes = std::fs::read(input).expect("read games file");
-    let mut games = GameData::parse_all(&bytes);
+    let (mut games, damaged, _) = GameData::parse_all(&bytes);
+    if damaged > 0 {
+        println!("{damaged} damaged games (not legal chess); left out");
+    }
     let total = games.len();
     let mut seen = std::collections::HashSet::new();
-    games.retain(|g| {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        g.compact().hash(&mut h);
-        seen.insert(h.finish())
-    });
+    games.retain(|g| seen.insert(game_id(&g.compact())));
     println!("{} of {} games are exact duplicates; dropped", total - games.len(), total);
     // Written game by game: a big games file expands about 7x.
     let tmp = format!("{output}.part");
@@ -1013,16 +1063,88 @@ fn tb_result(pos: &Position) -> Option<u8> {
 }
 
 /// A game's identity: 128 bits from two keyed hashes of its compact bytes
-/// (moves, scores and result), the same on every run and machine.
+/// (moves, scores and result), the same on every run and machine: it decides
+/// which games are held out for validation, so it must never change.
 fn game_id(compact: &[u8]) -> u128 {
-    use std::hash::{Hash, Hasher};
-    let mut a = std::collections::hash_map::DefaultHasher::new();
-    let mut b = std::collections::hash_map::DefaultHasher::new();
-    0x5bd1_e995u32.hash(&mut a);
-    0x2718_2818u32.hash(&mut b);
-    compact.hash(&mut a);
-    compact.hash(&mut b);
-    ((a.finish() as u128) << 64) | b.finish() as u128
+    let one = |salt: u32| {
+        let mut h = SipHash13::new();
+        h.write(&salt.to_le_bytes());
+        h.write(&(compact.len() as u64).to_le_bytes());
+        h.write(compact);
+        h.finish()
+    };
+    ((one(0x5bd1_e995) as u128) << 64) | one(0x2718_2818) as u128
+}
+
+/// SipHash-1-3 with a zero key: what Rust's `DefaultHasher` was when the
+/// first nets' validation games were chosen. Its algorithm is not promised to
+/// stay, so it is written out here.
+struct SipHash13 {
+    v: [u64; 4],
+    /// Bytes waiting for a full word, and how many bytes came in all.
+    tail: u64,
+    len: usize,
+}
+
+impl SipHash13 {
+    fn new() -> SipHash13 {
+        SipHash13 { v: [0x736f_6d65_7073_6575, 0x646f_7261_6e64_6f6d, 0x6c79_6765_6e65_7261, 0x7465_6462_7974_6573], tail: 0, len: 0 }
+    }
+
+    #[inline(always)]
+    fn round(v: &mut [u64; 4]) {
+        v[0] = v[0].wrapping_add(v[1]);
+        v[1] = v[1].rotate_left(13) ^ v[0];
+        v[0] = v[0].rotate_left(32);
+        v[2] = v[2].wrapping_add(v[3]);
+        v[3] = v[3].rotate_left(16) ^ v[2];
+        v[0] = v[0].wrapping_add(v[3]);
+        v[3] = v[3].rotate_left(21) ^ v[0];
+        v[2] = v[2].wrapping_add(v[1]);
+        v[1] = v[1].rotate_left(17) ^ v[2];
+        v[2] = v[2].rotate_left(32);
+    }
+
+    #[inline(always)]
+    fn word(&mut self, m: u64) {
+        self.v[3] ^= m;
+        Self::round(&mut self.v);
+        self.v[0] ^= m;
+    }
+
+    fn write(&mut self, mut b: &[u8]) {
+        while !self.len.is_multiple_of(8) && !b.is_empty() {
+            self.byte(b[0]);
+            b = &b[1..];
+        }
+        let (words, rest) = b.as_chunks::<8>();
+        for w in words {
+            self.word(u64::from_le_bytes(*w));
+        }
+        self.len += 8 * words.len();
+        for &x in rest {
+            self.byte(x);
+        }
+    }
+
+    fn byte(&mut self, x: u8) {
+        self.tail |= (x as u64) << (8 * (self.len % 8));
+        self.len += 1;
+        if self.len.is_multiple_of(8) {
+            let t = std::mem::take(&mut self.tail);
+            self.word(t);
+        }
+    }
+
+    fn finish(mut self) -> u64 {
+        let last = (self.len as u64) << 56 | self.tail;
+        self.word(last);
+        self.v[2] ^= 0xff;
+        for _ in 0..3 {
+            Self::round(&mut self.v);
+        }
+        self.v[0] ^ self.v[1] ^ self.v[2] ^ self.v[3]
+    }
 }
 
 /// `ironrook unpackall <out dir> <validation games per million> <games files...>`:
@@ -1081,7 +1203,7 @@ pub fn unpack_all(out_dir: &str, val_ppm: u64, tb: Option<&str>, shuffle: Option
             None => Some(std::io::BufWriter::new(std::fs::File::create(&tmp).expect("create output"))),
             Some(_) => None,
         };
-        let (mut dups, mut kept, mut pos, mut to_val) = (0usize, 0usize, 0usize, 0usize);
+        let (mut dups, mut kept, mut pos, mut to_val, mut damaged) = (0usize, 0usize, 0usize, 0usize, 0usize);
         let mut file = std::fs::File::open(input).expect("open games file");
         let (mut buf, mut eof, mut n_games, mut tail) = (Vec::with_capacity(block.min(1 << 30)), false, 0usize, 0usize);
         while !eof {
@@ -1089,9 +1211,9 @@ pub fn unpack_all(out_dir: &str, val_ppm: u64, tb: Option<&str>, shuffle: Option
             let got = std::io::Read::read_to_end(&mut std::io::Read::take(&mut file, want as u64), &mut buf)
                 .expect("read games file");
             eof = got < want;
-            let whole = GameData::complete_len(&buf);
-            let games = GameData::parse_all(&buf[..whole]);
-            buf.drain(..whole);
+            let (games, bad, read) = GameData::parse_all(&buf);
+            damaged += bad;
+            buf.drain(..read);
             tail = buf.len();
             n_games += games.len();
             for g in &games {
@@ -1127,6 +1249,9 @@ pub fn unpack_all(out_dir: &str, val_ppm: u64, tb: Option<&str>, shuffle: Option
                     pos += r.len() / RECORD_SIZE;
                 }
             }
+        }
+        if damaged > 0 {
+            println!("{input}: {damaged} damaged games (not legal chess) left out");
         }
         if tail > 0 {
             println!("{input}: {tail} bytes of a partial game at the end ignored");
@@ -1248,11 +1373,44 @@ mod tests {
         assert_eq!(GameData::complete_len(&compact), compact.len());
         let first = games[0].compact().len();
         assert_eq!(GameData::complete_len(&compact[..first + 40]), first, "a cut-off second game is not counted");
-        let parsed = GameData::parse_all(&compact);
-        assert_eq!(parsed.len(), games.len());
+        let (parsed, damaged, read) = GameData::parse_all(&compact);
+        assert_eq!((parsed.len(), damaged, read), (games.len(), 0, compact.len()));
+        let (cut, damaged, read) = GameData::parse_all(&compact[..first + 40]);
+        assert_eq!((cut.len(), damaged, read), (1, 0, first), "nor read");
+        assert_eq!(GameData::count_positions(&compact), games.iter().map(|g| g.positions() as u64).sum::<u64>());
         for (a, b) in games.iter().zip(&parsed) {
             assert_eq!(a.records(), b.records());
             assert!(a.positions() > 0);
         }
+        // Damage inside the first game (its fifth move, then its start
+        // position) costs that game only.
+        // So does a wrong length, shorter or longer than the file.
+        for (at, x) in [(GAME_HEADER + 4 * 4, 0x5a), (9, 0xff), (0, 0xff), (32, 1), (33, 0xff)] {
+            let mut bad = compact.clone();
+            bad[at] ^= x;
+            let (parsed, damaged, read) = GameData::parse_all(&bad);
+            assert_eq!((parsed.len(), damaged, read), (games.len() - 1, 1, bad.len()), "byte {at}");
+        }
     }
+
+    /// Games stay in training or validation for good (see `game_id`).
+    #[test]
+    fn game_ids_never_change() {
+        let bytes: Vec<u8> = (0..=255).collect();
+        for n in [0, 1, 7, 8, 9, 34, 100, 256] {
+            let id = {
+                use std::hash::{Hash, Hasher};
+                let one = |salt: u32| {
+                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                    salt.hash(&mut h);
+                    bytes[..n].hash(&mut h);
+                    h.finish() as u128
+                };
+                one(0x5bd1_e995) << 64 | one(0x2718_2818)
+            };
+            assert_eq!(game_id(&bytes[..n]), id, "{n} bytes");
+        }
+        assert_eq!(game_id(&bytes), GAME_ID_OF_0_TO_255);
+    }
+    const GAME_ID_OF_0_TO_255: u128 = 142273894672979561228130419752707057429;
 }
