@@ -20,6 +20,10 @@
 //! opponent's time (as lichess-bot does: `go ponder` on the predicted reply,
 //! then `ponderhit`, or `stop` and a new search; each game then keeps two
 //! engines busy, so halve `concurrency`).
+//!
+//! An engine that crashes or gives no move in time loses that game and is
+//! started afresh. The exit status is 1 when an engine cannot be started or
+//! no game was played.
 
 use ironrook::movegen::{MoveList, generate_all};
 use ironrook::position::{Position, START_FEN};
@@ -133,6 +137,8 @@ fn last_score(lines: &[String]) -> Option<i32> {
     score
 }
 
+const NO_MOVE: &str = "no move (timeout or crash)";
+
 struct GameResult {
     /// Points for engine `a`: 1, 0.5 or 0.
     a_points: f64,
@@ -159,6 +165,7 @@ fn play(engines: &mut [Engine; 2], a_is_white: bool, opening: &str, limit: Limit
     let mut pos = start.clone();
     let mut hashes: Vec<u64> = Vec::new();
     let mut moves: Vec<String> = Vec::new();
+    let mut played: Vec<Move> = Vec::new();
     let mut clock = [0i64; 2];
     if let Limit::Clock { base_ms, .. } = limit {
         clock = [base_ms, base_ms];
@@ -229,7 +236,9 @@ fn play(engines: &mut [Engine; 2], a_is_white: bool, opening: &str, limit: Limit
             Ok(l) => l,
             Err(_) => {
                 let side = pos.stm;
-                break (if side == WHITE { 0.0 } else { 1.0 }, "no move (timeout or crash)");
+                // Its answer may still come, so neither engine is used again.
+                pondering = [None, None];
+                break (if side == WHITE { 0.0 } else { 1.0 }, NO_MOVE);
             }
         };
         let elapsed = t0.elapsed().as_millis() as i64;
@@ -265,6 +274,7 @@ fn play(engines: &mut [Engine; 2], a_is_white: bool, opening: &str, limit: Limit
         }
         hashes.push(pos.hash);
         moves.push(bm);
+        played.push(m);
         pos.make(m);
         // Think on the opponent's time about the reply the engine expects.
         if ponder && let Some(pm) = predicted.filter(|pm| pos.parse_uci_move(pm).is_some()) {
@@ -301,8 +311,8 @@ fn play(engines: &mut [Engine; 2], a_is_white: bool, opening: &str, limit: Limit
         _ => "1/2-1/2",
     };
     let pgn = format!(
-        "[White \"{wn}\"]\n[Black \"{bn}\"]\n[Result \"{res}\"]\n[FEN \"{opening}\"]\n[SetUp \"1\"]\n[Termination \"{reason}\"]\n\n{} {res}\n\n",
-        moves.join(" ")
+        "[White \"{wn}\"]\n[Black \"{bn}\"]\n[Result \"{res}\"]\n[FEN \"{opening}\"]\n[SetUp \"1\"]\n[Termination \"{reason}\"]\n\n{}\n\n",
+        ironrook::san::movetext(&start, &played, res)
     );
     Ok(GameResult { a_points, reason, pgn })
 }
@@ -445,6 +455,12 @@ fn main() {
             .filter(|l| !l.is_empty() && !l.starts_with('#'))
             .collect()
     };
+    for o in &openings {
+        if let Err(e) = Position::from_fen(o) {
+            eprintln!("{book}: {o}: {e}");
+            std::process::exit(2);
+        }
+    }
     // Shuffle the book (seeded).
     let mut s = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
     for i in (1..openings.len()).rev() {
@@ -471,6 +487,7 @@ fn main() {
     let tally = Arc::new(Mutex::new(Tally::default()));
     let next = Arc::new(AtomicUsize::new(0));
     let stop = Arc::new(AtomicBool::new(false));
+    let cannot_start = Arc::new(AtomicBool::new(false));
     let pgn_file = pgn_path.map(|p| Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(p).expect("pgn file")));
     let pgn_file = Arc::new(pgn_file);
     let openings = Arc::new(openings);
@@ -478,8 +495,8 @@ fn main() {
 
     let workers: Vec<_> = (0..concurrency)
         .map(|_| {
-            let (a, b, tally, next, stop, openings, pgn_file) =
-                (a.clone(), b.clone(), tally.clone(), next.clone(), stop.clone(), openings.clone(), pgn_file.clone());
+            let (a, b, tally, next, stop, openings, pgn_file, cannot_start) =
+                (a.clone(), b.clone(), tally.clone(), next.clone(), stop.clone(), openings.clone(), pgn_file.clone(), cannot_start.clone());
             std::thread::spawn(move || {
                 let mut engines: Option<[Engine; 2]> = None;
                 while !stop.load(Relaxed) {
@@ -489,50 +506,47 @@ fn main() {
                     }
                     let opening = &openings[i % openings.len()];
                     let mut pair = 0.0;
-                    let mut ok = true;
                     for a_white in [true, false] {
                         if engines.is_none() {
                             match (Engine::start(&a), Engine::start(&b)) {
                                 (Ok(ea), Ok(eb)) => engines = Some([ea, eb]),
                                 (Err(e), _) | (_, Err(e)) => {
                                     eprintln!("engine start failed: {e}");
+                                    cannot_start.store(true, Relaxed);
                                     stop.store(true, Relaxed);
                                     return;
                                 }
                             }
                         }
-                        match play(engines.as_mut().unwrap(), a_white, opening, limit) {
-                            Ok(r) => {
-                                pair += r.a_points;
-                                let mut t = tally.lock().unwrap();
-                                match r.a_points {
-                                    x if x > 0.75 => t.w += 1,
-                                    x if x < 0.25 => t.l += 1,
-                                    _ => t.d += 1,
-                                }
-                                *t.reasons.entry(r.reason).or_default() += 1;
-                                drop(t);
-                                if let Some(f) = pgn_file.as_ref() {
-                                    let _ = f.lock().unwrap().write_all(r.pgn.as_bytes());
-                                }
-                            }
-                            Err((who, msg)) => {
-                                eprintln!("engine {} failed: {msg}; restarting", if who == 0 { "a" } else { "b" });
-                                engines = None;
-                                ok = false;
-                                break;
-                            }
+                        // An engine that is gone loses the game, so every game
+                        // counts in its pair.
+                        let r = play(engines.as_mut().unwrap(), a_white, opening, limit).unwrap_or_else(|(who, msg)| {
+                            eprintln!("engine {} failed: {msg}", if who == 0 { "a" } else { "b" });
+                            GameResult { a_points: who as f64, reason: NO_MOVE, pgn: String::new() }
+                        });
+                        if r.reason == NO_MOVE {
+                            engines = None; // both start afresh
+                        }
+                        pair += r.a_points;
+                        let mut t = tally.lock().unwrap();
+                        match r.a_points {
+                            x if x > 0.75 => t.w += 1,
+                            x if x < 0.25 => t.l += 1,
+                            _ => t.d += 1,
+                        }
+                        *t.reasons.entry(r.reason).or_default() += 1;
+                        drop(t);
+                        if let Some(f) = pgn_file.as_ref() {
+                            let _ = f.lock().unwrap().write_all(r.pgn.as_bytes());
                         }
                     }
-                    if ok {
-                        let mut t = tally.lock().unwrap();
-                        t.pairs[(pair * 2.0).round() as usize] += 1;
-                        if let Some((e0, e1)) = sprt {
-                            let llr = t.llr(e0, e1);
-                            if !(-2.94..2.94).contains(&llr) {
-                                stop.store(true, Relaxed);
-                                t.decided.get_or_insert(llr);
-                            }
+                    let mut t = tally.lock().unwrap();
+                    t.pairs[(pair * 2.0).round() as usize] += 1;
+                    if let Some((e0, e1)) = sprt {
+                        let llr = t.llr(e0, e1);
+                        if !(-2.94..2.94).contains(&llr) {
+                            stop.store(true, Relaxed);
+                            t.decided.get_or_insert(llr);
                         }
                     }
                 }
@@ -567,5 +581,8 @@ fn main() {
             if llr >= 2.94 { "H1 accepted (a is better)" } else if llr <= -2.94 { "H0 accepted (not better)" } else { "inconclusive" },
             if t.decided.is_some() { format!(" (LLR {llr:.2} when it crossed; games in progress then were finished and counted above)") } else { String::new() }
         );
+    }
+    if cannot_start.load(Relaxed) || t.n_pairs() == 0 {
+        std::process::exit(1);
     }
 }

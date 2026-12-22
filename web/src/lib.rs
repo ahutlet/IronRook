@@ -11,6 +11,7 @@ use std::cell::RefCell;
 use ironrook::movegen::{MoveList, generate_all};
 use ironrook::nnue::{Network, set_current};
 use ironrook::position::{Position, START_FEN};
+use ironrook::san::san;
 use ironrook::search::{Limits, MATE, Searcher, Shared, go_smp};
 use ironrook::types::*;
 
@@ -143,56 +144,6 @@ fn legal(pos: &Position) -> Vec<Move> {
     let mut list = MoveList::new();
     generate_all(pos, &mut list);
     list.iter().collect()
-}
-
-/// Standard algebraic notation of a legal move `m` in `pos`.
-pub fn san(pos: &Position, m: Move) -> String {
-    let flag = m.flag();
-    let mut s = if flag == Move::KING_CASTLE {
-        "O-O".to_string()
-    } else if flag == Move::QUEEN_CASTLE {
-        "O-O-O".to_string()
-    } else {
-        let uci = m.to_uci();
-        let pt = piece_type(pos.board[m.from()]);
-        let mut s = String::new();
-        if pt != PAWN {
-            s.push(b"PNBRQK"[pt] as char);
-            let others: Vec<Move> = legal(pos)
-                .into_iter()
-                .filter(|o| o.to() == m.to() && o.from() != m.from() && piece_type(pos.board[o.from()]) == pt)
-                .collect();
-            if !others.is_empty() {
-                let same_file = others.iter().any(|o| o.from() % 8 == m.from() % 8);
-                let same_rank = others.iter().any(|o| o.from() / 8 == m.from() / 8);
-                if !same_file {
-                    s.push_str(&uci[0..1]);
-                } else if !same_rank {
-                    s.push_str(&uci[1..2]);
-                } else {
-                    s.push_str(&uci[0..2]);
-                }
-            }
-        }
-        if m.is_capture() {
-            if pt == PAWN {
-                s.push_str(&uci[0..1]);
-            }
-            s.push('x');
-        }
-        s.push_str(&uci[2..4]);
-        if m.is_promo() {
-            s.push('=');
-            s.push(b"NBRQ"[m.promo_piece() - KNIGHT] as char);
-        }
-        s
-    };
-    let mut next = pos.clone();
-    next.make(m);
-    if next.in_check() {
-        s.push(if legal(&next).is_empty() { '#' } else { '+' });
-    }
-    s
 }
 
 /// Only kings, or kings and a single minor piece: nobody can mate.

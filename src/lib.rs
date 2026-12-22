@@ -1,4 +1,5 @@
-//! IronRook: bitboard move generation, alpha-beta search, and (soon) NNUE.
+//! IronRook: bitboard move generation, alpha-beta search and NNUE evaluation
+//! (see AGENTS.md for how the parts fit together).
 
 pub mod attacks;
 pub mod bench;
@@ -12,6 +13,7 @@ pub mod movegen;
 pub mod nnue;
 pub mod params;
 pub mod position;
+pub mod san;
 pub mod search;
 pub mod tb;
 pub mod mem;
