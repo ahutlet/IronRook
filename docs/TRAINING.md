@@ -90,10 +90,11 @@ results that agree with the score, 1 in 3 kept at random, fewer opening
 plies, fewer long-decided positions, piece counts balanced). **Leave it off
 for shuffled records.** At 512 wide the full set gained 14 Elo on records in
 game order, where the random skip also spreads a buffer over more games; on
-shuffled records it lost 8.2 Elo [-13.9, -2.4] over 8,000 games. The filtered
-net was no better on the positions the filters keep and 13-15% worse on the
-ones they drop (openings, decided positions, results that go against the
-score), which a search still has to evaluate.
+shuffled records it lost 8.2 Elo [-13.9, -2.4] over 8,000 games that start 8
+plies in. In games that start 24 to 34 plies in it gained 7.5 [+2.1, +12.9],
+so the cost is in the opening, whose first 12 plies the set never trains. The
+other filters without the opening one are still to be tested on shuffled
+records.
 
 A GPU that trains 1.6M positions a second needs about 50 MB/s from the files.
 Filters choose after reading, so they multiply that: with `filter=1 skip=0`,
