@@ -38,7 +38,7 @@ c["engine"].update({
     # with 250 ms lag, 60 ms charged once flagged 6 of 23 games; this setting
     # +153 [+110, +200] after 97 games, 0 flags (RESULTS.md, tmlag).
     "uci_options": {"Threads": args.threads, "Hash": args.hash, "Move Overhead": 250, "TimeLagPerMove": 1,
-                    **{k: int(v) for k, v in (o.split("=", 1) for o in args.option)}},
+                    **{k: int(v) if v.lstrip("-").isdigit() else v for k, v in (o.split("=", 1) for o in args.option)}},
 })
 # Our own book (built by `ironrook makebook` from IronRook's searches),
 # best move only, built with net G0-512: +10.7 [+3.4, +18.1] in self-play from

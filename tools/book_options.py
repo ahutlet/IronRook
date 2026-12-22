@@ -56,6 +56,9 @@ GROUPS = [
      r"^Corr"),
     ("Quiescence search", "Futility margin, move count and stand-pat rules of the capture search.",
      r"^Qs"),
+    ("Choosing the move", "Playing the best move of a depth that was cut short by the clock "
+     "(`UseUnfinished`), and letting the threads vote on the move (`SmpVote`). Both are off until tested.",
+     r"^(UseUnfinished|SmpVote)"),
     ("Everything else", "Aspiration windows (`Asp…`), transposition-table rules (`Tt…`, `EvalOnlyTT`), "
      "repetitions (`RepThreefold`, `Cuckoo`), the fifty-move fade, and small rules of the search.",
      r"."),

@@ -42,70 +42,77 @@ CONC = int(sys.argv[5]) if len(sys.argv) > 5 else 8
 STATE = os.environ.get("SPSA_STATE", "logs/spsa-state.json")
 STOP = "logs/spsa.stop"
 
-# name: (start, min, max, c_end = perturbation at the end, r_end = learning rate at the end)
+# name: (min, max, c_end = perturbation at the end, r_end = learning rate at the end);
+# the start is the default in src/params.rs
 PARAMS = {
-    "RfpMargin": (121, 20, 200, 8, 0.002),
-    "NmpBase": (3, 1, 6, 0.5, 0.002),
-    "NmpDepthDiv": (259, 150, 600, 25, 0.002),
-    "NmpEvalDiv": (205, 80, 500, 20, 0.002),
-    "LmpBase": (3, 0, 10, 1, 0.002),
-    "FutBase": (67, 0, 300, 10, 0.002),
-    "FutMult": (64, 30, 250, 10, 0.002),
-    "HistPrune": (2187, 500, 8000, 200, 0.002),
-    "SeeQuiet": (46, 10, 200, 8, 0.002),
-    "SeeNoisy": (83, 20, 300, 10, 0.002),
-    "SeMargin": (22, 5, 60, 3, 0.002),
-    "SeDouble": (19, 0, 100, 4, 0.002),
-    "LmrBase": (103, 0, 200, 8, 0.002),
-    "LmrDiv": (230, 150, 400, 12, 0.002),
-    "LmrHistDiv": (5454, 2000, 30000, 600, 0.002),
-    "AspDelta": (17, 5, 80, 3, 0.002),
-    "BonusMult": (171, 50, 400, 12, 0.002),
-    "BonusBase": (123, 0, 400, 15, 0.002),
-    "BonusMax": (1604, 500, 4000, 120, 0.002),
-    "QsDelta": (442, 50, 500, 15, 0.002),
-    # time management (per mille / percent / moves)
+    "RfpMargin": (20, 200, 8, 0.002),
+    "NmpBase": (1, 6, 0.5, 0.002),
+    "NmpDepthDiv": (150, 600, 25, 0.002),
+    "NmpEvalDiv": (80, 500, 20, 0.002),
+    "LmpBase": (0, 10, 1, 0.002),
+    "FutBase": (0, 300, 10, 0.002),
+    "FutMult": (30, 250, 10, 0.002),
+    "HistPrune": (500, 8000, 200, 0.002),
+    "SeeQuiet": (10, 200, 8, 0.002),
+    "SeeNoisy": (20, 300, 10, 0.002),
+    "SeMargin": (5, 60, 3, 0.002),
+    "SeDouble": (0, 100, 4, 0.002),
+    "LmrBase": (0, 200, 8, 0.002),
+    "LmrDiv": (150, 400, 12, 0.002),
+    "LmrHistDiv": (2000, 30000, 600, 0.002),
+    "AspDelta": (5, 80, 3, 0.002),
+    "BonusMult": (50, 400, 12, 0.002),
+    "BonusBase": (0, 400, 15, 0.002),
+    "BonusMax": (500, 4000, 120, 0.002),
+    "QsDelta": (50, 1000, 15, 0.002),
     # depth limits
-    "RfpDepth": (2, 1, 14, 0.75, 0.002),
-    "RazorDepth": (4, 1, 6, 0.75, 0.002),
-    "NmpMinDepth": (1, 1, 6, 0.75, 0.002),
-    "ProbCutDepth": (4, 3, 10, 0.75, 0.002),
-    "ProbCutReduction": (3, 2, 6, 0.75, 0.002),
-    "IirDepth": (6, 2, 8, 0.75, 0.002),
-    "IirCutDepth": (7, 3, 12, 0.75, 0.002),
-    "FutDepth": (8, 4, 14, 0.75, 0.002),
-    "HistPruneDepth": (5, 1, 8, 0.75, 0.002),
-    "SeeQuietDepth": (8, 4, 14, 0.75, 0.002),
-    "SeeNoisyDepth": (6, 3, 12, 0.75, 0.002),
-    "SeDepth": (6, 4, 12, 0.75, 0.002),
-    "SeTtDepthMargin": (3, 1, 6, 0.75, 0.002),
+    "RfpDepth": (1, 14, 0.75, 0.002),
+    "RazorDepth": (1, 6, 0.75, 0.002),
+    "NmpMinDepth": (1, 6, 0.75, 0.002),
+    "ProbCutDepth": (3, 10, 0.75, 0.002),
+    "ProbCutReduction": (2, 6, 0.75, 0.002),
+    "IirDepth": (2, 8, 0.75, 0.002),
+    "IirCutDepth": (3, 12, 0.75, 0.002),
+    "FutDepth": (4, 14, 0.75, 0.002),
+    "HistPruneDepth": (1, 8, 0.75, 0.002),
+    "SeeQuietDepth": (4, 14, 0.75, 0.002),
+    "SeeNoisyDepth": (3, 12, 0.75, 0.002),
+    "SeDepth": (4, 12, 0.75, 0.002),
+    "SeTtDepthMargin": (1, 6, 0.75, 0.002),
     # search details
-    "AspGrowthPct": (57, 20, 150, 5, 0.002),
-    "LmrDeeperBase": (54, 10, 120, 5, 0.002),
-    "LmrDeeperMult": (11, 0, 30, 1.5, 0.002),
-    "CorrWeightMax": (15, 4, 64, 2, 0.002),
-    "CorrPawnWeight": (121, 32, 256, 12, 0.002),
-    "CorrNonPawnWeight": (150, 32, 256, 12, 0.002),
-    "CorrContWeight": (63, 0, 192, 8, 0.002),
-    "MalusMult": (180, 50, 400, 12, 0.002),
-    "MalusBase": (74, 0, 400, 15, 0.002),
-    "MalusMax": (1983, 500, 4000, 120, 0.002),
+    "AspGrowthPct": (20, 150, 5, 0.002),
+    "LmrDeeperBase": (10, 120, 5, 0.002),
+    "LmrDeeperMult": (0, 30, 1.5, 0.002),
+    "CorrWeightMax": (4, 64, 2, 0.002),
+    "CorrPawnWeight": (32, 256, 12, 0.002),
+    "CorrNonPawnWeight": (32, 256, 12, 0.002),
+    "CorrContWeight": (0, 192, 8, 0.002),
+    "MalusMult": (50, 400, 12, 0.002),
+    "MalusBase": (0, 400, 15, 0.002),
+    "MalusMax": (500, 4000, 120, 0.002),
     # quiescence pruning (on since 2026-12-02)
-    "QsFutility": (52, 50, 500, 20, 0.002),
-    "QsMoveCount": (3, 1, 8, 0.75, 0.002),
+    "QsFutility": (50, 500, 20, 0.002),
+    "QsMoveCount": (1, 8, 0.75, 0.002),
     # LMR adjustments (1/1024 ply), added after the 2026-12-02 tune started
-    "LmrNonPvW": (1129, 0, 3072, 100, 0.002),
-    "LmrImprovingW": (1193, 0, 3072, 100, 0.002),
-    "LmrGivesCheckW": (971, 0, 3072, 100, 0.002),
-    "LmrInCheckW": (1076, 0, 3072, 100, 0.002),
-    "LmrKillerW": (1112, 0, 3072, 100, 0.002),
+    "LmrNonPvW": (0, 3072, 100, 0.002),
+    "LmrImprovingW": (0, 3072, 100, 0.002),
+    "LmrGivesCheckW": (0, 3072, 100, 0.002),
+    "LmrInCheckW": (0, 3072, 100, 0.002),
+    "LmrKillerW": (0, 3072, 100, 0.002),
 }
+# Defaults and ranges from src/params.rs: `Name = "UciName", default, min, max;`
+rs_path = os.environ.get("SPSA_PARAMS_RS") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src", "params.rs")
+rs = open(rs_path).read()
+spec = {m[0]: tuple(int(x.replace("_", "")) for x in m[1:])
+        for m in re.findall(r'= "(\w+)", (-?[\d_]+), (-?[\d_]+), (-?[\d_]+);', rs)}
 FIXED = []
-if os.environ.get("SPSA_SET") == "sf":
-    # Defaults and ranges from src/params.rs: `Name = "UciName", default, min, max;`
-    rs_path = os.environ.get("SPSA_PARAMS_RS") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src", "params.rs")
-    rs = open(rs_path).read()
-    spec = {m[0]: tuple(int(x) for x in m[1:]) for m in re.findall(r'= "(\w+)", (-?\d+), (-?\d+), (-?\d+);', rs)}
+if not os.environ.get("SPSA_SET"):
+    # The engine's own default and limits; the tuning range stays inside them.
+    # A default outside the tuning range widens it.
+    for n, (lo, hi, c_end, r_end) in PARAMS.items():
+        d, dlo, dhi = spec[n]
+        PARAMS[n] = (d, max(dlo, min(lo, d)), min(dhi, max(hi, d)), c_end, r_end)
+elif os.environ.get("SPSA_SET") == "sf":
     SF = ["RfpSfDepth", "RfpSfBase", "RfpSfSlope", "RfpSfCap", "RfpSfNoTt", "RfpSfImproving", "RfpSfOppWorse",
           "RfpSfCorr", "RfpSfBlend", "NmpSfBase", "NmpSfDepthW", "NmpSfImproving", "NmpSfR", "NmpSfRDepthDiv",
           "NmpSfEvalDiv", "NmpSfVerifyDepth"]
@@ -114,16 +121,13 @@ if os.environ.get("SPSA_SET") == "sf":
     new = {}
     for n in SF + OTHERS:
         d, lo, hi = spec[n]
-        c_end = PARAMS[n][3] if n in PARAMS else max(0.75, (hi - lo) / 25)
+        c_end = PARAMS[n][2] if n in PARAMS else max(0.75, (hi - lo) / 25)
         new[n] = (d, lo, hi, c_end, 0.002)
     PARAMS = new
     FIXED = ["RfpSf=1", "NmpSf=1"]
 elif os.environ.get("SPSA_SET") == "v2":
     # SearchV2: every V2 value at once (SearchV2=1 on both sides), from the
     # defaults in src/params.rs; perturbation 1/25 of each range.
-    rs_path = os.environ.get("SPSA_PARAMS_RS") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src", "params.rs")
-    rs = open(rs_path).read()
-    spec = {m[0]: tuple(int(x) for x in m[1:]) for m in re.findall(r'= "(\w+)", (-?\d+), (-?\d+), (-?\d+);', rs)}
     # SPSA_FIX="Name=v,...": held at v on both sides and not tuned (e.g. a value
     # that buys strength with tree size when speed is the constraint).
     fix = dict(kv.split("=") for kv in os.environ.get("SPSA_FIX", "").split(",") if kv)

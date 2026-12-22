@@ -38,15 +38,20 @@ sed -i -E 's/self\.max_wait_time = minutes\(10\) if/self.max_wait_time = minutes
 docker build -q -t "$NAME" --build-arg GAMES="$GAMES" --build-arg THREADS="$THREADS" "$BOT"
 # Don't cut off a game in progress: wait (up to two hours) until it is between games.
 if [ -z "${NOW:-}" ] && docker ps --format '{{.Names}}' | grep -qx "$NAME"; then
-  T=$(sed -n 's/^LICHESS_BOT_TOKEN=//p' ~/.ironrook.env | head -1)
+  n=1
   for _ in $(seq 480); do
-    n=$(curl -s -H "Authorization: Bearer $T" https://lichess.org/api/account/playing \
-        | python3 -c "import json,sys; print(len(json.load(sys.stdin).get('nowPlaying', [])))" 2>/dev/null || echo 1)
+    # The token goes in on standard input: on the command line `ps` would show it.
+    n=$(sed -n 's/^LICHESS_BOT_TOKEN=\(.*\)$/header = "Authorization: Bearer \1"/p' ~/.ironrook.env | head -1 \
+        | curl -s -K - https://lichess.org/api/account/playing \
+        | python3 -c "import json,sys; print(len(json.load(sys.stdin)['nowPlaying']))" 2>/dev/null || echo unknown)
     [ "$n" = 0 ] && break
-    echo "$(date -u +%H:%M) $n game(s) in progress; waiting"
+    echo "$(date -u +%H:%M) games in progress: $n; waiting"
     sleep 15
   done
-  unset T
+  if [ "$n" != 0 ]; then
+    echo "still not between games after two hours; the bot was left as it is (NOW=1 restarts it anyway)"
+    exit 1
+  fi
 fi
 docker rm -f "$NAME" > /dev/null 2>&1 || true
 docker run -d --name "$NAME" --restart unless-stopped \
