@@ -18,8 +18,9 @@
 //! init: start from a checkpoint's exported weights when its optimiser state is gone),
 //! plus x (threats,pairs,hm: which extra input sets), kb (16), l1 (16), heads (plain
 //! or dual: see the model below; engine flag V5_DUAL), int_heads (1: train for the
-//! engine's integer dual heads, export with --int-heads), map_threads (8) and
-//! debug (print the first n mapped samples).
+//! engine's integer dual heads, export with --int-heads), map_threads (8),
+//! debug (print the first n mapped samples) and read_test (seconds: only measure
+//! how fast the disk and CPU deliver positions, then stop).
 //!
 //! Which positions train (all off by default): filter=1 turns on the set
 //! below, each also settable alone: quiet=1 (skip positions in check or
@@ -65,11 +66,11 @@ use bullet_trainer::{
         Optimiser,
         adam::{AdamW, AdamWParams},
     },
-    reader::ReadMapLoader,
+    reader::{DataReader, ReadMapLoader},
     run::{DefaultDevice, HostPool, TrainingSchedule, TrainingSteps, train},
 };
 use bullet_compiler::tensor::TValue;
-use ironrook_bullet::{RecordReader, data_files};
+use ironrook_bullet::{BUFFER, RecordReader, Rng, data_files};
 use ironrook::{
     data::{pack, unpack},
     nnue::{bucket, inputs_of},
@@ -231,6 +232,45 @@ fn keep(rec: &[u8], r: u64) -> bool {
         }
     }
     true
+}
+
+/// `read_test=<seconds>`: how fast this machine's disk and CPU deliver
+/// training positions, with the run's own files, filters, `threads` and
+/// IRONROOK_BLOCK; no GPU used. Run it before paying for a long run: a rate
+/// below the GPU's means the GPU will wait for data.
+fn read_test(files: &[std::path::PathBuf], seed: u64, threads: usize, filtering: bool, layout: &[u8; 64], x: &Layout, secs: f64) {
+    use std::{io::Read, time::Instant};
+    let bytes: u64 = files.iter().map(|f| std::fs::metadata(f).expect("data file").len()).sum();
+    // One thread over the first records: the share the filters keep, and the
+    // cost of building the net's inputs (what the map_threads do).
+    let mut head = Vec::new();
+    std::fs::File::open(&files[0]).expect("data file").take(32 << 20).read_to_end(&mut head).expect("read data");
+    let recs = head.as_chunks::<32>().0;
+    let mut rng = Rng(seed);
+    let kept: Vec<_> = recs.iter().filter(|r| !filtering || keep(&r[..], rng.next())).collect();
+    let share = kept.len() as f64 / recs.len() as f64;
+    let (mut psq, mut rows) = ([0i32; MAX_PSQ], [0i32; MAX_X]);
+    let t0 = Instant::now();
+    for r in &kept {
+        let pos = unpack(&r[..]).position();
+        for persp in 0..2 {
+            fill(&pos, layout, x, persp, &mut psq, &mut rows);
+            std::hint::black_box((&psq, &rows));
+        }
+    }
+    let inputs = kept.len() as f64 / t0.elapsed().as_secs_f64();
+    // Whole buffers only: a buffer is read in full before any of it is handed out.
+    let reader = RecordReader { files: Arc::new(files.to_vec()), seed, threads, convert: |r| Rec(r.try_into().unwrap()), keep: if filtering { Some(keep) } else { None } };
+    let (t0, mut n) = (Instant::now(), 0usize);
+    reader.read_chunks(0, |chunk: &[Rec]| {
+        n += chunk.len();
+        n.is_multiple_of(BUFFER) && t0.elapsed().as_secs_f64() >= secs
+    });
+    let rate = n as f64 / t0.elapsed().as_secs_f64();
+    println!(
+        "read test: {:.0}k positions/s with {threads} threads, {:.0}% of the records read are kept, so {:.0} MB/s from {:.1} GB of files (what fits in memory is read from the disk only once); inputs: {:.0}k positions/s per thread",
+        rate / 1e3, share * 100.0, rate / share * 32.0 / 1e6, bytes as f64 / 1e9, inputs / 1e3
+    );
 }
 
 thread_local! {
@@ -443,6 +483,11 @@ fn main() {
     DEBUG_LEFT.store(get("debug", "0").parse().unwrap(), std::sync::atomic::Ordering::Relaxed);
     let files = data_files(&get("data", "data/g1"));
     println!("hidden {hidden}, king buckets {kb}, l1 {l1_size}, heads {}, extra inputs {sets} ({} rows), ft8 {ft8}, resume {resume:?}, data: {} files", if dual { "dual" } else { "plain" }, x.rows, files.len());
+
+    if let Some(secs) = args.get("read_test") {
+        read_test(&files, seed, threads, filtering, &layout, &x, secs.parse().expect("read_test=<seconds>"));
+        return;
+    }
 
     let inputs = ModelInputs::default()
         .add_sparse("stm/psq", (psq_inputs, 1), MAX_PSQ)

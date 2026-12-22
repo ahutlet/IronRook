@@ -39,7 +39,8 @@ pub struct RecordReader<T> {
 fn block() -> u64 {
     std::env::var("IRONROOK_BLOCK").ok().and_then(|v| v.parse().ok()).filter(|&b: &u64| b >= 1).unwrap_or(1024)
 }
-const BUFFER: usize = 1 << 24; // 16M records (512 MB) shuffled together
+/// Records shuffled together: 16M (512 MB).
+pub const BUFFER: usize = 1 << 24;
 
 impl<T: Copy + Default + Send + Sync + 'static> DataReader<T> for RecordReader<T> {
     fn read_chunks<F: FnMut(&[T]) -> bool>(&self, _skip_count: usize, mut f: F) {

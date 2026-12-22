@@ -89,6 +89,22 @@ balance: a run without those two kept little of the gain. Filters and
 shuffled records may overlap (both spread a buffer over more games), so try
 them together on a short 512-wide run before a long one.
 
+The filters choose after reading, so they multiply what the disk must
+deliver: with `filter=1 skip=0`, recent data keeps about 7% of the records
+read, and a GPU that trains 1.35M positions a second needs about 600 MB/s
+from the files. Before a long run, measure it on the training machine with
+the run's own options:
+
+```sh
+IRONROOK_BLOCK=65536 ./target/release/threats data=../data/n1/train.bin filter=1 skip=0 threads=12 read_test=60
+```
+
+If that is slower than the GPU trains, the GPU will wait. Raise `threads`
+(reading and filtering) when the processor is the limit; on a disk that is
+slow at small random reads (network disks above all), `IRONROOK_BLOCK=65536`
+reads 2 MB at a time instead of 32 KB, which costs nothing on shuffled
+records. Files that fit in memory look faster than the disk is.
+
 Checkpoint directories sort as text (`N1-100` lists before `N1-20`): the last
 one is `ls runs/N1 | sort -t- -k3 -n | tail -1`.
 
