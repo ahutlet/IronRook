@@ -79,6 +79,7 @@ squares (e1g1), as in UCI.
 - **The engine:** `ironrook unpack <file>.games <file>.bin` expands games
   into records; `ironrook unpackall <dir> <validation games per million>
   [tb=<syzygy dirs>] <files...>` builds a training set from many files,
+  compressed (`.games.zst`, with the `zstd` command installed) or not,
   dropping duplicate games and optionally relabelling results with Syzygy
   tablebases. Our trainer (`bullet/`) reads those records directly.
 - **Other trainers' formats:** our records follow the same idea as the

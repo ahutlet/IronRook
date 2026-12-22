@@ -40,7 +40,8 @@ ironrook unpackall data/g1 200 tb=/path/to/syzygy data/*.games
 ```
 
 `unpackall` turns many games files into one training set of 32-byte records
-(`src/data.rs`): duplicate games across all files are dropped, about 200 games
+(`src/data.rs`), and reads zstd-compressed ones (`.games.zst`, as on Hugging
+Face) without unpacking them on disk first: duplicate games across all files are dropped, about 200 games
 per million go to `val.bin` (chosen by hash, so whole games), and with `tb=`
 every position the Syzygy tables cover gets their result instead of the
 played one. `ironrook datastats <file>` summarises a record file.

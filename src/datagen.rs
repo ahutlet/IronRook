@@ -1240,6 +1240,70 @@ fn shuffle_buckets(names: &[String], out: &str, rng: &Rng, threads: usize) {
     });
 }
 
+/// The decompressed size a zstd file's header states (`zstd <file>` writes it).
+fn zstd_content_size(head: &[u8]) -> Option<u64> {
+    if head.get(..4)? != [0x28, 0xb5, 0x2f, 0xfd] {
+        return None;
+    }
+    let d = *head.get(4)? as usize;
+    let single = d >> 5 & 1;
+    // A window byte (unless a single segment), a dictionary id, then the size.
+    let at = 5 + (1 - single) + [0, 1, 2, 4][d & 3];
+    let n = [single, 2, 4, 8][d >> 6];
+    let mut size = [0; 8];
+    size[..n].copy_from_slice(head.get(at..at + n)?);
+    let size = u64::from_le_bytes(size);
+    match n {
+        0 => None,
+        2 => Some(size + 256),
+        _ => Some(size),
+    }
+}
+
+/// How many bytes of games a file holds, compressed or not.
+fn games_len(path: &str) -> u64 {
+    let mut file = std::fs::File::open(path).unwrap_or_else(|e| panic!("{path}: {e}"));
+    if !path.ends_with(".zst") {
+        return file.metadata().expect("games file").len();
+    }
+    let mut head = Vec::new();
+    std::io::Read::read_to_end(&mut std::io::Read::take(&mut file, 18), &mut head).expect("read games file");
+    zstd_content_size(&head).unwrap_or_else(|| panic!("{path} does not state its decompressed size: decompress it first"))
+}
+
+/// A games file to read. A `.zst` file is read through the `zstd` command,
+/// whose verdict on the file `finish` checks.
+enum GamesFile {
+    Plain(std::fs::File),
+    Zstd(std::process::Child),
+}
+
+impl GamesFile {
+    fn open(path: &str) -> GamesFile {
+        if !path.ends_with(".zst") {
+            return GamesFile::Plain(std::fs::File::open(path).unwrap_or_else(|e| panic!("{path}: {e}")));
+        }
+        let zstd = std::process::Command::new("zstd").args(["-dcq", "--", path]).stdout(std::process::Stdio::piped()).spawn();
+        GamesFile::Zstd(zstd.unwrap_or_else(|e| panic!("{path}: cannot run zstd: {e}")))
+    }
+
+    fn finish(self, path: &str) {
+        if let GamesFile::Zstd(mut child) = self {
+            let status = child.wait().expect("zstd");
+            assert!(status.success(), "{path}: zstd could not decompress it ({status})");
+        }
+    }
+}
+
+impl std::io::Read for GamesFile {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            GamesFile::Plain(f) => f.read(buf),
+            GamesFile::Zstd(child) => child.stdout.as_mut().expect("piped").read(buf),
+        }
+    }
+}
+
 /// What one thread makes of its share of a block's games.
 #[derive(Default)]
 struct Unpacked {
@@ -1268,7 +1332,8 @@ struct Unpacked {
 /// together, which the trainer's reader only partly undoes. Disk use stays
 /// about one copy of the records. `val.bin` is the same either way.
 ///
-/// The files written do not depend on `threads`.
+/// The files written do not depend on `threads`, nor on whether the inputs
+/// are zstd-compressed (`.zst`, read through the `zstd` command).
 pub fn unpack_all(out_dir: &str, val_ppm: u64, tb: Option<&str>, shuffle: Option<(f64, u64)>, threads: usize, inputs: &[String]) {
     let threads = threads.max(1);
     crate::attacks::init();
@@ -1285,13 +1350,14 @@ pub fn unpack_all(out_dir: &str, val_ppm: u64, tb: Option<&str>, shuffle: Option
     let mut val = std::io::BufWriter::new(std::fs::File::create(&val_tmp).expect("create val.bin"));
     let (mut val_games, mut val_pos, mut all_dups, mut all_games, mut all_pos) = (0usize, 0usize, 0usize, 0usize, 0usize);
     // Files are read in blocks of whole games, so memory stays bounded however
-    // big an input is (a block's games and records need ~20 times its size). IRONROOK_UNPACK_BLOCK (bytes) overrides the block size, for testing.
+    // big an input is (a block's games and records need ~20 times its size).
+    // IRONROOK_UNPACK_BLOCK (bytes) overrides the block size, for testing.
     let block = std::env::var("IRONROOK_UNPACK_BLOCK").ok().and_then(|v| v.parse().ok()).unwrap_or(64usize << 20);
     // Shuffle buckets: a games file spends at least 4 bytes on a position, so
     // its records take at most 8 times its size; buckets average ~70% of their
     // share of the memory for that bound, so the largest still fits.
     let mut buckets = shuffle.map(|(mem_gb, seed)| {
-        let total_in: u64 = inputs.iter().map(|p| std::fs::metadata(p).expect("games file").len()).sum();
+        let total_in: u64 = inputs.iter().map(|p| games_len(p)).sum();
         let mem = ((mem_gb * 1e9) as u64 / BUCKETS_AT_ONCE as u64).max(1 << 20);
         let k = (total_in * 8).div_ceil(mem * 7 / 10).max(1) as usize;
         let names: Vec<String> = (0..k).map(|i| format!("{out_dir}/train.bucket{i}")).collect();
@@ -1303,14 +1369,14 @@ pub fn unpack_all(out_dir: &str, val_ppm: u64, tb: Option<&str>, shuffle: Option
         (names, files, Rng(seed ^ 0x5348_5546_464C_4521))
     });
     for input in inputs {
-        let stem = std::path::Path::new(input).file_stem().and_then(|s| s.to_str()).expect("input name").to_string();
+        let stem = std::path::Path::new(input.trim_end_matches(".zst")).file_stem().and_then(|s| s.to_str()).expect("input name").to_string();
         let tmp = format!("{out_dir}/{stem}.bin.part");
         let mut out = match buckets {
             None => Some(std::io::BufWriter::new(std::fs::File::create(&tmp).expect("create output"))),
             Some(_) => None,
         };
         let (mut dups, mut kept, mut pos, mut to_val, mut damaged) = (0usize, 0usize, 0usize, 0usize, 0usize);
-        let mut file = std::fs::File::open(input).expect("open games file");
+        let mut file = GamesFile::open(input);
         let (mut buf, mut eof, mut n_games, mut tail) = (Vec::with_capacity(block.min(1 << 30)), false, 0usize, 0usize);
         while !eof {
             let before = n_games;
@@ -1393,6 +1459,7 @@ pub fn unpack_all(out_dir: &str, val_ppm: u64, tb: Option<&str>, shuffle: Option
             }
             done.clear();
         }
+        file.finish(input);
         if damaged > 0 {
             println!("{input}: {damaged} damaged games (not legal chess) left out");
         }
@@ -1535,6 +1602,24 @@ mod tests {
         }
     }
 
+    /// Sizes in the headers `zstd` 1.6.0 wrote for files of 5, 300, 70,000
+    /// and 5,000,000,000 bytes, and for a pipe (which states none).
+    #[test]
+    fn zstd_headers_state_the_size() {
+        let heads: [(&[u8], Option<u64>); 5] = [
+            (&[0x28, 0xb5, 0x2f, 0xfd, 0x24, 0x05, 0x29], Some(5)),
+            (&[0x28, 0xb5, 0x2f, 0xfd, 0x64, 0x2c, 0x00, 0x4d], Some(300)),
+            (&[0x28, 0xb5, 0x2f, 0xfd, 0xa4, 0x70, 0x11, 0x01, 0x00, 0x55], Some(70_000)),
+            (&[0x28, 0xb5, 0x2f, 0xfd, 0xc4, 0x48, 0x00, 0xf2, 0x05, 0x2a, 0x01, 0x00, 0x00, 0x00, 0x54], Some(5_000_000_000)),
+            (&[0x28, 0xb5, 0x2f, 0xfd, 0x04, 0x48, 0x4d, 0x00, 0x00], None),
+        ];
+        for (head, size) in heads {
+            assert_eq!(zstd_content_size(head), size, "{head:02x?}");
+            assert_eq!(zstd_content_size(&head[..5]), None, "cut off");
+        }
+        assert_eq!(zstd_content_size(b"not zstd at all"), None);
+    }
+
     /// The files `unpack_all` writes do not depend on the number of threads,
     /// and the shuffled one holds the same records as the plain ones.
     #[test]
@@ -1554,13 +1639,14 @@ mod tests {
                 name
             })
             .collect();
-        let unpack = |shuffle, threads: usize| {
+        let unpack_from = |inputs: &[String], shuffle, threads: usize| {
             let out = dir.join(format!("out{threads}"));
-            unpack_all(out.to_str().unwrap(), 50_000, None, shuffle, threads, &inputs);
+            unpack_all(out.to_str().unwrap(), 50_000, None, shuffle, threads, inputs);
             let files: Vec<Vec<u8>> = ["val.bin", "train.bin", "0.bin", "1.bin"].iter().filter_map(|f| std::fs::read(out.join(f)).ok()).collect();
             std::fs::remove_dir_all(&out).unwrap();
             files
         };
+        let unpack = |shuffle, threads| unpack_from(&inputs, shuffle, threads);
         let sorted = |bytes: &[u8]| {
             let mut recs = bytes.as_chunks::<RECORD_SIZE>().0.to_vec();
             recs.sort();
@@ -1573,6 +1659,12 @@ mod tests {
         for threads in [2, 5, 16] {
             assert!(unpack(None, threads) == plain, "{threads} threads");
             assert!(unpack(Some((0.0, 3)), threads) == shuffled, "{threads} threads, shuffled");
+        }
+        // Compressed inputs, where there is a zstd to make and read them.
+        if std::process::Command::new("zstd").arg("-q").args(&inputs).status().is_ok_and(|s| s.success()) {
+            let packed: Vec<String> = inputs.iter().map(|p| format!("{p}.zst")).collect();
+            assert!(unpack_from(&packed, None, 3) == plain, "compressed");
+            assert!(unpack_from(&packed, Some((0.0, 3)), 3) == shuffled, "compressed, shuffled");
         }
         assert!(!plain[0].is_empty() && plain[0] == shuffled[0], "the same validation games");
         let all = [&plain[1][..], &plain[2][..]].concat();

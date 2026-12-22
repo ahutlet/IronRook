@@ -34,7 +34,7 @@ every change.
 |---|---|
 | `ironrook datagen key=value …` | Plays self-play games and writes training data. See [Data and training](../TRAINING.md) for the settings |
 | `ironrook unpack <games file> <records file>` | Expands one games file into 32-byte training records |
-| `ironrook unpackall <out dir> <validation games per million> [tb=<syzygy dirs>] [shuffle=<GB>] [seed=<n>] [threads=<n>] <games files…>` | Builds a training set from many games files: drops duplicate games, sets aside a validation file, and optionally corrects results with tablebases (`tb=`) and writes the positions in random order (`shuffle=`, using about that much memory) |
+| `ironrook unpackall <out dir> <validation games per million> [tb=<syzygy dirs>] [shuffle=<GB>] [seed=<n>] [threads=<n>] <games files…>` | Builds a training set from many games files (`.games` or `.games.zst`): drops duplicate games, sets aside a validation file, and optionally corrects results with tablebases (`tb=`) and writes the positions in random order (`shuffle=`, using about that much memory) |
 | `ironrook datastats <file>` | Counts, results and a few sample positions of a records file |
 
 The formats are described in [The self-play data](../DATA.md).
