@@ -29,7 +29,9 @@
 //! 1 in n+1 at random), open=a,b (records with a game ply: skip plies below
 //! a, ramp the kept share up to all by ply b), decided=s,k (keep a share k of
 //! positions whose |score| is at least s), balance=1 (thin over-represented
-//! piece counts toward a target mix).
+//! piece counts toward a target mix; piece counts below balance_min, 0.01,
+//! of the positions do not set how much, or the few positions that have them
+//! would repeat tens of times).
 //!
 //! Loss: loss=mse (default: squared error of sigmoids, `wdl` result weight)
 //! or loss=wdl: net output and target both as expected scores through our
@@ -137,6 +139,7 @@ struct Opts {
     open: (u32, u32),
     decided: (i32, f64),
     balance: bool,
+    balance_min: f64,
 }
 static OPTS: std::sync::OnceLock<Opts> = std::sync::OnceLock::new();
 
@@ -218,11 +221,12 @@ fn keep(rec: &[u8], r: u64) -> bool {
             seen[pc] += 1;
             *n += 1;
             if n.is_multiple_of(4096) {
-                // Keep share per count: target / observed, the scarcest count at 1.
+                // Keep share per count: target / observed, at 1 for the scarcest count
+                // that has at least balance_min of the positions (and for rarer ones).
                 let total = *n as f64;
                 let tsum: f64 = (2..=32).map(balance_target).sum();
                 let ratio = |c: usize| (balance_target(c) / tsum) / (seen[c] as f64 / total);
-                let best = (2..=32).filter(|&c| seen[c] as f64 / total > 0.002).map(ratio).fold(0.0, f64::max);
+                let best = (2..=32).filter(|&c| seen[c] as f64 / total > o.balance_min).map(ratio).fold(0.0, f64::max);
                 for c in 2..=32 {
                     share[c] = if seen[c] == 0 || best == 0.0 { 1.0 } else { (ratio(c) / best).clamp(0.025, 1.0) };
                 }
@@ -469,6 +473,7 @@ fn main() {
         open: (open.0 as u32, open.1 as u32),
         decided: (decided.0 as i32, decided.1),
         balance: flag("balance"),
+        balance_min: get("balance_min", "0.01").parse().unwrap(),
     };
     OPTS.set(opts).ok();
     let filtering = opts.skip > 0 || opts.quiet || opts.agree || opts.open.1 > 0 || opts.decided.0 > 0 || opts.balance;
@@ -479,8 +484,8 @@ fn main() {
     let ft_decay: f32 = get("ft_decay", "0.01").parse().unwrap();
     let dense_decay: f32 = get("dense_decay", "0.01").parse().unwrap();
     println!(
-        "loss {} (pow {pow}, asym {asym}, lambda {}->{} dip {}), filters: quiet {} agree {} skip {} open {:?} decided {:?} balance {}; lr x{bucket_lr} buckets, x{threat_lr} threats; decay ft {ft_decay} dense {dense_decay}",
-        if opts.wdl_loss { "wdl" } else { "mse" }, opts.lambda_start, opts.lambda_end, opts.lambda_dip, opts.quiet, opts.agree, opts.skip, opts.open, opts.decided, opts.balance
+        "loss {} (pow {pow}, asym {asym}, lambda {}->{} dip {}), filters: quiet {} agree {} skip {} open {:?} decided {:?} balance {} (min {}); lr x{bucket_lr} buckets, x{threat_lr} threats; decay ft {ft_decay} dense {dense_decay}",
+        if opts.wdl_loss { "wdl" } else { "mse" }, opts.lambda_start, opts.lambda_end, opts.lambda_dip, opts.quiet, opts.agree, opts.skip, opts.open, opts.decided, opts.balance, opts.balance_min
     );
     let x = Layout::new(sets.contains("threats"), sets.contains("pairs"), sets.contains("hm"));
     let resume = args.get("resume").cloned();

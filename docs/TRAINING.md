@@ -94,8 +94,8 @@ shuffled records may overlap (both spread a buffer over more games), so try
 them together on a short 512-wide run before a long one.
 
 The filters choose after reading, so they multiply what the disk must
-deliver: with `filter=1 skip=0`, recent data keeps about 7% of the records
-read, and a GPU that trains 1.35M positions a second needs about 600 MB/s
+deliver: with `filter=1 skip=0`, our data keeps about 22% of the records
+read, and a GPU that trains 1.6M positions a second needs about 230 MB/s
 from the files. Before a long run, measure it on the training machine with
 the run's own options:
 
