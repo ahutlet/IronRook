@@ -5,6 +5,25 @@ IronRook's own test games (one version against the previous), with 95%
 error margins and the time control used. The downloads are on the
 [releases page](https://github.com/ahutlet/IronRook/releases).
 
+## 1.2.4, 21 December 2026
+
+Bench: `804645 nodes`. Same network and same play as 1.2.0 to 1.2.3; this
+release fixes faults found in a review of the whole code.
+
+- **Impossible positions** (too many pieces, an en-passant square with no
+  pawn to take) are refused with a message; some used to crash the engine.
+- **UCI:** `go infinite` never sends `bestmove` before `stop`; `searchmoves`
+  and `go mate` work; `go nodes` counts every thread; the hash table is
+  cleared when `EvalFile` changes; a second `SyzygyPath` takes effect, and
+  6-piece tables are no longer read whole into memory.
+- **Several threads:** the helper threads use the main thread's contempt.
+- **Match runner:** an engine that hangs or crashes loses that game and is
+  restarted; a match that cannot start ends with an error; PGN files are in
+  standard notation.
+- **Self-play tools:** `unpack` and `unpackall` skip and count damaged games
+  instead of stopping.
+- Every release now has a `SHA256SUMS` file.
+
 ## 1.2.3, 21 December 2026
 
 Bench: `804645 nodes`. Plays exactly like 1.2.0 to 1.2.2.
