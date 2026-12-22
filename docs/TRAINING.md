@@ -87,20 +87,21 @@ computes its inputs with the engine's own code, so the two cannot disagree.
 The threat trainer can also choose which positions train: `filter=1` turns on
 the whole set (no positions in check or with a capture as the recorded move,
 results that agree with the score, 1 in 3 kept at random, fewer opening
-plies, fewer long-decided positions, piece counts balanced). At 512 wide the
-full set gained 14 Elo, and most of that came from the random skip and the
-balance: a run without those two kept little of the gain. Filters and
-shuffled records may overlap (both spread a buffer over more games), so try
-them together on a short 512-wide run before a long one.
+plies, fewer long-decided positions, piece counts balanced). **Leave it off
+for shuffled records.** At 512 wide the full set gained 14 Elo on records in
+game order, where the random skip also spreads a buffer over more games; on
+shuffled records it lost 8.2 Elo [-13.9, -2.4] over 8,000 games. The filtered
+net was no better on the positions the filters keep and 13-15% worse on the
+ones they drop (openings, decided positions, results that go against the
+score), which a search still has to evaluate.
 
-The filters choose after reading, so they multiply what the disk must
-deliver: with `filter=1 skip=0`, our data keeps about 22% of the records
-read, and a GPU that trains 1.6M positions a second needs about 230 MB/s
-from the files. Before a long run, measure it on the training machine with
+A GPU that trains 1.6M positions a second needs about 50 MB/s from the files.
+Filters choose after reading, so they multiply that: with `filter=1 skip=0`,
+our data keeps about 22% of the records read. Before a long run, measure it on the training machine with
 the run's own options:
 
 ```sh
-IRONROOK_BLOCK=65536 ./target/release/threats data=../data/n1/train.bin filter=1 skip=0 threads=12 read_test=60
+IRONROOK_BLOCK=65536 ./target/release/threats data=../data/n1/train.bin threads=12 read_test=60
 ```
 
 If that is slower than the GPU trains, the GPU will wait. Raise `threads`
