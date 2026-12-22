@@ -14,7 +14,7 @@ This page is generated from the engine (`tools/book_options.py`), so it always m
 | [Ponder](../using/options.md) | off | on/off |
 | [MultiPV](../using/options.md) | 1 | 1 to 256 |
 | [UCI_ShowWDL](../using/options.md) | off | on/off |
-| [NormalizeScore](../using/options.md) | off | on/off |
+| [NormalizeScore](../using/options.md) | on | on/off |
 | [Contempt](../using/options.md) | 0 | -100 to 100 |
 | [UCI_Opponent](../using/options.md) | empty | text |
 | [UCI_RatingAdv](../using/options.md) | 0 | -10000 to 10000 |

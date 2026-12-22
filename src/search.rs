@@ -884,8 +884,17 @@ fn info_score(s: i32, pos: &Position, normalize: bool) -> String {
     if !normalize || s.abs() >= MATE_BOUND {
         return format_score(s);
     }
+    format!("cp {}", normalized(s, pos))
+}
+
+/// `s` in centipawns scaled as Stockfish's are (`info_score`); mate and
+/// tablebase scores as they are.
+pub fn normalized(s: i32, pos: &Position) -> i32 {
+    if s.abs() >= MATE_BOUND {
+        return s;
+    }
     let (a, _) = wdl_params(pos.occ().count_ones());
-    format!("cp {}", (s as f64 * 100.0 / a).round() as i32)
+    (s as f64 * 100.0 / a).round() as i32
 }
 
 /// " wdl W D L" for an info line when asked for (UCI_ShowWDL), else "".

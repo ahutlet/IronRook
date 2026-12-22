@@ -76,7 +76,15 @@ impl Engine {
         });
         let mut e = Engine { spec: spec.clone(), child, stdin, rx };
         e.send("uci")?;
-        e.wait_for("uciok", Duration::from_secs(10))?;
+        let options = e.wait_for("uciok", Duration::from_secs(10))?;
+        // Adjudication reads the scores: IronRook's are asked for raw (the
+        // default is normalised), so results compare with earlier matches.
+        const NORM: &str = "NormalizeScore";
+        if options.iter().any(|l| l.starts_with(&format!("option name {NORM} ")))
+            && !spec.options.iter().any(|(k, _)| k.eq_ignore_ascii_case(NORM))
+        {
+            e.send(&format!("setoption name {NORM} value false"))?;
+        }
         for (k, v) in &spec.options {
             e.send(&format!("setoption name {k} value {v}"))?;
         }

@@ -68,7 +68,7 @@ impl Engine {
             contempt_max: 30,
             multipv: 1,
             show_wdl: false,
-            normalize_score: false,
+            normalize_score: true,
             book: None,
         }
     }
@@ -345,7 +345,7 @@ impl Engine {
                 println!("option name Ponder type check default false");
                 println!("option name MultiPV type spin default 1 min 1 max 256");
                 println!("option name UCI_ShowWDL type check default false");
-                println!("option name NormalizeScore type check default false");
+                println!("option name NormalizeScore type check default true");
                 println!("option name Contempt type spin default 0 min -100 max 100");
                 println!("option name UCI_Opponent type string default <empty>");
                 println!("option name UCI_RatingAdv type spin default 0 min -10000 max 10000");

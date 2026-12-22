@@ -12,7 +12,7 @@ use ironrook::movegen::{MoveList, generate_all};
 use ironrook::nnue::{Network, set_current};
 use ironrook::position::{Position, START_FEN};
 use ironrook::san::san;
-use ironrook::search::{Limits, MATE, Searcher, Shared, go_smp};
+use ironrook::search::{Limits, MATE, Searcher, Shared, go_smp, normalized};
 use ironrook::types::*;
 
 struct State {
@@ -197,6 +197,7 @@ pub extern "C" fn ir_go(nodes: u32, movetime_ms: u32, depth: u32, multipv: u32) 
             movetime: (movetime_ms > 0).then_some(movetime_ms as u64),
             depth: (depth > 0).then_some(depth as i32),
             multipv: multipv.max(1) as usize,
+            normalize_score: true,
             ..Default::default()
         };
         st.shared.stop.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -214,7 +215,7 @@ pub extern "C" fn ir_go(nodes: u32, movetime_ms: u32, depth: u32, multipv: u32) 
             .lines
             .iter()
             .filter(|(_, m)| !m.is_null())
-            .map(|&(s, m)| format!("[\"{}\",\"{}\",{}]", m.to_uci(), esc(&san(&st.pos, m)), s))
+            .map(|&(s, m)| format!("[\"{}\",\"{}\",{}]", m.to_uci(), esc(&san(&st.pos, m)), normalized(s, &st.pos)))
             .collect();
         let mate = if r.score.abs() >= MATE - 1000 {
             let plies = MATE - r.score.abs();
@@ -229,7 +230,7 @@ pub extern "C" fn ir_go(nodes: u32, movetime_ms: u32, depth: u32, multipv: u32) 
             "{{\"best\":\"{}\",\"san\":\"{}\",\"score\":{},\"mate\":{},\"depth\":{},\"nodes\":{},\"pv\":[{}],\"lines\":[{}]}}",
             best,
             esc(&best_san),
-            r.score,
+            normalized(r.score, &st.pos),
             mate,
             r.depth,
             r.nodes,

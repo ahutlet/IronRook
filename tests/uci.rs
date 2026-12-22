@@ -36,6 +36,13 @@ impl Uci {
         }
     }
 
+    /// The last `score cp` of a search.
+    fn cp(&mut self) -> f64 {
+        let lines = self.until("bestmove");
+        let l = lines.iter().rfind(|l| l.contains(" score cp ")).unwrap_or_else(|| panic!("no score in {lines:?}"));
+        l.split(" score cp ").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap()
+    }
+
     fn best(&mut self) -> String { self.until("bestmove").pop().unwrap().split(' ').nth(1).unwrap().into() }
 
     fn ready(&mut self) -> Vec<String> {
@@ -165,4 +172,21 @@ fn games_are_written_as_pgn() {
     let _ = std::fs::remove_file(&pgn);
     assert_eq!(games.matches("[Result ").count(), 2);
     assert!(games.contains("\n1. ") && games.contains(" 2. ") && games.lines().all(|l| l.len() <= 80 || l.starts_with('[')), "{games}");
+}
+
+/// Scores are shown normalised (+1.00 = a 50% chance to win) unless asked for
+/// raw; the search is the same.
+#[test]
+fn scores_are_normalised_by_default() {
+    let fen = "r1bqkb1r/pppp1ppp/2n2n2/4p3/2B1P3/5N2/PPPP1PPP/RNB1K2R w KQkq - 0 1"; // White has no queen
+    let (mut shown, mut e) = (Vec::new(), Uci::new());
+    for set in ["isready", "setoption name NormalizeScore value false"] {
+        e.send(set);
+        e.send("ucinewgame");
+        e.send(&format!("position fen {fen}"));
+        e.send("go nodes 20000");
+        shown.push(e.cp());
+    }
+    let (a, _) = ironrook::search::wdl_params(31);
+    assert!(shown[1] < -300.0 && (shown[0] - shown[1] * 100.0 / a).abs() <= 0.5, "{shown:?}");
 }

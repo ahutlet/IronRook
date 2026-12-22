@@ -41,12 +41,10 @@ safe to turn on: IronRook supports it fully.
 
 - **MultiPV** shows several best lines instead of one. Each extra line costs
   search time, so leave it at 1 for playing.
-- Scores are in centipawns: +1.00 is roughly a pawn's advantage. UCI sends
-  them from the side to move's point of view; most programs turn them into
+- Scores are scaled so that +1.00 means about a 50% chance of winning
+  (**NormalizeScore**, on by default). UCI sends them from the side to move's point of view; most programs turn them into
   White's.
-- **NormalizeScore** rescales scores so that +1.00 means about a 50% chance
-  of winning, which reads more consistently across positions.
-  **UCI_ShowWDL** adds the engine's win, draw and loss estimate to each score,
+- **UCI_ShowWDL** adds the engine's win, draw and loss estimate to each score,
   if your program shows it.
 
 All of these are explained on the next page, [Options](options.md).
