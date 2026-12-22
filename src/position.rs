@@ -207,7 +207,16 @@ impl Position {
             let us = pos.stm;
             // Recorded (and hashed) only when a legal capture exists, as after
             // a double push; checked once the pieces and side are known below.
-            if PAWN_ATTACKS[us ^ 1][sq] & pos.pieces_of(us, PAWN) != 0 {
+            // Ignored unless the opponent's pawn can just have passed it: on
+            // the right rank, with that pawn beyond it and nothing on it or
+            // where the pawn came from.
+            let (rank, pushed) = if us == WHITE { (5, sq.wrapping_sub(8)) } else { (2, sq + 8) };
+            if sq / 8 == rank
+                && pos.board[pushed] == make_piece(us ^ 1, PAWN)
+                && pos.board[sq] == NO_PIECE
+                && pos.board[sq ^ 24] == NO_PIECE
+                && PAWN_ATTACKS[us ^ 1][sq] & pos.pieces_of(us, PAWN) != 0
+            {
                 pos.ep = sq as u8;
             }
         }
@@ -223,6 +232,15 @@ impl Position {
         }
         if pos.pieces[PAWN] & 0xFF00_0000_0000_00FF != 0 {
             return Err("pawns on the first or last rank".into());
+        }
+        // More than this no game can reach, and the move list (256 moves) and
+        // the nets (32 pieces) rely on it.
+        for c in [WHITE, BLACK] {
+            let n = |t: usize| pos.pieces_of(c, t).count_ones();
+            let promoted = n(KNIGHT).saturating_sub(2) + n(BISHOP).saturating_sub(2) + n(ROOK).saturating_sub(2) + n(QUEEN).saturating_sub(1);
+            if pos.colors[c].count_ones() > 16 || n(PAWN) + promoted > 8 {
+                return Err(format!("{} has more pieces than a game can give", ["white", "black"][c]));
+            }
         }
         // A position where the side to move could take the king never arises
         // in a game, and the search assumes it can't.
@@ -643,5 +661,47 @@ impl std::fmt::Display for Position {
         }
         writeln!(f, "fen: {}", self.to_fen())?;
         write!(f, "key: {:016x}", self.hash)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Positions no game can reach are refused, or read without the part
+    /// that cannot be (each of these used to crash the engine).
+    #[test]
+    fn impossible_fens() {
+        crate::attacks::init();
+        for bad in [
+            // 40 pieces; nine pawns; more queens than pawns could become; and
+            // the one whose 300-odd moves overran the move list.
+            "rnbqkbnr/pppppppp/pppppppp/8/8/PPPPPPPP/PPPPPPPP/RNBQKBNR w - - 0 1",
+            "4k3/8/8/8/P7/8/PPPPPPPP/4K3 w - - 0 1",
+            "4k3/8/8/8/8/QQQ5/PPPPPPP1/4K3 w - - 0 1",
+            "knQQQQQQ/ppQ4Q/QQ5Q/Q6Q/Q6Q/Q6Q/Q6Q/QQQQQQQK w - - 0 1",
+        ] {
+            assert!(Position::from_fen(bad).is_err(), "{bad}");
+        }
+        for (fen, ep) in [
+            ("4k3/8/8/4P3/8/8/8/4K3 w - d6 0 1", false),       // no pawn to take
+            ("4k3/8/8/3pP3/8/8/8/4K3 w - d6 0 1", true),
+            ("4k3/3n4/8/3pP3/8/8/8/4K3 w - d6 0 1", false),    // it cannot have come from d7
+            ("4k3/8/8/8/3pP3/8/8/4K3 b - e3 0 1", true),
+            ("4k3/8/4p3/3P4/8/8/8/4K3 b - e5 0 1", false),     // the wrong rank
+            ("4k3/8/8/8/8/8/3pP3/4K3 w - d1 0 1", false),
+        ] {
+            let Ok(pos) = Position::from_fen(fen) else { continue };
+            assert_eq!(pos.ep != NO_SQ, ep, "{fen}");
+            let mut list = crate::movegen::MoveList::new();
+            crate::movegen::generate_all(&pos, &mut list);
+            for m in list.iter() {
+                pos.clone().make(m);
+            }
+        }
+        // A promoted queen, and all sixteen pieces with one pawn promoted.
+        for good in ["4k3/8/8/8/8/QQ6/PPPPPPP1/4K3 w - - 0 1", "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPN/RNBQKBNR w KQkq - 0 1"] {
+            assert!(Position::from_fen(good).is_ok(), "{good}");
+        }
     }
 }

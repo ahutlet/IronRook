@@ -14,6 +14,8 @@ pub const NAME: &str = concat!("IronRook ", env!("CARGO_PKG_VERSION"));
 
 pub struct Engine {
     pos: Position,
+    /// The last `position` could not be read: `go` must not search another one.
+    bad_position: bool,
     /// Hashes of the positions before `pos` (for repetition draws).
     game: Vec<u64>,
     shared: Arc<Shared>,
@@ -51,6 +53,7 @@ impl Engine {
     pub fn new() -> Engine {
         Engine {
             pos: Position::default(),
+            bad_position: false,
             game: Vec::new(),
             shared: Arc::new(Shared::new(64)),
             searchers: Some(vec![Box::new(Searcher::new())]),
@@ -77,6 +80,15 @@ impl Engine {
         }
     }
 
+    /// Forgets everything learned from earlier searches.
+    fn new_game(&mut self) {
+        self.finish_search();
+        self.shared.tt.clear();
+        for s in self.searchers.iter_mut().flatten() {
+            s.clear();
+        }
+    }
+
     fn set_position(&mut self, args: &[&str]) {
         let (fen, rest) = match args.first() {
             Some(&"startpos") => (START_FEN.to_string(), &args[1..]),
@@ -86,10 +98,15 @@ impl Engine {
             }
             _ => return,
         };
-        let Ok(mut pos) = Position::from_fen(&fen) else {
-            println!("info string bad fen: {fen}");
-            return;
+        let mut pos = match Position::from_fen(&fen) {
+            Ok(p) => p,
+            Err(e) => {
+                println!("info string bad fen: {fen} ({e})");
+                self.bad_position = true;
+                return;
+            }
         };
+        self.bad_position = false;
         let mut game = Vec::new();
         if rest.first() == Some(&"moves") {
             for mv in &rest[1..] {
@@ -111,6 +128,11 @@ impl Engine {
 
     fn go(&mut self, args: &[&str]) {
         self.finish_search();
+        if self.bad_position {
+            println!("info string no position to search: the last one could not be read");
+            println!("bestmove 0000");
+            return;
+        }
         // Against a much weaker opponent a draw is a small loss; against a much
         // stronger one, a small gain.
         let adv = self.rating_adv.or(match (self.opp_rating, self.own_rating) {
@@ -145,6 +167,8 @@ impl Engine {
                 "nodes" => limits.nodes = num(i),
                 "movetime" => limits.movetime = num(i),
                 "infinite" => limits.infinite = true,
+                "mate" => limits.mate = num(i).map(|v| v.clamp(1, 100) as i32),
+                "searchmoves" => limits.searchmoves = args[i + 1..].iter().map_while(|m| self.pos.parse_uci_move(m)).collect(),
                 "ponder" => limits.ponder = true,
                 "perft" => {
                     self.perft(num(i).unwrap_or(1) as u32);
@@ -157,7 +181,7 @@ impl Engine {
         self.shared.ponderhit.store(false, Relaxed);
         // A book move is played at once (when pondering, once the opponent's
         // move comes or the search is stopped: UCI forbids an earlier bestmove).
-        if limits.depth.is_none() && limits.nodes.is_none() && !limits.infinite {
+        if limits.depth.is_none() && limits.nodes.is_none() && !limits.infinite && limits.mate.is_none() && limits.searchmoves.is_empty() {
             let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
             let r = (seed ^ self.pos.hash).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 11;
             if let Some(m) = self.book.as_ref().and_then(|b| b.probe(&self.pos, r)) {
@@ -206,9 +230,16 @@ impl Engine {
     }
 
     fn set_option(&mut self, args: &[&str]) {
-        // setoption name <Name...> value <v>
+        // setoption name <Name...> [value <v>]
         let vpos = args.iter().position(|&a| a == "value");
-        let name = args[1..vpos.unwrap_or(args.len())].join(" ").to_lowercase();
+        let name = match args.first() {
+            Some(&"name") => args[1..vpos.unwrap_or(args.len())].join(" ").to_lowercase(),
+            _ => String::new(),
+        };
+        if name.is_empty() {
+            println!("info string setoption needs: name <option> value <value>");
+            return;
+        }
         let value = vpos.map(|v| args[v + 1..].join(" ")).unwrap_or_default();
         self.finish_search();
         match name.as_str() {
@@ -273,16 +304,21 @@ impl Engine {
             }
             "syzygypath" => {
                 let v = value.trim();
-                if !v.is_empty() && v != "<empty>" {
+                let v = if v == "<empty>" { "" } else { v };
+                if !v.is_empty() || crate::tb::max_pieces() > 0 {
                     let (n, maxp) = crate::tb::init(v);
                     println!("info string tablebases: {n} tables, up to {maxp} pieces");
                 }
             }
             "evalfile" => match crate::nnue::load_current(value.trim()) {
-                Ok(()) => println!(
-                    "info string eval: {}",
-                    if crate::nnue::current().is_some() { format!("NNUE {}", value.trim()) } else { "hand-written".into() }
-                ),
+                Ok(()) => {
+                    // Scores and histories learned with another evaluation do not fit this one.
+                    self.new_game();
+                    println!(
+                        "info string eval: {}",
+                        if crate::nnue::current().is_some() { format!("NNUE {}", value.trim()) } else { "hand-written".into() }
+                    );
+                }
                 Err(e) => println!("info string EvalFile error: {e}"),
             },
             _ => {
@@ -326,15 +362,7 @@ impl Engine {
                 println!("uciok");
             }
             "isready" => println!("readyok"),
-            "ucinewgame" => {
-                self.finish_search();
-                self.shared.tt.clear();
-                if let Some(all) = self.searchers.as_mut() {
-                    for s in all.iter_mut() {
-                        s.clear();
-                    }
-                }
-            }
+            "ucinewgame" => self.new_game(),
             "position" => {
                 self.finish_search();
                 self.set_position(args);

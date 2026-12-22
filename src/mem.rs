@@ -23,6 +23,7 @@ unsafe impl Zeroable for u32 {}
 unsafe impl Zeroable for u64 {}
 unsafe impl Zeroable for f32 {}
 
+#[cfg(target_os = "linux")]
 const HUGE: usize = 2 << 20;
 
 /// A fixed-length, zero-initialised, at least 64-byte-aligned buffer.

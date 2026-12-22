@@ -202,7 +202,13 @@ pub struct Limits {
     pub time: Option<u64>,
     pub inc: u64,
     pub movestogo: Option<u64>,
+    /// No limit: searches, and waits when it has nothing left to search,
+    /// until `Shared::stop`.
     pub infinite: bool,
+    /// Stop once a mate (for either side) in at most this many moves is found.
+    pub mate: Option<i32>,
+    /// Consider only these moves at the root (empty: all).
+    pub searchmoves: Vec<Move>,
     /// Searching on the opponent's time: no clock until `ponderhit`.
     pub ponder: bool,
     pub move_overhead: u64,
@@ -309,6 +315,8 @@ fn tt_key_after(pos: &Position, m: Move, hm: bool) -> u64 {
     if hm { h ^ HM_KEYS[hm_bucket(pos.halfmove_after(m)) as usize] } else { h }
 }
 
+/// The network's accumulators along the current line, one per ply, and what is
+/// needed to bring each forward from its parent.
 struct NnueStack {
     acc: Vec<Accumulator>,
     ok: [bool; MAX_PLY + 2],
@@ -697,6 +705,8 @@ pub struct Searcher {
     history: Box<[[[[[i32; 64]; 64]; 2]; 2]; 2]>,
     /// Squares the opponent attacks at each ply's node (for `ThreatHistory`).
     threat_bb: [u64; MAX_PLY + 2],
+    /// The same by attacker, from the same pass (for `ThreatOrdering`).
+    threats_at: [Threats; MAX_PLY + 2],
     /// `threat_bb[ply]` is this visit's (the hash move can be searched first,
     /// before it is computed).
     threat_ok: [bool; MAX_PLY + 2],
@@ -769,6 +779,8 @@ pub struct Searcher {
     root_nodes: Box<[u64; 4096]>,
     /// Root moves skipped this search (MultiPV: the lines already found).
     root_excluded: Vec<Move>,
+    /// Other threads search along (node limits then count theirs too).
+    has_helpers: bool,
     seldepth: usize,
     start: Instant,
     soft_ms: u64,
@@ -1038,6 +1050,7 @@ fn drop_quiets(pos: &Position, list: &mut MoveList, scores: &mut [i32; MAX_MOVES
 /// Squares the opponent attacks with pawns, with minor pieces (or pawns), and
 /// with rooks (or anything cheaper): a piece standing on one of these to a
 /// cheaper attacker is in danger.
+#[derive(Clone, Copy)]
 struct Threats {
     by_pawns: u64,
     by_minors: u64,
@@ -1127,26 +1140,56 @@ pub fn go_smp(searchers: &mut [Box<Searcher>], pos: &Position, game: &[u64], lim
     shared.nodes.store(0, Relaxed);
     let (main, helpers) = searchers.split_first_mut().expect("at least one searcher");
     main.is_main = true;
+    main.has_helpers = !helpers.is_empty();
     if helpers.is_empty() {
         return main.go(pos, game, limits, shared);
     }
-    let helper_limits = Limits { infinite: true, ..Default::default() };
+    // The same contempt: its draw scores go into the shared table.
+    let helper_limits = Limits { infinite: true, contempt: limits.contempt, searchmoves: limits.searchmoves.clone(), ..Default::default() };
     std::thread::scope(|s| {
-        for h in helpers.iter_mut() {
-            h.is_main = false;
-            h.print_info = false;
-            let hl = &helper_limits;
-            std::thread::Builder::new()
-                .stack_size(64 << 20)
-                .spawn_scoped(s, move || {
-                    h.go(pos, game, hl, shared);
-                })
-                .expect("spawn helper thread");
-        }
+        let running: Vec<_> = helpers
+            .iter_mut()
+            .map(|h| {
+                h.is_main = false;
+                h.has_helpers = false;
+                h.print_info = false;
+                let hl = &helper_limits;
+                std::thread::Builder::new()
+                    .stack_size(64 << 20)
+                    .spawn_scoped(s, move || h.go(pos, game, hl, shared))
+                    .expect("spawn helper thread")
+            })
+            .collect();
         let r = main.go(pos, game, limits, shared);
         shared.stop.store(true, Relaxed);
-        r
+        if get(P::SmpVote) == 0 || limits.multipv > 1 {
+            return r;
+        }
+        let nodes = r.nodes;
+        let all: Vec<SearchResult> = std::iter::once(r).chain(running.into_iter().map(|h| h.join().expect("helper thread"))).collect();
+        SearchResult { nodes, ..vote(all) }
     })
+}
+
+/// The result to play when every thread has a say: each votes for its move
+/// with more weight the deeper it got and the better it scores it, and the
+/// move with the most weight wins, as told by its strongest voter. A mate the
+/// main thread found is played; ties go to the earlier thread.
+fn vote(all: Vec<SearchResult>) -> SearchResult {
+    let voters: Vec<&SearchResult> = all.iter().filter(|r| r.depth > 0 && !r.best.is_null()).collect();
+    if voters.is_empty() || all[0].score.abs() >= MATE_BOUND {
+        return all.into_iter().next().expect("the main thread's result");
+    }
+    let worst = voters.iter().map(|r| r.score).min().unwrap_or(0);
+    let weight = |r: &SearchResult| i64::from(r.score - worst + 10) * i64::from(r.depth);
+    let total = |m: Move| voters.iter().filter(|r| r.best == m).map(|r| weight(r)).sum::<i64>();
+    let mut best = voters[0];
+    for &r in &voters[1..] {
+        if (total(r.best), weight(r)) > (total(best.best), if r.best == best.best { weight(best) } else { i64::MAX }) {
+            best = r;
+        }
+    }
+    best.clone()
 }
 
 impl Searcher {
@@ -1159,6 +1202,7 @@ impl Searcher {
             nn: Box::new(NnueStack::new()),
             history: Box::new([[[[[0; 64]; 64]; 2]; 2]; 2]),
             threat_bb: [0; MAX_PLY + 2],
+            threats_at: [Threats { by_pawns: 0, by_minors: 0, by_rooks: 0 }; MAX_PLY + 2],
             threat_ok: [false; MAX_PLY + 2],
             moves: [Move::NULL; MAX_PLY + 2],
             move_count: [0; MAX_PLY + 2],
@@ -1197,6 +1241,7 @@ impl Searcher {
             synced_nodes: 0,
             root_nodes: Box::new([0; 4096]),
             root_excluded: Vec::new(),
+            has_helpers: false,
             seldepth: 0,
             start: Instant::now(),
             soft_ms: u64::MAX,
@@ -1319,8 +1364,21 @@ impl Searcher {
             self.stopped = true;
             return;
         }
-        if !self.pondering && (self.nodes >= self.node_limit || self.elapsed_ms() >= self.hard_ms) {
+        if !self.pondering && (self.spent(shared) >= self.node_limit || self.elapsed_ms() >= self.hard_ms) {
             self.stopped = true;
+        }
+    }
+
+    /// Nodes that count towards `go nodes`: every thread's.
+    fn spent(&self, shared: &Shared) -> u64 {
+        if self.has_helpers { shared.nodes.load(Relaxed) + self.nodes - self.synced_nodes } else { self.nodes }
+    }
+
+    /// UCI: no bestmove during `go infinite` before `stop`, nor while
+    /// pondering, even with nothing left to search.
+    fn wait_for_stop(&self, infinite: bool, shared: &Shared) {
+        while self.is_main && !shared.stop.load(Relaxed) && (infinite || (self.pondering && !shared.ponderhit.load(Relaxed))) {
+            std::thread::sleep(std::time::Duration::from_millis(1));
         }
     }
 
@@ -1335,12 +1393,6 @@ impl Searcher {
         }
     }
 
-    /// A draw by repetition. A repeat of a position inside this search counts
-    /// at once (if it's good for someone, they can repeat again). With
-    /// `RepThreefold`, a repeat of a position from before the search (the
-    /// root included) only counts when that makes three: otherwise the
-    /// opponent is free to play on, and treating it as a draw made the engine
-    /// see draws everywhere in positions where both sides shuffle.
     /// Whether the side to move can play a reversible move back to a position
     /// earlier in this search (so the node can score at least a draw). Only
     /// positions inside the search, with no null move in between.
@@ -1378,6 +1430,13 @@ impl Searcher {
         self.lmr_table[depth.clamp(1, 63) as usize][searched.clamp(1, 63)]
     }
 
+    /// A draw by repetition. A repeat of a position inside this search counts
+    /// at once (if it's good for someone, they can repeat again). With
+    /// `RepThreefold`, a repeat of a position from before the search (the
+    /// root included) only counts when that makes three: otherwise the
+    /// opponent is free to play on, and treating it as a draw made the engine
+    /// see draws everywhere in positions where both sides shuffle.
+    ///
     /// Positions before a null move do not count: the pass is not a move
     /// (review 2026-12-07; the null child itself is the earliest that does).
     fn is_repetition(&self, pos: &Position, ply: usize) -> bool {
@@ -1435,7 +1494,16 @@ impl Searcher {
         generate_all(pos, &mut root_moves);
         if root_moves.is_empty() {
             let score = if pos.in_check() { -MATE } else { 0 };
+            self.wait_for_stop(limits.infinite, shared);
             return SearchResult { best: Move::NULL, score, depth: 0, nodes: 0, pv: vec![], lines: vec![] };
+        }
+
+        // `searchmoves`: the other moves are left out at the root.
+        let left_out: Vec<Move> = root_moves.iter().filter(|m| !limits.searchmoves.is_empty() && !limits.searchmoves.contains(m)).collect();
+        if !left_out.is_empty() && left_out.len() < root_moves.len() {
+            let mut chosen = MoveList::new();
+            root_moves.iter().filter(|m| !left_out.contains(m)).for_each(|m| chosen.push(m));
+            root_moves = chosen;
         }
 
         let max_depth = limits.depth.unwrap_or(MAX_PLY as i32 - 1).clamp(1, MAX_PLY as i32 - 1);
@@ -1450,13 +1518,19 @@ impl Searcher {
         // shown (main thread only; helpers keep searching the best line).
         let n_lines = if self.is_main { limits.multipv.clamp(1, root_moves.len()) } else { 1 };
         let mut lines: Vec<(i32, Vec<Move>)> = vec![(0, Vec::new()); n_lines];
-        self.root_excluded.clear();
+        self.root_excluded.clone_from(&left_out);
 
         for depth in 1..=max_depth {
             self.root_depth = depth;
             self.seldepth = 0;
             let score = self.aspiration(pos, depth, result.score, shared);
             if self.stopped {
+                // The root's line holds a move only once its search was
+                // finished and raised alpha.
+                if get(P::UseUnfinished) != 0 && self.pv_len[0] > 0 && result.depth > 0 {
+                    result.pv = self.pv[0][..self.pv_len[0]].to_vec();
+                    result.best = result.pv[0];
+                }
                 break;
             }
             let prev_best = result.best;
@@ -1473,7 +1547,7 @@ impl Searcher {
                 lines[0] = (score, result.pv.clone());
                 let mut done = 1;
                 for k in 1..n_lines {
-                    self.root_excluded = lines[..k].iter().filter_map(|(_, pv)| pv.first().copied()).collect();
+                    self.root_excluded = lines[..k].iter().filter_map(|(_, pv)| pv.first().copied()).chain(left_out.iter().copied()).collect();
                     let s = self.aspiration(pos, depth, lines[k].0, shared);
                     if self.stopped {
                         break;
@@ -1481,7 +1555,7 @@ impl Searcher {
                     lines[k] = (s, self.pv[0][..self.pv_len[0]].to_vec());
                     done = k + 1;
                 }
-                self.root_excluded.clear();
+                self.root_excluded.clone_from(&left_out);
                 // The lines as they stand: the best line (always from this depth,
                 // so it matches `best` and `pv`), then the others from the depth
                 // they were last searched at, without a move shown twice (when
@@ -1565,9 +1639,12 @@ impl Searcher {
             if shared.stop.load(Relaxed) {
                 break;
             }
+            if limits.mate.is_some_and(|n| score.abs() >= MATE - 2 * n) {
+                break;
+            }
             if !self.pondering
                 && (self.elapsed_ms() >= soft.min(self.hard_ms)
-                    || self.nodes >= self.node_limit
+                    || self.spent(shared) >= self.node_limit
                     || self.nodes >= limits.soft_nodes.unwrap_or(u64::MAX)
                     // Only one legal move: nothing to think about on the clock.
                     || (root_moves.len() == 1 && limits.time.is_some() && depth >= 4))
@@ -1579,10 +1656,7 @@ impl Searcher {
             self.last_scale = last_scale;
             self.last_score = prev_score;
         }
-        // UCI: no bestmove while pondering, even with nothing left to search.
-        while self.is_main && self.pondering && !shared.stop.load(Relaxed) && !shared.ponderhit.load(Relaxed) {
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
+        self.wait_for_stop(limits.infinite, shared);
         shared.nodes.fetch_add(self.nodes - self.synced_nodes, Relaxed);
         self.synced_nodes = self.nodes;
         result.nodes = self.nodes;
@@ -1671,9 +1745,8 @@ impl Searcher {
         (pos.stm * 2 + color) * CORR_SIZE + (pos.np_hash[color] as usize & (CORR_SIZE - 1))
     }
 
-    /// Index into `corr_cont` for the two moves before `ply`, if both were real moves.
-    #[inline]
     /// Index into `corr_cont` for the move 4 plies back and the last move.
+    #[inline]
     fn cont_corr_index4(&self, ply: usize) -> Option<usize> {
         if get(P::CorrCont) == 0 || get(P::CorrCont4) == 0 || ply < 4 {
             return None;
@@ -1682,6 +1755,8 @@ impl Searcher {
         (k1 != NO_KEY && k2 != NO_KEY).then(|| k1 * PIECE_SQ + k2)
     }
 
+    /// Index into `corr_cont` for the two moves before `ply`, if both were real moves.
+    #[inline]
     fn cont_corr_index(&self, ply: usize) -> Option<usize> {
         if get(P::CorrCont) == 0 || ply < 2 {
             return None;
@@ -1957,8 +2032,8 @@ impl Searcher {
         }
     }
 
-    /// Scores list[start..] for ordering.
-    /// Scores captures, promotions and killers; plain quiet moves get
+    /// Scores `list[start..]` for ordering: captures, promotions and killers;
+    /// plain quiet moves get
     /// `QUIET_PENDING` until `score_quiets` (staged ordering: a cut-off by the
     /// hash move, a capture or a killer never pays for scoring the quiets).
     /// Quiet scores always lie between the killers and the bad captures, so
@@ -1986,9 +2061,26 @@ impl Searcher {
         }
     }
 
+    /// What the opponent attacks at this node, in one pass over its pieces
+    /// for both users of it.
+    #[inline(always)]
+    fn set_attacks(&mut self, pos: &Position, ply: usize) {
+        let t = Threats::of(pos);
+        self.threats_at[ply] = t;
+        let them = pos.stm ^ 1;
+        let occ = pos.occ();
+        let mut a = t.by_rooks | KING_ATTACKS[pos.king_sq(them)];
+        let mut b = pos.pieces_of(them, QUEEN);
+        while b != 0 {
+            let s = pop_lsb(&mut b);
+            a |= bishop_attacks(s, occ) | rook_attacks(s, occ);
+        }
+        self.threat_bb[ply] = if get(P::ThreatHist) != 0 { a } else { 0 };
+    }
+
     /// The real scores of the plain quiet moves from `start` on (see `score_moves`).
     fn score_quiets(&self, pos: &Position, list: &MoveList, scores: &mut [i32; MAX_MOVES], ply: usize, start: usize) {
-        let threats = if get(P::Threats) != 0 { Some(Threats::of(pos)) } else { None };
+        let threats = if get(P::Threats) != 0 { Some(self.threats_at[ply]) } else { None };
         // `quiet_score` per move, with what is the same for every move of the
         // node read once: the switches and the history rows (the same sums).
         const ZERO: [i16; PIECE_SQ] = [0; PIECE_SQ];
@@ -2096,7 +2188,7 @@ impl Searcher {
                 // TtCutHist: a quiet hash move that beats beta here is rewarded
                 // as if it had cut off in the move loop.
                 if get(P::TtCutHist) != 0 && tt_score >= beta && !tt_move.is_null() && !tt_move.is_noisy() && is_legal(pos, tt_move) {
-                    self.threat_bb[ply] = if get(P::ThreatHist) != 0 { attacked_by(pos, pos.stm ^ 1) } else { 0 };
+                    self.set_attacks(pos, ply);
                     self.threat_ok[ply] = true;
                     self.update_quiet(pos, tt_move, ply, stat_bonus(depth) * get(P::TtCutHistW) / 128);
                 }
@@ -2235,7 +2327,7 @@ impl Searcher {
                         #[cfg(feature = "cutstats")]
                         if crate::cutstats::sample() {
                             let saved = std::mem::replace(&mut self.cs_skip, ply);
-                            let v = self.negamax(pos, depth, ply, beta - 1, beta, cut_node, do_null, shared);
+                            let v = self.negamax(pos, depth, ply, beta - 1, beta, do_null, cut_node, shared);
                             self.cs_skip = saved;
                             crate::cutstats::record(depth, eval - margin - beta, improving, tt.is_some(), v < beta);
                         }
@@ -2321,7 +2413,7 @@ impl Searcher {
             if pc_margin < 10_000
                 && depth >= get(P::ProbCutDepth)
                 && beta.abs() < MATE_BOUND
-                && !(tt.is_some_and(|e| e.depth >= depth - 3) && tt_score < pc_beta)
+                && !(tt.is_some_and(|e| e.depth > depth - get(P::ProbCutRed)) && tt_score < pc_beta)
             {
                 let mut caps = MoveList::new();
                 generate_noisy(pos, &mut caps);
@@ -2345,7 +2437,7 @@ impl Searcher {
                         return 0;
                     }
                     if v >= pc_beta {
-                        shared.tt.store(tt_key(pos, self.hm_key), m, score_to_tt(v, ply), raw_eval, depth - 3, BOUND_LOWER, tt_pv);
+                        shared.tt.store(tt_key(pos, self.hm_key), m, score_to_tt(v, ply), raw_eval, depth - get(P::ProbCutRed) + 1, BOUND_LOWER, tt_pv);
                         return v;
                     }
                 }
@@ -2374,7 +2466,7 @@ impl Searcher {
             if list.is_empty() {
                 return if in_check { -MATE + ply as i32 } else { self.draw_score(pos) };
             }
-            self.threat_bb[ply] = if get(P::ThreatHist) != 0 { attacked_by(pos, pos.stm ^ 1) } else { 0 };
+            self.set_attacks(pos, ply);
             self.threat_ok[ply] = true;
         }
         // The hash move goes first, and is tried before the rest are scored:
@@ -2425,7 +2517,7 @@ impl Searcher {
                 let j = list.iter().position(|m| m == tt_move).expect("a legal hash move is generated");
                 list.swap(0, j);
                 if !threats_known {
-                    self.threat_bb[ply] = if get(P::ThreatHist) != 0 { attacked_by(pos, pos.stm ^ 1) } else { 0 };
+                    self.set_attacks(pos, ply);
                     self.threat_ok[ply] = true;
                     threats_known = true;
                 }
@@ -2521,6 +2613,8 @@ impl Searcher {
                         self.excluded[ply] = m;
                         let v = self.negamax(pos, (depth - 1) / 2, ply, s_beta - 1, s_beta, false, cut_node, shared);
                         self.excluded[ply] = Move::NULL;
+                        // It searched this same ply and wrote its own.
+                        (self.pv_flag[ply], self.raw_evals[ply]) = (tt_pv, raw_eval);
                         if self.stopped {
                             return 0;
                         }
@@ -2632,7 +2726,7 @@ impl Searcher {
                         let malus = stat_malus(depth);
                         if !threats_known {
                             // The hash move cut off before the list was built.
-                            self.threat_bb[ply] = if get(P::ThreatHist) != 0 { attacked_by(pos, pos.stm ^ 1) } else { 0 };
+                            self.set_attacks(pos, ply);
                             self.threat_ok[ply] = true;
                         }
                         if is_quiet {

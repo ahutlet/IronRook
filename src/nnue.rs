@@ -1,4 +1,5 @@
-//! NNUE evaluation: (K×768 → H)×2 → buckets, SCReLU. H is read from the file
+//! NNUE evaluation. The simplest nets (versions 1 to 3, described first) are
+//! (K×768 → H)×2 → buckets, SCReLU. H is read from the file
 //! (256, 512, 768 or 1024; the hot loops are compiled for each); the output
 //! layer has one set of weights per material bucket (1 = no buckets).
 //!
@@ -34,6 +35,11 @@
 //! order, no fused multiply-add, so the trainer's numpy check matches
 //! exactly), with SCReLU (clamp to 0..1, squared) after L1 and L2;
 //! eval = output · SCALE, truncated.
+//!
+//! Version 5 adds a flags word (the `V5_` constants): 8-bit feature weights,
+//! extra inputs (threats, pawn pairs, fifty-move buckets: src/threats.rs) and
+//! variations of the layers after the accumulator. The current nets are of
+//! this kind; book/src/reference/net-format.md has the whole layout.
 
 use crate::position::Position;
 use crate::types::*;

@@ -177,10 +177,10 @@ params! {
     QsCaptHist = "QsCaptureHistory", 0, 0, 1;
     // Score stability: +9.6 [+3.0, +16.2] after 3844 games at 8+0.08, on.
     TmScoreStab = "TmScoreStability", 1, 0, 1;
-    // Cap on the combined time scale (per mille; 10000 = no cap). With
+    // Cap on the combined time scale (per mille; at 10000 it hardly ever acts). With
     // stability, score drop and score stability stacked, one move could
     // take ~3.7x the plan (15 s at 2+1 on Lichess).
-    TmScaleMax = "TmScaleMax", 10000, 1000, 10000;
+    TmScaleMax = "TmScaleMax", 10000, 1000, 30000;
     // Margins and constants (defaults = the hand-picked values), for tuning.
     RfpMargin = "RfpMargin", 118, 20, 200;
     NmpBase = "NmpBase", 4, 1, 6;
@@ -201,7 +201,7 @@ params! {
     BonusMult = "BonusMult", 179, 50, 400;
     BonusBase = "BonusBase", 119, 0, 400;
     BonusMax = "BonusMax", 1533, 500, 4000;
-    QsDelta = "QsDelta", 498, 50, 500;
+    QsDelta = "QsDelta", 498, 50, 1000;
     // LMR adjustments in 1/1024 ply (1024 = the old one-ply steps), for tuning.
     LmrNonPvW = "LmrNonPvW", 1215, 0, 3072;
     LmrImprovingW = "LmrImprovingW", 1165, 0, 3072;
@@ -421,7 +421,7 @@ params! {
     V2SeTtPv = "V2SeTtPv", 64, 0, 256;
     V2SeDouble = "V2SeDouble", 20, -50, 300;
     V2SeDoublePv = "V2SeDoublePv", 200, 0, 500;
-    V2SeTriple = "V2SeTriple", 400, 0, 400;
+    V2SeTriple = "V2SeTriple", 400, 0, 1000;
     V2SeTriplePv = "V2SeTriplePv", 250, 0, 600;
     V2SeNoisy = "V2SeNoisy", 100, 0, 300;
     V2SeNodeExt = "V2SeNodeExt", 0, 0, 1;
@@ -491,6 +491,13 @@ params! {
     // back and forth late in a fifty-move sequence.
     V2TtVerifyDepth = "V2TtVerifyDepth", 0, 0, 20;
     V2NoShuffle = "V2NoShuffle", 0, 0, 1;
+    // Off until tested (2026-12-21). UseUnfinished: when the time runs out
+    // in the middle of a depth, play the best move that depth has proven so
+    // far instead of the last finished depth's. SmpVote: with several threads,
+    // they vote on the move (by depth and score) instead of the main thread's
+    // always being played.
+    UseUnfinished = "UseUnfinished", 0, 0, 1;
+    SmpVote = "SmpVote", 0, 0, 1;
 }
 
 #[inline(always)]

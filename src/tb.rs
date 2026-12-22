@@ -14,6 +14,7 @@ use crate::position::Position;
 use crate::types::*;
 use std::collections::HashMap;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicPtr, Ordering::{Acquire, Release}};
 
 const MAX_PIECES: usize = 7;
 const WDL_MAGIC: [u8; 4] = [0x71, 0xE8, 0x23, 0x5D];
@@ -305,8 +306,55 @@ fn material_key(pos: &Position) -> u64 {
     k
 }
 
+/// A file's contents: mapped, so only the parts that are used are ever read
+/// (6-piece files are up to gigabytes), or read whole where that is not
+/// available.
+enum Bytes {
+    #[cfg(all(unix, target_pointer_width = "64"))]
+    Mapped(&'static [u8]),
+    Read(Vec<u8>),
+}
+
+impl std::ops::Deref for Bytes {
+    type Target = [u8];
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        match self {
+            #[cfg(all(unix, target_pointer_width = "64"))]
+            Bytes::Mapped(b) => b,
+            Bytes::Read(v) => v,
+        }
+    }
+}
+
+impl Bytes {
+    fn open(path: &std::path::Path) -> Option<Bytes> {
+        #[cfg(all(unix, target_pointer_width = "64"))]
+        {
+            use std::os::fd::AsRawFd;
+            use std::ffi::{c_int, c_long, c_void};
+            unsafe extern "C" {
+                fn mmap(addr: *mut c_void, len: usize, prot: c_int, flags: c_int, fd: c_int, off: c_long) -> *mut c_void;
+            }
+            const PROT_READ: c_int = 1;
+            const MAP_SHARED: c_int = 1;
+            let f = std::fs::File::open(path).ok()?;
+            let len = f.metadata().ok()?.len() as usize;
+            if len > 0 {
+                // SAFETY: a new read-only mapping of the whole file; it is never
+                // unmapped, so the slice stays valid.
+                let p = unsafe { mmap(std::ptr::null_mut(), len, PROT_READ, MAP_SHARED, f.as_raw_fd(), 0) };
+                if p as isize != -1 {
+                    return Some(Bytes::Mapped(unsafe { std::slice::from_raw_parts(p.cast::<u8>(), len) }));
+                }
+            }
+        }
+        std::fs::read(path).ok().map(Bytes::Read)
+    }
+}
+
 struct Loaded {
-    data: Vec<u8>,
+    data: Bytes,
     /// [side to move][file of the leading pawn, or 0 without pawns]
     pd: [[PairsData; 4]; 2],
 }
@@ -364,7 +412,7 @@ impl Table {
     }
 
     fn load(&self) -> Option<Loaded> {
-        let data = std::fs::read(&self.path).ok()?;
+        let data = Bytes::open(&self.path)?;
         if data.len() < 5 || data[..4] != WDL_MAGIC {
             eprintln!("info string tablebase {} is not a WDL file", self.path.display());
             return None;
@@ -601,14 +649,23 @@ impl Table {
 pub struct Tablebases {
     tables: HashMap<u64, std::sync::Arc<Table>>,
     pub max_pieces: usize,
+    dirs: String,
 }
 
-static TB: OnceLock<Tablebases> = OnceLock::new();
+/// The tables in use. Replaced ones are never freed: a search could still
+/// hold them, and the path changes a few times at most.
+static TB: AtomicPtr<Tablebases> = AtomicPtr::new(std::ptr::null_mut());
 
-/// Finds the WDL files in `dirs` (separated by ':' or ';'). The first call
-/// wins; returns the number of tables and the largest piece count.
+#[inline]
+fn tables() -> Option<&'static Tablebases> {
+    // SAFETY: null, or a leaked box.
+    unsafe { TB.load(Acquire).as_ref() }
+}
+
+/// Uses the WDL files in `dirs` (separated by ':' or ';'; empty: none) from
+/// now on; returns the number of tables and the largest piece count.
 pub fn init(dirs: &str) -> (usize, usize) {
-    let tb = TB.get_or_init(|| {
+    if tables().is_none_or(|t| t.dirs != dirs) {
         let mut tables = HashMap::new();
         let mut max_pieces = 0;
         for dir in dirs.split([':', ';']).filter(|d| !d.is_empty()) {
@@ -629,15 +686,16 @@ pub fn init(dirs: &str) -> (usize, usize) {
                 tables.insert(t.key, t);
             }
         }
-        Tablebases { tables, max_pieces }
-    });
+        TB.store(Box::leak(Box::new(Tablebases { tables, max_pieces, dirs: dirs.into() })), Release);
+    }
+    let tb = tables().expect("just set");
     let n = tb.tables.values().map(|t| std::sync::Arc::as_ptr(t) as usize).collect::<std::collections::HashSet<_>>().len();
     (n, tb.max_pieces)
 }
 
 /// Largest piece count with tables (0 before `init` or with none found).
 pub fn max_pieces() -> usize {
-    TB.get().map_or(0, |t| t.max_pieces)
+    tables().map_or(0, |t| t.max_pieces)
 }
 
 fn probe_table(pos: &Position) -> Option<i32> {
@@ -645,7 +703,7 @@ fn probe_table(pos: &Position) -> Option<i32> {
         return Some(0);
     }
     let key = material_key(pos);
-    TB.get()?.tables.get(&key)?.probe(pos, key)
+    tables()?.tables.get(&key)?.probe(pos, key)
 }
 
 /// Win/draw/loss with best play for the side to move (-2..2, see the module
