@@ -11,6 +11,7 @@
 //! | 29     | plies since the self-play game's recorded start + 1, saturating at 254 (0: unknown, records unpacked before 2026-12-10; 255: a search-tree sample with no game result) |
 //! | 30..32 | the move the search chose, u16 LE (engine encoding) |
 
+use crate::attacks::{KING_ATTACKS, KNIGHT_ATTACKS, PAWN_ATTACKS, bishop_attacks, rook_attacks};
 use crate::position::Position;
 use crate::types::*;
 
@@ -100,6 +101,26 @@ impl Record {
         Position::from_pieces(&self.squares(), self.stm as usize, self.halfmove as u16)
     }
 
+    /// Whether the side to move is in check: `position().in_check()`, without
+    /// building the position (the trainer asks this of every record it reads).
+    pub fn in_check(&self) -> bool {
+        let (mut left, mut codes) = (self.occ, u128::from_le_bytes(self.pieces));
+        let mut on = [0u64; 16];
+        while left != 0 {
+            on[(codes & 15) as usize] |= bb(pop_lsb(&mut left));
+            codes >>= 4;
+        }
+        let us = self.stm as usize;
+        let king = on[us << 3 | KING].trailing_zeros() as usize;
+        let them = &on[(us ^ 1) << 3..][..8];
+        (PAWN_ATTACKS[us][king] & them[PAWN])
+            | (KNIGHT_ATTACKS[king] & them[KNIGHT])
+            | (KING_ATTACKS[king] & them[KING])
+            | (bishop_attacks(king, self.occ) & (them[BISHOP] | them[QUEEN]))
+            | (rook_attacks(king, self.occ) & (them[ROOK] | them[QUEEN]))
+            != 0
+    }
+
     /// The position as FEN (castling and en passant are not stored).
     pub fn fen(&self) -> String {
         let mut board = [NO_PIECE; 64];
@@ -147,5 +168,31 @@ mod tests {
         assert_eq!(r.score, -123);
         assert_eq!(r.result, 2);
         assert_eq!(r.best, Move::new(12, 28, Move::DOUBLE_PUSH));
+    }
+
+    /// The direct check test agrees with the position's own, on random games
+    /// (which reach checks of every kind).
+    #[test]
+    fn records_know_check() {
+        crate::attacks::init();
+        let (mut seed, mut checks, mut all) = (1u64, [0; 2], 0);
+        for _ in 0..300 {
+            let mut pos = Position::from_fen(crate::position::START_FEN).unwrap();
+            for _ in 0..200 {
+                let rec = unpack(&pack(&pos, 0, Move::NULL));
+                assert_eq!(rec.in_check(), pos.in_check(), "{}", pos.to_fen());
+                assert_eq!(rec.in_check(), rec.position().in_check(), "{}", pos.to_fen());
+                checks[pos.stm] += pos.in_check() as usize;
+                all += 1;
+                let mut list = crate::movegen::MoveList::new();
+                crate::movegen::generate_all(&pos, &mut list);
+                if list.is_empty() {
+                    break;
+                }
+                seed = seed.wrapping_mul(0x5851_F42D_4C95_7F2D).wrapping_add(1);
+                pos.make(list.iter().nth((seed >> 33) as usize % list.len()).unwrap());
+            }
+        }
+        assert!(all > 20_000 && checks[0] > 300 && checks[1] > 300, "{all} positions, {checks:?} checks");
     }
 }

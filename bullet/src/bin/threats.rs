@@ -51,7 +51,11 @@
 //! bias [H], x [x rows][H], l1 [B][L1][H], l1 bias [B][L1], l2 [B][32][L1],
 //! l2 bias [B][32], l3 [B][32], l3 bias [B]; `train/from_bullet.py --x ...`
 //! turns it into an engine net.
-use std::{cell::RefCell, collections::HashMap, sync::Arc};
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    sync::{Arc, LazyLock},
+};
 
 use bullet_lib::{
     trainer::schedule::lr::{CosineDecayLR, ExponentialDecayLR, LrScheduler},
@@ -192,22 +196,20 @@ fn keep(rec: &[u8], r: u64) -> bool {
     // Search-tree samples (datagen tree=N) have no game result to agree with.
     if o.agree && rec[29] != ironrook::data::TREE_SAMPLE {
         // The chance our model gives the game's actual result (white's view).
-        let (a, b) = ironrook::search::wdl_params(pieces);
-        let (w, l) = (1.0 / (1.0 + ((a - score as f64) / b).exp()), 1.0 / (1.0 + ((a + score as f64) / b).exp()));
+        static PARAMS: LazyLock<[(f64, f64); 65]> = LazyLock::new(|| std::array::from_fn(|n| ironrook::search::wdl_params(n as u32)));
+        let (a, b) = PARAMS[pieces as usize];
+        let win = |s: f64| 1.0 / (1.0 + ((a - s) / b).exp());
         let p = match rd.result {
-            2 => w,
-            0 => l,
-            _ => 1.0 - w - l,
+            2 => win(score as f64),
+            0 => win(-score as f64),
+            _ => 1.0 - win(score as f64) - win(-score as f64),
         };
         if uni(r, 4) >= p {
             return false;
         }
     }
-    if o.quiet {
-        let pos = rd.position();
-        if pos.in_check() || rd.best.is_capture() {
-            return false;
-        }
+    if o.quiet && (rd.best.is_capture() || rd.in_check()) {
+        return false;
     }
     if o.balance {
         let pc = (pieces as usize).min(32);
