@@ -90,11 +90,12 @@ results that agree with the score, 1 in 3 kept at random, fewer opening
 plies, fewer long-decided positions, piece counts balanced). **Leave it off
 for shuffled records.** At 512 wide the full set gained 14 Elo on records in
 game order, where the random skip also spreads a buffer over more games; on
-shuffled records it lost 8.2 Elo [-13.9, -2.4] over 8,000 games that start 8
-plies in. In games that start 24 to 34 plies in it gained 7.5 [+2.1, +12.9],
-so the cost is in the opening, whose first 12 plies the set never trains. The
-other filters without the opening one are still to be tested on shuffled
-records.
+shuffled records it lost 8.2 Elo [-13.9, -2.4] in games that start 8 plies in
+and gained 7.5 [+2.1, +12.9] in games that start 24 to 34 plies in. The
+agreement and long-decided filters alone (`agree=1 decided=1200,0.25`) lost
+in both: 7.7 [-13.3, -2.1] and 7.6 [-13.0, -2.3]. Each result is 8,000
+games. The opening and piece-count filters are still to be tested without
+those two.
 
 A GPU that trains 1.6M positions a second needs about 50 MB/s from the files.
 Filters choose after reading, so they multiply that: with `filter=1 skip=0`,
