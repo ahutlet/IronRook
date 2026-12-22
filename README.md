@@ -25,8 +25,8 @@ evaluation trained only on its own self-play games. It plays on Lichess as
 in the browser and explains how it learned; the full documentation is at
 [ironrook.dev/docs](https://ironrook.dev/docs) (sources in `book/`).
 
-All of its self-play data, the games every net learns from (over 264
-million games and 23.63 billion positions so far, growing with each
+All of its self-play data, the games every net learns from (over 267
+million games and 23.82 billion positions so far, growing with each
 generation; made on many machines with
 [IronFarm](https://github.com/ahutlet/ironfarm)), is published on Hugging Face:
 [alexhutlet/ironrook-data](https://huggingface.co/datasets/alexhutlet/ironrook-data)
