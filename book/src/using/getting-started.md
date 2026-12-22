@@ -15,7 +15,9 @@ these files, with the version number in each name:
 | `ironrook-…-windows-x86-64-avx2.exe` | Windows on a 64-bit Intel or AMD processor with AVX2, which is almost every one made since 2015 |
 | `ironrook-…-linux-x86-64-avx2` | Linux on the same processors |
 | `ironrook-…-linux-x86-64-avx512` | Linux on processors with AVX-512 and VNNI: AMD Zen 4 and newer, Intel Ice Lake, Tiger Lake, and Xeon from Ice Lake on. The fastest build where it runs |
+| `ironrook-…-linux-arm64` | Linux on 64-bit ARM processors with the dot-product instructions: Raspberry Pi 5, AWS Graviton 2 and newer, Ampere |
 | `ironrook-…-macos-arm64` | Macs with Apple silicon (M1 and later) |
+| `ironrook-…-macos-x86-64-avx2` | Intel Macs with AVX2 (2013 and later) |
 | `TF16-1024.nnue` | The network on its own, for the `EvalFile` option. You don't need it: every build has it inside |
 
 On Linux, if you are not sure about AVX-512, take the AVX2 build: it runs
@@ -25,9 +27,13 @@ and Zen 2 processors the AVX2 builds run, but noticeably slower, because those
 chips execute one of the instructions they use for move generation (`pext`)
 very slowly.
 
-There is no ready-made build for Intel Macs, 32-bit systems or ARM Linux; the
-engine builds from source on all of them (see
+There is no ready-made build for 32-bit systems, older ARM processors
+(Raspberry Pi 4 and before) or x86 processors without AVX2; the engine builds
+from source on all of them (see
 [Building from source](../development/building.md)).
+
+`SHA256SUMS`, with every release from 1.2.4 on, lists the files' checksums:
+`sha256sum -c --ignore-missing SHA256SUMS` checks the ones you downloaded.
 
 ## First run
 

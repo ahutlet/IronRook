@@ -42,7 +42,9 @@ These are the settings the official releases use:
 | Linux, AVX2 | `x86_64-unknown-linux-musl` | `x86-64-v3` |
 | Linux, AVX-512 | `x86_64-unknown-linux-musl` | `x86-64-v4 -C target-feature=+avx512vnni` |
 | Windows | `x86_64-pc-windows-msvc` | `x86-64-v3` |
-| macOS | `aarch64-apple-darwin` | `apple-m1` |
+| Linux, ARM | `aarch64-unknown-linux-musl` | `neoverse-n1` |
+| macOS, Apple silicon | `aarch64-apple-darwin` | `apple-m1` |
+| macOS, Intel | `x86_64-apple-darwin` | `x86-64-v3` |
 
 ```sh
 rustup target add x86_64-unknown-linux-musl
@@ -89,13 +91,21 @@ Two builds exist for checking rather than playing:
 Every push that touches the code runs, on GitHub:
 
 - clippy with warnings treated as errors;
-- the tests;
-- `bench` with no network, a plain network and the current threat network,
-  each of which must print exactly the node count in `bench.txt`;
+- the tests, on 64-bit Intel and on ARM (with and without the dot-product
+  instructions);
+- on both, `bench` with no network and with each of the networks listed in
+  `bench.txt`, which must print exactly the node counts there;
 - a 100-game match between the threat network and a plain one, in which any
-  illegal move or crash fails the run;
+  illegal move, crash or missing game fails the run;
 - a `verify-acc` bench with the threat network.
 
-A tag `vX.Y.Z` starts the release workflow, which builds the Linux and Windows
-binaries with the current network inside, checks their bench, and attaches
-them to a draft release.
+Changes to the browser build, the GPU code, the trainer, the scripts and this
+documentation have checks of their own: that they build, that the GPU code's
+move generation is exact, and that the list of options here matches the
+engine.
+
+A tag `vX.Y.Z` starts the release workflow, which builds the binaries for
+Linux, Windows and macOS with the current network inside, checks their bench,
+and attaches them, with their checksums, to a draft release. The AVX-512 build
+is checked only when GitHub's machine has AVX-512; the workflow says when it
+was not.

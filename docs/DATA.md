@@ -38,7 +38,7 @@ A file is a sequence of games, each:
 | bytes | field |
 |---|---|
 | 0..34 | the start position: a record (below) with byte 28 = the game's result, byte 29 = castling rights (1 white king side, 2 white queen side, 4 black king side, 8 black queen side), bytes 30..32 = the en-passant square (u16 LE; 64 or more = none), bytes 32..34 = the number of moves *n* (u16 LE) |
-| then *n* x 4 | per ply: the move played (u16 LE, encoding below) and the search score (i16 LE, centipawns, white's point of view); the score is -32768 for positions that are not training positions (in check, the move a capture or promotion, random opening moves) |
+| then *n* x 4 | per ply: the move played (u16 LE, encoding below) and the search score (i16 LE, centipawns, white's point of view); the score is -32768 for positions that are not training positions (in check, the move a capture or promotion, or a mate score) |
 
 About 6 bytes a position before compression. The fullmove number is not
 stored.
@@ -55,7 +55,7 @@ One position in 32 bytes, so a file is a flat array:
 | 25 | halfmove clock (saturating at 255) |
 | 26..28 | search score, centipawns, white's point of view, i16 LE |
 | 28 | game result, white's point of view: 0 loss, 1 draw, 2 win |
-| 29 | reserved, 0 |
+| 29 | how far into the game: the ply counted from the recorded start, plus 1, at most 254; 0 = not known (files unpacked before 2026-12-10), 255 = a sample from inside a search, not a game position |
 | 30..32 | the move the search chose (u16 LE) |
 
 Records carry no castling rights or en-passant square: they are training

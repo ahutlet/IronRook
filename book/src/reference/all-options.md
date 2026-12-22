@@ -1,6 +1,6 @@
 # All UCI options
 
-IronRook has 307 options. The 16 that players use are explained in [Options](../using/options.md). The rest are the search's own values, kept settable so that changes can be tested and tuned with one binary. The engine doesn't list them in its UCI handshake (a GUI shows only the main options and three time-management ones), but `setoption` sets them; `IRONROOK_ALL_OPTIONS=1` lists them all. Their defaults are the tested ones: change them only to experiment. A "switch" is 0 or 1.
+IronRook has 309 options. The 16 that players use are explained in [Options](../using/options.md). The rest are the search's own values, kept settable so that changes can be tested and tuned with one binary. The engine doesn't list them in its UCI handshake (a GUI shows only the main options and three time-management ones), but `setoption` sets them; `IRONROOK_ALL_OPTIONS=1` lists them all. Their defaults are the tested ones: change them only to experiment. A "switch" is 0 or 1.
 
 This page is generated from the engine (`tools/book_options.py`), so it always matches the build it was made from.
 
@@ -81,7 +81,7 @@ The values of the second search, `SearchV2` (off by default). They mirror the gr
 | `V2SeTtPv` | 64 | 0 to 256 |
 | `V2SeDouble` | 20 | -50 to 300 |
 | `V2SeDoublePv` | 200 | 0 to 500 |
-| `V2SeTriple` | 400 | 0 to 400 |
+| `V2SeTriple` | 400 | 0 to 1000 |
 | `V2SeTriplePv` | 250 | 0 to 600 |
 | `V2SeNoisy` | 100 | 0 to 300 |
 | `V2SeNodeExt` | off | switch |
@@ -197,7 +197,7 @@ How the clock is spent: see [Time management](../inside/time.md). `TmShare…` s
 | `TmHardClock` | on | switch |
 | `TmReserve` | off | switch |
 | `TmScoreStability` | on | switch |
-| `TmScaleMax` | 10000 | 1000 to 10000 |
+| `TmScaleMax` | 10000 | 1000 to 30000 |
 | `TmStab0` | 2200 | 1000 to 4000 |
 | `TmStab1` | 1500 | 700 to 3000 |
 | `TmStab2` | 1150 | 500 to 2500 |
@@ -372,8 +372,17 @@ Futility margin, move count and stand-pat rules of the capture search.
 | `QsFailHighAvg` | on | switch |
 | `QsFutility` | 52 | 0 to 1000 |
 | `QsMoveCount` | 3 | 0 to 10 |
-| `QsDelta` | 498 | 50 to 500 |
+| `QsDelta` | 498 | 50 to 1000 |
 | `QsTtStandPat` | off | switch |
+
+## Choosing the move
+
+Playing the best move of a depth that was cut short by the clock (`UseUnfinished`), and letting the threads vote on the move (`SmpVote`). Both are off until tested.
+
+| Option | Default | Range |
+|---|---|---|
+| `UseUnfinished` | off | switch |
+| `SmpVote` | off | switch |
 
 ## Everything else
 

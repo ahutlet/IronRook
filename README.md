@@ -112,7 +112,8 @@ Scripts in `tools/` (Python 3; some need python-chess):
 
 `web/` builds the engine for the browser (WebAssembly, one thread), as
 [ironrook.dev/play](https://ironrook.dev/play) runs it:
-`cargo build --release --target wasm32-wasip1` in `web/`.
+`RUSTFLAGS="-C target-feature=+simd128" cargo build --release --target
+wasm32-wasip1` in `web/`.
 
 ## Lichess
 
