@@ -552,6 +552,10 @@ impl Searcher {
             let mut r = self.reduction2(depth, searched + 1, improving, beta - alpha);
             let (mut main, mut pawn, mut c1, mut c2) = (0, 0, 0, 0);
             if is_quiet {
+                // The hash move is tried before the list: its histories need this node's threat map too.
+                if !self.threat_ok[ply] {
+                    self.set_threats(pos, ply);
+                }
                 (main, pawn, c1, c2) = self.quiet_parts(pos, m, ply);
             }
             let capt = self.capt_hist(pos, m);
@@ -572,7 +576,8 @@ impl Searcher {
                             continue;
                         }
                     }
-                    if !see(pos, m, -(get(P::V2SeeCap) * depth + capt * get(P::V2SeeCapHist) / 1024)) {
+                    // Never asks a capture to win material, however bad its history.
+                    if !see(pos, m, -(get(P::V2SeeCap) * depth + capt * get(P::V2SeeCapHist) / 1024).max(0)) {
                         continue;
                     }
                 } else {
