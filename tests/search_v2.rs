@@ -12,5 +12,5 @@ search_tests!(true);
 fn signature() {
     common::search::use_search(true);
     ironrook::attacks::init();
-    assert_eq!(ironrook::bench::run(10).0, 165_697, "SearchV2 searches differently (depth 10, no net)");
+    assert_eq!(ironrook::bench::run(10).0, 149_039, "SearchV2 searches differently (depth 10, no net)");
 }
