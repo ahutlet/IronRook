@@ -114,6 +114,10 @@ pub struct Network {
     pub out_b: Vec<i16>,
     /// Version 4: the hidden layers that replace out_w/out_b.
     pub layers: Option<Box<Layers>>,
+    /// The material output (V5_MAT; empty without it), folded for lookup:
+    /// [white mirrored][black mirrored][output bucket][piece][square], what
+    /// the piece there adds to white's score in 1/64 centipawns.
+    pub mat: Vec<i32>,
     /// Unique per loaded network (refresh caches belong to one network).
     pub id: u64,
 }
@@ -601,6 +605,13 @@ const DUAL_OUT: usize = 128;
 /// bias (x128·1024), plus the last L1 output's X x16; score = that x SCALE /
 /// (128·1024). (128 x 127 still fits `vpmaddubsw`'s 16-bit pair sums.)
 const V5_INT: u32 = 64;
+/// Version 5 flag: a material output beside the layers. Each piece-square input
+/// (without its king bucket) has a value per output bucket that goes straight
+/// to the score, nothing clipped on the way: score += (own view's sum - other
+/// view's sum) / 2. The layers' activations are bounded, so alone they level
+/// off when one side is far ahead. The values end the file:
+/// [INPUTS][buckets] i32, in 1/32 centipawns.
+const V5_MAT: u32 = 128;
 const INT_K: i32 = 128 * 64;
 /// The ARM kernels read L1's inputs as signed bytes (`sdot`; the unsigned
 /// `usdot` needs newer cores than the M1 or Neoverse-N1). L1's inputs stop at
@@ -650,7 +661,7 @@ impl Network {
                 return Err(format!("unsupported layer sizes {l1} and {} (supported: {L1_SIZES:?}, {L2})", word(92)));
             }
             let flags = if version == 5 { word(96) } else { 0 };
-            if flags & !(V5_FT8 | V5_THREATS | V5_PAIRS | V5_HM | V5_L1S | V5_DUAL | V5_INT) != 0 {
+            if flags & !(V5_FT8 | V5_THREATS | V5_PAIRS | V5_HM | V5_L1S | V5_DUAL | V5_INT | V5_MAT) != 0 {
                 return Err(format!("unsupported network features (flags {flags:#x})"));
             }
             let ft8 = flags & V5_FT8 != 0;
@@ -664,7 +675,8 @@ impl Network {
             if int && !(dual && l1s) {
                 return Err("integer heads need dual heads and L1 scales".into());
             }
-            let want = header + ft + buckets * l1 * hidden + if int {
+            let mat_bytes = if flags & V5_MAT != 0 { 4 * INPUTS * buckets } else { 0 };
+            let want = mat_bytes + header + ft + buckets * l1 * hidden + if int {
                 buckets * (8 * l1 + L2 * l2_in + 4 * L2 + 2 * l3_in + 4)
             } else {
                 4 * buckets * (l1 + L2 * l2_in + L2 + l3_in + 1) + if l1s { 4 * buckets * l1 } else { 0 }
@@ -672,6 +684,8 @@ impl Network {
             if b.len() != want {
                 return Err(format!("network file is {} bytes, expected {want}", b.len()));
             }
+            let mat = b[want - mat_bytes..].chunks_exact(4).map(|c| i32::from_le_bytes(c.try_into().unwrap())).collect::<Vec<i32>>();
+            let mat = fold_mat(&mat, buckets, mirror);
             let (ft_w, ft_w8, ft_b) = if ft8 {
                 let w8 = b[header..header + inputs * hidden].iter().map(|&x| x as i8).collect::<Vec<i8>>();
                 let bias = b[header + inputs * hidden..header + ft0].chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect::<Vec<i16>>();
@@ -711,7 +725,7 @@ impl Network {
                     l2_w: Vec::new(), l2_wt: Vec::new(), l2_b: Vec::new(), l3_w: Vec::new(), l3_b: Vec::new(), sparse: false,
                 }));
                 let mut net = Box::new(Network {
-                    hidden, buckets, mirror, kbuckets, layout, ft_w: ft_w.into(), ft_w8: ft_w8.into(), x, x_w: x_w.into(), ft_b, out_w: Vec::new(), out_b: Vec::new(), layers,
+                    hidden, buckets, mirror, kbuckets, layout, ft_w: ft_w.into(), ft_w8: ft_w8.into(), x, x_w: x_w.into(), ft_b, out_w: Vec::new(), out_b: Vec::new(), layers, mat,
                     id: next_net_id(),
                 });
                 net.regroup();
@@ -752,7 +766,7 @@ impl Network {
             }
             let layers = Some(Box::new(Layers { l1, dual, int: None, l3_pad, l1_w, l1_blocks: l1_blocks.into(), l1_b, l1_s, l2_w, l2_wt, l2_b, l3_w, l3_b, sparse: false }));
             let mut net = Box::new(Network {
-                hidden, buckets, mirror, kbuckets, layout, ft_w: ft_w.into(), ft_w8: ft_w8.into(), x, x_w: x_w.into(), ft_b, out_w: Vec::new(), out_b: Vec::new(), layers,
+                hidden, buckets, mirror, kbuckets, layout, ft_w: ft_w.into(), ft_w8: ft_w8.into(), x, x_w: x_w.into(), ft_b, out_w: Vec::new(), out_b: Vec::new(), layers, mat,
                 id: next_net_id(),
             });
             net.regroup();
@@ -772,7 +786,7 @@ impl Network {
         let ft_b = take(hidden);
         let out_w = take(buckets * 2 * hidden);
         let out_b = take(buckets);
-        Ok(Box::new(Network { hidden, buckets, mirror, kbuckets, layout, ft_w: ft_w.into(), ft_w8: Vec::new().into(), x: Default::default(), x_w: Vec::new().into(), ft_b, out_w, out_b, layers: None, id: next_net_id() }))
+        Ok(Box::new(Network { hidden, buckets, mirror, kbuckets, layout, ft_w: ft_w.into(), ft_w8: Vec::new().into(), x: Default::default(), x_w: Vec::new().into(), ft_b, out_w, out_b, layers: None, mat: Vec::new(), id: next_net_id() }))
     }
 
     /// Share of L1's 4-input blocks that are not all zero, over the bench
@@ -890,7 +904,8 @@ impl Network {
                 (None, true) => ", dual heads",
                 _ => "",
             };
-            return format!("({inputs} -> {})x2 -> pairwise -> {} ({kind}) -> {L2} -> 1, {} buckets{heads}", self.hidden, l.l1, self.buckets);
+            let mat = if self.mat.is_empty() { "" } else { ", material output" };
+            return format!("({inputs} -> {})x2 -> pairwise -> {} ({kind}) -> {L2} -> 1, {} buckets{heads}{mat}", self.hidden, l.l1, self.buckets);
         }
         format!("({inputs} -> {})x2 -> {}", self.hidden, self.buckets)
     }
@@ -1257,7 +1272,7 @@ impl Network {
         let b = bucket(pos.occ().count_ones(), self.buckets);
         if let Some(l) = &self.layers {
             let xp: *const XAcc = x.map_or(std::ptr::null(), |x| x as *const XAcc);
-            return match (x.is_some(), self.hidden, l.l1) {
+            let v = match (x.is_some(), self.hidden, l.l1) {
                 (false, 256, 16) => eval_layered::<256, false, 16>(l, acc, xp, pos.stm, b),
                 (false, 512, 16) => eval_layered::<512, false, 16>(l, acc, xp, pos.stm, b),
                 (false, 768, 16) => eval_layered::<768, false, 16>(l, acc, xp, pos.stm, b),
@@ -1275,6 +1290,7 @@ impl Network {
                 (true, 768, _) => eval_layered::<768, true, 32>(l, acc, xp, pos.stm, b),
                 (true, _, _) => eval_layered::<1024, true, 32>(l, acc, xp, pos.stm, b),
             };
+            return if self.mat.is_empty() { v } else { v + self.material(pos, b) };
         }
         match self.hidden {
             256 => self.eval_h::<256>(acc, pos.stm, b),
@@ -1284,6 +1300,21 @@ impl Network {
         }
     }
 
+    /// The material output for the side to move, in centipawns.
+    fn material(&self, pos: &Position, b: usize) -> i32 {
+        let half = |c: usize| (self.mirror && file_of(pos.king_sq(c)) >= 4) as usize;
+        let at = ((half(WHITE) * 2 + half(BLACK)) * self.buckets + b) * MAT_SLOT;
+        let t: &[i32; MAT_SLOT] = self.mat[at..at + MAT_SLOT].try_into().unwrap();
+        let mut occ = pos.occ();
+        let mut sum = 0;
+        while occ != 0 {
+            let sq = pop_lsb(&mut occ);
+            sum += t[(pos.board[sq] as usize * 64 + sq) % MAT_SLOT];
+        }
+        // Rounds toward zero, so both colours get the same score.
+        (if pos.stm == WHITE { sum } else { -sum }) / 64
+    }
+
     #[inline(always)]
     fn eval_h<const H: usize>(&self, acc: &Accumulator, stm: usize, b: usize) -> i32 {
         let w = &self.out_w[b * 2 * H..(b + 1) * 2 * H];
@@ -1291,6 +1322,33 @@ impl Network {
             + screlu_dot::<H>(arr::<H>(&acc.v[stm ^ 1]), arr::<H>(&w[H..]));
         (sum / QA + self.out_b[b] as i32) * SCALE / (QA * QB)
     }
+}
+
+/// One board's worth of `Network::mat`: 16 piece codes x 64 squares.
+const MAT_SLOT: usize = 16 * 64;
+
+/// The file's material values ([INPUTS][buckets]) as `Network::mat`.
+fn fold_mat(w: &[i32], buckets: usize, mirror: bool) -> Vec<i32> {
+    if w.is_empty() {
+        return Vec::new();
+    }
+    let mut t = vec![0; 4 * buckets * MAT_SLOT];
+    let flat = [0u8; 64];
+    for half in 0..4 {
+        // A king on the e-file mirrors that side's view, one on the a-file does not.
+        let king = |on: bool, persp: usize| orient_with(&flat, mirror, if on { 4 } else { 0 } ^ if persp == BLACK { 56 } else { 0 }, persp);
+        let (ow, ob) = (king(half & 2 != 0, WHITE), king(half & 1 != 0, BLACK));
+        for b in 0..buckets {
+            for (c, pt) in [WHITE, BLACK].into_iter().flat_map(|c| (0..6).map(move |pt| (c, pt))) {
+                let p = make_piece(c, pt);
+                for sq in 0..64 {
+                    let v = |o: Orient, persp: usize| w[feature(o, persp, p, sq) * buckets + b];
+                    t[(half * buckets + b) * MAT_SLOT + p as usize * 64 + sq] = v(ow, WHITE) - v(ob, BLACK);
+                }
+            }
+        }
+    }
+    t
 }
 
 impl IntHeads {
@@ -2463,6 +2521,7 @@ mod tests {
             out_w: v(buckets * 2 * hidden),
             out_b: v(buckets),
             layers: None,
+            mat: Vec::new(),
             id: next_net_id(),
         })
     }
@@ -2473,6 +2532,29 @@ mod tests {
         net.ft_w8 = w8.into();
         net.ft_w = Vec::new().into();
         net
+    }
+
+    /// The folded material table gives what the piece-square inputs' own values
+    /// sum to, and both colours get the same score.
+    #[test]
+    fn material_output_matches_inputs() {
+        crate::attacks::init();
+        const B: usize = 8;
+        for mirror in [false, true] {
+            let mut net = random_net_with(5, 256, B, mirror, 1, [0; 64]);
+            let w: Vec<i32> = (0..INPUTS * B).map(|i| (i as i32).wrapping_mul(7919) % 40_001 - 20_000).collect();
+            net.mat = fold_mat(&w, B, mirror);
+            for fen in crate::bench::POSITIONS {
+                let pos = Position::from_fen(fen).unwrap();
+                let b = bucket(pos.occ().count_ones(), B);
+                let view = |persp: usize| -> i32 {
+                    let (mut psq, mut rows) = (Vec::new(), Vec::new());
+                    inputs_of(&pos, &net.layout, mirror, &net.x, persp, &mut psq, &mut rows);
+                    psq.iter().map(|&f| w[f as usize * B + b]).sum()
+                };
+                assert_eq!(net.material(&pos, b), (view(pos.stm) - view(pos.stm ^ 1)) / 64, "{fen}");
+            }
+        }
     }
 
     /// Incremental updates must equal a fresh refresh after every move.

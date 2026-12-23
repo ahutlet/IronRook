@@ -25,13 +25,16 @@ B = 8
 
 def read_checkpoint(path, inputs, xrows=0, l1=ironrook.L1, dual=False):
     """(H, weights) of a checkpoint; with extra inputs (bullet's threats
-    trainer) their rows [xrows][H] follow the feature bias and come last here."""
+    trainer) their rows [xrows][H] follow the feature bias and come last here,
+    then the material output's values [768][B] (None without mat=1)."""
     raw = np.fromfile(os.path.join(path, "quantised.bin"), dtype="<f4")
     K = inputs.size
     l2_in, l3_in = (2 * l1, 2 * l1 + 2 * ironrook.L2) if dual else (l1, ironrook.L2)
     fixed = B * l1 + B * ironrook.L2 * l2_in + B * ironrook.L2 + B * l3_in + B
     H = (len(raw) - fixed) // (K + 1 + xrows + B * l1)
     used = K * H + H + xrows * H + B * l1 * H + fixed
+    mat = xrows > 0 and len(raw) - used >= 768 * B
+    used += 768 * B if mat else 0
     # quantised.bin is padded to a multiple of 64 bytes (with filler bytes, not zeros).
     assert 0 <= len(raw) - used < 16, f"unexpected size: {len(raw)} floats, H={H}"
     at = 0
@@ -53,7 +56,7 @@ def read_checkpoint(path, inputs, xrows=0, l1=ironrook.L1, dual=False):
     l3_w = take(B, l3_in)
     l3_b = take(B)
     if xrows:
-        return H, (ft_w, ft_b, l1_w, l1_b, l2_w, l2_b, l3_w, l3_b, x_w)
+        return H, (ft_w, ft_b, l1_w, l1_b, l2_w, l2_b, l3_w, l3_b, x_w, take(768, B) if mat else None)
     return H, (ft_w, ft_b, l1_w, l1_b, l2_w, l2_b, l3_w, l3_b)
 
 
@@ -126,7 +129,12 @@ def main():
         xflags, xrows = ironrook.x_flags(args.x)
         H, w = read_checkpoint(args.checkpoint, inputs, xrows, args.l1, args.heads == "dual")
         print(f"hidden {H}, extra rows {xrows}, |ft| max {np.abs(w[0]).max():.3f}, |x| max {np.abs(w[8]).max():.3f}, |l1| max {np.abs(w[2]).max():.3f}")
-        ironrook.export_layered(args.out, *w[:8], inputs, ft8=args.ft8, x_w=w[8], xflags=xflags, dual=args.heads == "dual", int_heads=args.int_heads)
+        ironrook.export_layered(args.out, *w[:8], inputs, ft8=args.ft8, x_w=w[8], xflags=xflags, dual=args.heads == "dual", int_heads=args.int_heads, mat_w=w[9])
+        if w[9] is not None:
+            # What a piece adds: its own side's value less what the other side's view gives it, over the squares.
+            v = 200 * (w[9][:384] - w[9][384:]).reshape(6, 64, B)[:, 8:56].mean(axis=1)
+            for p, row in zip("PNBRQ", v):
+                print(f"material output {p}: " + " ".join(f"{x:5.0f}" for x in row) + "  (cp by output bucket, few pieces to many)")
         print(f"wrote {args.out}")
         return
     H, w = read_checkpoint(args.checkpoint, inputs, 0, args.l1)

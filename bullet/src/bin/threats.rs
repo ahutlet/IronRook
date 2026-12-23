@@ -18,7 +18,10 @@
 //! init: start from a checkpoint's exported weights when its optimiser state is gone),
 //! plus x (threats,pairs,hm: which extra input sets), kb (16), l1 (16), heads (plain
 //! or dual: see the model below; engine flag V5_DUAL), int_heads (1: train for the
-//! engine's integer dual heads, export with --int-heads), map_threads (8),
+//! engine's integer dual heads, export with --int-heads), mat (1: a material
+//! output beside the layers, engine flag V5_MAT: every piece-square input has a
+//! value per output bucket, without king buckets, that goes straight to the
+//! score; it starts from plain piece values), map_threads (8),
 //! debug (print the first n mapped samples) and read_test (seconds: only measure
 //! how fast the disk and CPU deliver positions, then stop).
 //!
@@ -51,7 +54,7 @@
 //! while zeroing the extra rows moves it by 205 cp on average.
 //! Saved as f32 (quantised.bin): ft [psq inputs][H] (factoriser folded), ft
 //! bias [H], x [x rows][H], l1 [B][L1][H], l1 bias [B][L1], l2 [B][32][L1],
-//! l2 bias [B][32], l3 [B][32], l3 bias [B]; `train/from_bullet.py --x ...`
+//! l2 bias [B][32], l3 [B][32], l3 bias [B], with mat=1 mat [768][B]; `train/from_bullet.py --x ...`
 //! turns it into an engine net.
 use std::{
     cell::RefCell,
@@ -116,6 +119,9 @@ fn layout64(kb: usize) -> [u8; 64] {
         if kb == 32 { i as u8 } else { BUCKET_LAYOUT_16[i] }
     })
 }
+
+/// Where the material output starts (mat=1): centipawns for a pawn, knight, bishop, rook, queen, king.
+const MAT_START: [f32; 6] = [100.0, 300.0, 300.0, 500.0, 900.0, 0.0];
 
 /// Samples left to print (IRONROOK_DEBUG=n).
 static DEBUG_LEFT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
@@ -358,7 +364,7 @@ fn mapper(inputs: &ModelInputs<InputTy>, x: Layout, wdl: f32, layout: [u8; 64]) 
 /// trained within (always possible for a net trained here: they were once
 /// split that way), the extra-input rows are divided by `threat_lr`, and the
 /// transposed layers are transposed back.
-fn init_from_export(weights: &mut ModelWeights, dir: &str, hidden: usize, kb: usize, bucket_lr: f32, threat_lr: f32) {
+fn init_from_export(weights: &mut ModelWeights, dir: &str, hidden: usize, kb: usize, bucket_lr: f32, threat_lr: f32, mat: bool) {
     let bytes = std::fs::read(format!("{dir}/quantised.bin")).expect("init: quantised.bin");
     let floats: Vec<f32> = bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
     let mut off = 0;
@@ -416,6 +422,10 @@ fn init_from_export(weights: &mut ModelWeights, dir: &str, hidden: usize, kb: us
         let v = if id.ends_with('w') { untranspose(weights, id, &v) } else { v };
         set(weights, id, v);
     }
+    if mat {
+        let v = take("matw", weights);
+        set(weights, "matw", v);
+    }
     // The file is padded to a multiple of 64 bytes.
     assert!(floats.len() - off < 16, "init: {} floats left over in {dir} (wrong shape?)", floats.len() - off);
     println!("init from {dir}: {off} weights, {infeasible} piece-square weights clipped by the split");
@@ -447,6 +457,7 @@ fn main() {
     let l1_size: usize = get("l1", "16").parse().unwrap();
     let dual = get("heads", "plain") == "dual";
     let int_heads = get("int_heads", "0") == "1";
+    let mat = get("mat", "0") == "1";
     assert!(!int_heads || dual, "int_heads=1 needs heads=dual");
     assert!(kb == 16 || kb == 32, "kb must be 16 or 32");
     assert!(l1_size == 16 || l1_size == 32, "l1 must be 16 or 32");
@@ -491,7 +502,7 @@ fn main() {
     let resume = args.get("resume").cloned();
     DEBUG_LEFT.store(get("debug", "0").parse().unwrap(), std::sync::atomic::Ordering::Relaxed);
     let files = data_files(&get("data", "data/g1"));
-    println!("hidden {hidden}, king buckets {kb}, l1 {l1_size}, heads {}, extra inputs {sets} ({} rows), ft8 {ft8}, resume {resume:?}, data: {} files", if dual { "dual" } else { "plain" }, x.rows, files.len());
+    println!("hidden {hidden}, king buckets {kb}, l1 {l1_size}, heads {}, material output {mat}, extra inputs {sets} ({} rows), ft8 {ft8}, resume {resume:?}, data: {} files", if dual { "dual" } else { "plain" }, x.rows, files.len());
 
     if let Some(secs) = args.get("read_test") {
         read_test(&files, seed, threads, filtering, &layout, &x, secs.parse().expect("read_test=<seconds>"));
@@ -570,6 +581,13 @@ fn main() {
             let hl3 = l2.forward(hl2).select(out_bucket).screlu();
             l3.forward(hl3).select(out_bucket)
         };
+        let output = if mat {
+            // Own view less the other side's, nothing clipped: material keeps counting where the layers level off.
+            let w = builder.new_weights("matw", (OUTPUT_BUCKETS, 768), InitSettings::Zeroed).repeat(kb);
+            output + (w.matmul(stm_psq).select(out_bucket) - w.matmul(ntm_psq).select(out_bucket)) * 0.5
+        } else {
+            output
+        };
         let loss = if opts.wdl_loss {
             // Expected score through our model: (1 + sig(z - a/b) - sig(-z - a/b)) / 2, z = 400 out / b.
             let z = output * curve.slice_rows(0, 1);
@@ -584,8 +602,13 @@ fn main() {
     });
 
     let mut weights = ModelWeights::new(&defn, seed);
+    if mat {
+        // Input f = (0: own, 384: theirs) + piece type * 64 + square; score units are 400 cp.
+        let v = (0..768).flat_map(|f| [MAT_START[f % 384 / 64] / if f < 384 { 400.0 } else { -400.0 }; OUTPUT_BUCKETS]).collect();
+        assert!(weights.set("matw", TValue::F32(v)), "material output: size mismatch");
+    }
     if let Some(dir) = args.get("init") {
-        init_from_export(&mut weights, dir, hidden, kb, bucket_lr, threat_lr);
+        init_from_export(&mut weights, dir, hidden, kb, bucket_lr, threat_lr, mat);
     }
     let device = DefaultDevice::new(0).unwrap();
     let mut evaluator = ModelEvaluator::new(&defn, device.clone()).unwrap();
@@ -605,6 +628,10 @@ fn main() {
     for w in ["l1b", "l2w", "l2b", "l3w", "l3b"] {
         optimiser.set_params_for_weight(w, free);
     }
+    if mat {
+        // No decay: far from a level score the loss hardly holds these values up against it.
+        optimiser.set_params_for_weight("matw", AdamWParams { decay: 0.0, ..free });
+    }
     if int_heads {
         // What the engine's 8-bit L2 (x64) and 16-bit output (x1024) weights hold.
         optimiser.set_params_for_weight("l2w", AdamWParams { max_weight: 127.0 / 64.0, min_weight: -127.0 / 64.0, decay: dense_decay, ..Default::default() });
@@ -615,7 +642,7 @@ fn main() {
         println!("resumed from {dir}");
     }
 
-    let saved_format = vec![
+    let mut saved_format = vec![
         SavedFormat::id("l0w").transform(move |store, weights| {
             let factoriser = store.get("l0f").values.f32().repeat(kb);
             let lim = if ft8 { FT8_MAX } else { f32::MAX };
@@ -630,6 +657,9 @@ fn main() {
         SavedFormat::id("l3w").transpose(),
         SavedFormat::id("l3b"),
     ];
+    if mat {
+        saved_format.push(SavedFormat::id("matw"));
+    }
 
     let reader = RecordReader { files: Arc::new(files), seed, threads, convert: |r| Rec(r.try_into().unwrap()), keep: if filtering { Some(keep) } else { None } };
     let net_id = std::path::Path::new(&out).file_name().unwrap().to_string_lossy().to_string();
