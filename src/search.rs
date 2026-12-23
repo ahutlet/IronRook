@@ -717,6 +717,8 @@ pub struct Searcher {
     /// Beta cutoffs in the move loops of each ply since the node two plies
     /// up was entered (`CutoffCnt`).
     cutoff_cnt: [u32; MAX_PLY + 3],
+    /// SearchV2 (V2TtTrust): how often hash moves turned out best lately, -HIST_MAX..HIST_MAX.
+    tt_trust: i32,
     /// Pawn-structure history: [pawn key % PAWN_HIST][piece][to].
     pawn_hist: Vec<i16>,
     /// Continuation history [previous piece-square][piece-square], flat.
@@ -1216,6 +1218,7 @@ impl Searcher {
             moves: [Move::NULL; MAX_PLY + 2],
             move_count: [0; MAX_PLY + 2],
             cutoff_cnt: [0; MAX_PLY + 3],
+            tt_trust: 0,
             pawn_hist: vec![0; PAWN_HIST * PIECE_SQ],
             cont: vec![0; PIECE_SQ * PIECE_SQ],
             capt: Box::new([[[0; 6]; 64]; 12]),
@@ -1270,6 +1273,7 @@ impl Searcher {
 
     /// Forget everything learned (new game).
     pub fn clear(&mut self) {
+        self.tt_trust = 0;
         *self.history = [[[[[0; 64]; 64]; 2]; 2]; 2];
         self.pawn_hist.iter_mut().for_each(|v| *v = 0);
         self.cont.iter_mut().for_each(|v| *v = 0);

@@ -1,6 +1,6 @@
 # All UCI options
 
-IronRook has 309 options. The 16 that players use are explained in [Options](../using/options.md). The rest are the search's own values, kept settable so that changes can be tested and tuned with one binary. The engine doesn't list them in its UCI handshake (a GUI shows only the main options and three time-management ones), but `setoption` sets them; `IRONROOK_ALL_OPTIONS=1` lists them all. Their defaults are the tested ones: change them only to experiment. A "switch" is 0 or 1.
+IronRook has 315 options. The 16 that players use are explained in [Options](../using/options.md). The rest are the search's own values, kept settable so that changes can be tested and tuned with one binary. The engine doesn't list them in its UCI handshake (a GUI shows only the main options and three time-management ones), but `setoption` sets them; `IRONROOK_ALL_OPTIONS=1` lists them all. Their defaults are the tested ones: change them only to experiment. A "switch" is 0 or 1.
 
 This page is generated from the engine (`tools/book_options.py`), so it always matches the build it was made from.
 
@@ -144,6 +144,12 @@ The values of the second search, `SearchV2` (off by default). They mirror the gr
 | `V2QsBlend` | 502 | 0 to 1024 |
 | `V2TtVerifyDepth` | 0 | 0 to 20 |
 | `V2NoShuffle` | off | switch |
+| `V2EvalHist` | 0 | 0 to 256 |
+| `V2EvalHistBase` | 200 | 0 to 1000 |
+| `V2EvalHistMax` | 1000 | 0 to 4000 |
+| `V2TtTrust` | 0 | 0 to 1000 |
+| `V2ProbCutEvalDiv` | 0 | 0 to 1000 |
+| `V2IirPrior` | 0 | 0 to 8 |
 
 ## Stockfish comparison switches
 

@@ -493,6 +493,22 @@ params! {
     // back and forth late in a fifty-move sequence.
     V2TtVerifyDepth = "V2TtVerifyDepth", 0, 0, 20;
     V2NoShuffle = "V2NoShuffle", 0, 0, 1;
+    // V2EvalHist: a quiet move after which the static evaluation is better (or
+    // worse) for its side than before gets a history bonus (or malus) of that
+    // many times the change / 8, plus V2EvalHistBase, at most V2EvalHistMax.
+    V2EvalHist = "V2EvalHist", 0, 0, 256;
+    V2EvalHistBase = "V2EvalHistBase", 200, 0, 1000;
+    V2EvalHistMax = "V2EvalHistMax", 1000, 0, 4000;
+    // V2TtTrust: how often the hash move turned out best lately (kept per
+    // search thread) lowers the double and triple extension margins by up to
+    // this much, or raises them when hash moves have been failing.
+    V2TtTrust = "V2TtTrust", 0, 0, 1000;
+    // V2PcEvalDiv: ProbCut searches a ply less for every this much the static
+    // evaluation is above beta (at most three; 0: the same depth always).
+    V2PcEvalDiv = "V2ProbCutEvalDiv", 0, 0, 1000;
+    // V2IirPrior: no internal reduction when the parent already reduced this
+    // search by more than this many plies (0: always reduce).
+    V2IirPrior = "V2IirPrior", 0, 0, 8;
     // Off until tested (2026-12-21). UseUnfinished: when the time runs out
     // in the middle of a depth, play the best move that depth has proven so
     // far instead of the last finished depth's. SmpVote: with several threads,

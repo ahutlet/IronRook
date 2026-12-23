@@ -120,6 +120,20 @@ impl Searcher {
         self.update_cont2(ply - 1, self.cont_key[ply], bonus);
     }
 
+    /// V2EvalHist: the quiet move that led to `ply` learns from what it did to
+    /// the static evaluation, `gain` for its own side.
+    fn learn_from_eval(&mut self, pos: &Position, ply: usize, gain: i32) {
+        let pm = self.moves[ply];
+        if pm.is_null() || pm.is_noisy() || !self.threat_ok[ply - 1] {
+            return;
+        }
+        let max = get(P::V2EvalHistMax);
+        let bonus = (gain.clamp(-2000, 2000) * get(P::V2EvalHist) / 8 + get(P::V2EvalHistBase)).clamp(-max, max);
+        let tb = self.threat_bb[ply - 1];
+        let (fi, ti) = ((tb >> pm.from()) as usize & 1, (tb >> pm.to()) as usize & 1);
+        gravity(&mut self.history[pos.stm ^ 1][fi][ti][pm.from()][pm.to()], bonus);
+    }
+
     fn update_capt2(&mut self, pos: &Position, m: Move, bonus: i32) {
         if m.is_capture() {
             gravity(&mut self.capt[pos.board[m.from()] as usize][m.to()][captured_type(pos, m)], bonus);
@@ -352,6 +366,10 @@ impl Searcher {
         };
         let opp_worsening = !in_check && ply >= 1 && self.evals[ply - 1] != -INF && static_eval > -self.evals[ply - 1];
 
+        if get(P::V2EvalHist) != 0 && !in_check && excluded.is_null() && ply >= 1 && self.evals[ply - 1] != -INF {
+            self.learn_from_eval(pos, ply, -(static_eval + self.evals[ply - 1]));
+        }
+
         // Hindsight: the parent's reduction of this search was too much if
         // the opponent did not get worse, too little if both sides are content.
         let prior_r = std::mem::replace(&mut self.reductions[ply], 0);
@@ -425,7 +443,8 @@ impl Searcher {
             improving |= static_eval >= beta;
 
             // Internal iterative reduction where a cutoff or the pv is expected.
-            if !all_node && depth >= get(P::V2IirDepth) && tt_move.is_null() {
+            let iir_prior = get(P::V2IirPrior);
+            if !all_node && depth >= get(P::V2IirDepth) && tt_move.is_null() && (iir_prior == 0 || prior_r <= iir_prior) {
                 depth -= 1;
             }
 
@@ -438,7 +457,9 @@ impl Searcher {
                 for (j, m) in caps.iter().enumerate() {
                     sc[j] = self.capt_hist(pos, m) + get(P::V2CapVictim) * victim_value(pos, m) / 8;
                 }
-                let pc_depth = depth - get(P::V2PcRed);
+                let pc_div = get(P::V2PcEvalDiv);
+                let ahead = if pc_div > 0 { ((static_eval - beta) / pc_div).clamp(0, 3) } else { 0 };
+                let pc_depth = depth - get(P::V2PcRed) - ahead;
                 for j in 0..caps.len() {
                     let m = pick(&mut caps, &mut sc, j);
                     if (m.is_promo() && m.promo_piece() != QUEEN) || !see(pos, m, pc_beta - static_eval) {
@@ -625,7 +646,7 @@ impl Searcher {
                     return 0;
                 }
                 if v < s_beta {
-                    let noisy = tt_capture as i32 * get(P::V2SeNoisy);
+                    let noisy = tt_capture as i32 * get(P::V2SeNoisy) - self.tt_trust * get(P::V2TtTrust) / HIST_MAX;
                     let dbl = get(P::V2SeDouble) + get(P::V2SeDoublePv) * pv_node as i32 + noisy;
                     let tpl = get(P::V2SeTriple) + get(P::V2SeTriplePv) * pv_node as i32 + noisy;
                     ext = 1 + (v < s_beta - dbl) as i32 + (v < s_beta - tpl) as i32;
@@ -761,6 +782,9 @@ impl Searcher {
             best_score = (best_score * depth + beta) / (depth + 1);
         }
 
+        if get(P::V2TtTrust) != 0 && !pv_node && excluded.is_null() && !tt_move.is_null() && !best_move.is_null() {
+            gravity(&mut self.tt_trust, if best_move == tt_move { 900 } else { -900 });
+        }
         if !best_move.is_null() {
             if !self.threat_ok[ply] {
                 self.set_threats(pos, ply);
