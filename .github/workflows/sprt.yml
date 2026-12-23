@@ -9,8 +9,9 @@ name: SPRT
 # Every machine plays its own openings of the book, both ways round. After a
 # batch the results are added up; without a decision this workflow starts its
 # next batch itself. One batch at a time in the whole repository (tests wait in
-# line), at most 10 machines, and no self-play data generation: these machines
-# are for testing the engine (see AGENTS.md).
+# line), on at most 8 machines (tunes have 8 of their own, spsa.yml), and no
+# self-play data generation: these machines are for testing the engine (see
+# AGENTS.md).
 
 run-name: "SPRT ${{ inputs.title }}: batch ${{ inputs.batch }}"
 
@@ -26,7 +27,7 @@ on:
       b_net: { description: "Net of B", default: "TR2-1024.nnue" }
       limit: { description: "tc=10+0.1 or nodes=8000; more match options may follow (lag=100)", default: "tc=10+0.1" }
       bounds: { description: "SPRT bounds in Elo", default: "0,5" }
-      machines: { description: "Machines at once (at most 10)", default: "10" }
+      machines: { description: "Machines at once (at most 8)", default: "8" }
       minutes: { description: "Minutes of games per batch", default: "20" }
       batches: { description: "Give up after this many batches", default: "10" }
       batch: { description: "Leave at 1 (set by the workflow itself)", default: "1" }
@@ -37,7 +38,7 @@ permissions:
   actions: write # to start the next batch
 
 concurrency:
-  group: games
+  group: sprt
   queue: max
 
 defaults:
@@ -68,8 +69,8 @@ jobs:
         run: |
           python3 - <<'PY' >> "$GITHUB_OUTPUT"
           import json, os
-          n, batches = int(os.environ["MACHINES"]), int(os.environ["BATCHES"])
-          assert 1 <= n <= 10 and batches >= 1, "1 to 10 machines, at least one batch"
+          n, batches = min(8, int(os.environ["MACHINES"])), int(os.environ["BATCHES"])
+          assert n >= 1 and batches >= 1, "at least one machine and one batch"
           openings = sum(1 for _ in open("books/natural8.epd"))
           print("machines=" + json.dumps(list(range(n))))
           # Every pair of the whole test has an opening of its own.

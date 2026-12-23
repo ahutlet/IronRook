@@ -7,8 +7,8 @@ name: SPSA
 #
 #   gh workflow run spsa.yml -f title="futility" -f values=FutBase,FutMult,FutDepth
 #
-# Tuned values become defaults only after an SPRT (sprt.yml). One batch of games
-# at a time in the whole repository, at most 10 machines (see AGENTS.md).
+# Tuned values become defaults only after an SPRT (sprt.yml). One round at a
+# time in the whole repository, at most 8 machines (see AGENTS.md).
 
 run-name: "SPSA ${{ inputs.title }}: round ${{ inputs.round }}"
 
@@ -25,7 +25,7 @@ on:
       iterations: { description: "Iterations in all (16 games each)", default: "1200" }
       steps: { description: "Iterations per machine and round", default: "12" }
       rate: { description: "Step size at the end (SPSA_R; empty: 0.002)", default: "0.01" }
-      machines: { description: "Machines at once (at most 10)", default: "10" }
+      machines: { description: "Machines at once (at most 8)", default: "8" }
       round: { description: "Leave at 1 (set by the workflow itself)", default: "1" }
       from_run: { description: "Leave empty (the run whose values this round starts from)", default: "" }
 
@@ -34,7 +34,7 @@ permissions:
   actions: write # to start the next round
 
 concurrency:
-  group: games
+  group: spsa
   queue: max
 
 defaults:
@@ -61,7 +61,7 @@ jobs:
         env:
           MACHINES: ${{ inputs.machines }}
         run: |
-          [[ "$MACHINES" =~ ^([1-9]|10)$ ]] || { echo "1 to 10 machines"; exit 1; }
+          [[ "$MACHINES" =~ ^[1-8]$ ]] || { echo "1 to 8 machines"; exit 1; }
           echo "machines=[$(seq -s, 0 $((MACHINES - 1)))]" >> "$GITHUB_OUTPUT"
       - name: Build
         env:

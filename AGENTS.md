@@ -103,9 +103,10 @@ with `ls runs/X | sort -t- -k3 -n | tail -1`.
   bench, and attaches them and the net to a draft release; write its notes
   (what changed, with Elo), then publish it.
 - SPRTs and SPSA tunes run on GitHub's runners too (`sprt.yml`, `spsa.yml`,
-  started with `gh workflow run`; see docs/TESTING.md): one batch at a time, at
-  most 10 machines. They are for testing the engine: no datagen or training
-  there. Everything in them is public, the net included.
+  started with `gh workflow run`; see docs/TESTING.md): one SPRT batch and one
+  tuning round at a time, 8 machines each (the account has 20; builds and
+  checks need the rest). They are for testing the engine: no datagen or
+  training there. Everything in them is public, the net included.
 
 ## Documentation
 

@@ -48,7 +48,7 @@ gh run list --workflow sprt.yml       # the newest run's page has the result so 
 ```
 
 `.github/workflows/sprt.yml` builds two versions the same way, plays them on up
-to 10 machines (4 games at once on each, every pair with an opening of its own),
+to 8 machines (4 games at once on each, every pair with an opening of its own),
 adds the results up and starts the next batch itself until the SPRT decides. Nets
 come from the `nets` release. The machines differ in speed from run to run;
 both sides always share one. The same split works by hand: `first=` and `minutes=`
@@ -66,5 +66,5 @@ minus versions against each other and steps along the result. State is saved
 after every iteration; `touch logs/spsa.stop` stops it. Tuned values become
 defaults only after an SPRT against the current ones.
 
-`.github/workflows/spsa.yml` does the same on up to 10 of GitHub's machines, in
+`.github/workflows/spsa.yml` does the same on up to 8 of GitHub's machines, in
 rounds: `gh workflow run spsa.yml -f title="futility" -f values=FutBase,FutMult`.
