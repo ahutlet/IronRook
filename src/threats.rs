@@ -419,11 +419,13 @@ pub struct Records {
     rec: [u32; MAX_RECORDS],
     n: usize,
     p: usize,
+    /// While they are made: threats a piece uncovered by leaving its square.
+    opened: usize,
 }
 
 impl Default for Records {
     fn default() -> Self {
-        Records { rec: [0; MAX_RECORDS], n: 0, p: 0 }
+        Records { rec: [0; MAX_RECORDS], n: 0, p: 0, opened: 0 }
     }
 }
 
@@ -436,6 +438,21 @@ impl Records {
         } else {
             debug_assert!(false, "threat record overflow");
         }
+    }
+
+    /// `push` for a threat that goes: when this move uncovered it a moment
+    /// ago, both records are left out (their rows would cancel).
+    #[inline(always)]
+    fn push_gone(&mut self, r: u32) {
+        if self.opened > 0
+            && let Some(i) = self.rec[..self.n].iter().position(|&x| x == r | ADD)
+        {
+            self.n -= 1;
+            self.rec[i] = self.rec[self.n];
+            self.opened -= 1;
+            return;
+        }
+        self.push(r);
     }
 
     #[inline(always)]
@@ -456,7 +473,7 @@ impl Records {
         self.len() == 0
     }
 
-    /// Threat records, in the order made.
+    /// Threat records, in no particular order.
     pub fn threats(&self) -> &[u32] {
         &self.rec[..self.n]
     }
@@ -469,6 +486,7 @@ impl Records {
     pub fn clear(&mut self) {
         self.n = 0;
         self.p = 0;
+        self.opened = 0;
     }
 
     /// What `m` changes in `pos` (nothing for a null move). Never truncates
@@ -487,12 +505,19 @@ impl Records {
         let mut b = Scratch { pieces: before.pieces, colors: before.colors, board: before.board, threats, pairs };
         let (from, to, flag) = (m.from(), m.to(), m.flag());
         let p = before.board[from];
+        let placed = if m.is_promo() { make_piece(before.stm as usize, m.promo_piece()) } else { p };
+        if m.is_capture() && flag != Move::EP {
+            // The capturer takes the captured piece's place: the square stays
+            // occupied, so no line through it opens or closes. (Taking one
+            // off and putting the other on made 10% of all rows cancel.)
+            b.remove(from, self);
+            b.replace(to, placed, self);
+            return;
+        }
         if m.is_capture() {
-            let cap = if flag == Move::EP { to ^ 8 } else { to };
-            b.remove(cap, self);
+            b.remove(to ^ 8, self);
         }
         b.remove(from, self);
-        let placed = if m.is_promo() { make_piece(before.stm as usize, m.promo_piece()) } else { p };
         b.put(to, placed, self);
         if flag == Move::KING_CASTLE {
             let r = b.remove(to + 1, self);
@@ -556,28 +581,73 @@ impl Scratch {
         self.emit(p, s, true, out);
     }
 
-    /// The records of `p` on `s` appearing (`add`, just placed) or going
-    /// (about to be removed); `p` is on the board either way.
+    /// The piece on `s` gives way to `p` (a capture; `p` has left its square).
     #[inline(always)]
-    fn emit(&self, p: u8, s: usize, add: bool, out: &mut Records) {
+    fn replace(&mut self, s: usize, p: u8, out: &mut Records) {
+        let old = self.board[s];
         let occ = self.colors[0] | self.colors[1];
-        let pt = piece_type(p);
-        if self.pairs && pt == PAWN {
+        let (diag, orth) = if self.threats { (bishop_attacks(s, occ), rook_attacks(s, occ)) } else { (0, 0) };
+        self.pairs_of(old, s, false, out);
+        if self.threats {
+            let mut sliders = self.sliders(diag, orth);
+            while sliders != 0 {
+                let x = pop_lsb(&mut sliders);
+                let sp = self.board[x];
+                let st = piece_type(sp);
+                if slider_threatens(st, piece_type(old)) {
+                    out.push_gone(record(sp, x, s, old, false, false));
+                }
+                if slider_threatens(st, piece_type(p)) {
+                    out.push(record(sp, x, s, p, true, false));
+                }
+            }
+            self.near(old, s, diag, orth, false, out);
+        }
+        self.pieces[piece_type(old)] ^= bb(s);
+        self.colors[piece_color(old)] ^= bb(s);
+        self.pieces[piece_type(p)] |= bb(s);
+        self.colors[piece_color(p)] |= bb(s);
+        self.board[s] = p;
+        self.pairs_of(p, s, true, out);
+        if self.threats {
+            self.near(p, s, diag, orth, true, out);
+        }
+    }
+
+    /// Sliders that see the square whose empty-ended lines are `diag` and `orth`.
+    #[inline(always)]
+    fn sliders(&self, diag: u64, orth: u64) -> u64 {
+        (diag & (self.pieces[BISHOP] | self.pieces[QUEEN])) | (orth & (self.pieces[ROOK] | self.pieces[QUEEN]))
+    }
+
+    /// The pawn pairs of `p` on `s`.
+    #[inline(always)]
+    fn pairs_of(&self, p: u8, s: usize, add: bool, out: &mut Records) {
+        if self.pairs && piece_type(p) == PAWN {
             let mut partners = TABLES.pair_mask[s] & self.pieces[PAWN];
             while partners != 0 {
                 let to = pop_lsb(&mut partners);
                 out.push_pair(record(p, s, to, self.board[to], add, true));
             }
         }
+    }
+
+    /// The records of `p` on `s` appearing (`add`, just placed) or going
+    /// (about to be removed); `p` is on the board either way.
+    #[inline(always)]
+    fn emit(&self, p: u8, s: usize, add: bool, out: &mut Records) {
+        self.pairs_of(p, s, add, out);
         if !self.threats {
             return;
         }
+        let occ = self.colors[0] | self.colors[1];
+        let pt = piece_type(p);
         let diag = bishop_attacks(s, occ);
         let orth = rook_attacks(s, occ);
         let kings = self.pieces[KING];
         // Sliders that see `s`: their threat on `p` (if any), and the piece
         // beyond `s` on their ray, which `p` hides (placed) or reveals (removed).
-        let mut sliders = (diag & (self.pieces[BISHOP] | self.pieces[QUEEN])) | (orth & (self.pieces[ROOK] | self.pieces[QUEEN]));
+        let mut sliders = self.sliders(diag, orth);
         while sliders != 0 {
             let x = pop_lsb(&mut sliders);
             let sp = self.board[x];
@@ -586,17 +656,29 @@ impl Scratch {
             if beyond != 0 {
                 let y = lsb(beyond);
                 if slider_threatens(st, piece_type(self.board[y])) {
-                    out.push(record(sp, x, y, self.board[y], !add, false));
+                    if add {
+                        out.push_gone(record(sp, x, y, self.board[y], false, false));
+                    } else {
+                        out.push(record(sp, x, y, self.board[y], true, false));
+                        out.opened += 1;
+                    }
                 }
             }
             if slider_threatens(st, pt) {
                 out.push(record(sp, x, s, p, add, false));
             }
         }
+        self.near(p, s, diag, orth, add, out);
+    }
+
+    /// `p`'s own threats from `s` (its lines there: `diag`, `orth`), and the
+    /// knights and pawns that threaten it.
+    #[inline(always)]
+    fn near(&self, p: u8, s: usize, diag: u64, orth: u64, add: bool, out: &mut Records) {
+        let pt = piece_type(p);
         if pt == KING {
             return;
         }
-        // `p`'s own threats.
         let own = match pt {
             PAWN => PAWN_ATTACKS[piece_color(p)][s],
             KNIGHT => KNIGHT_ATTACKS[s],
@@ -607,9 +689,12 @@ impl Scratch {
         let mut targets = own & victims(&self.pieces, pt);
         while targets != 0 {
             let to = pop_lsb(&mut targets);
-            out.push(record(p, s, to, self.board[to], add, false));
+            let r = record(p, s, to, self.board[to], add, false);
+            // A captured slider may just have been given a view through the
+            // square its captor left.
+            if add { out.push(r) } else { out.push_gone(r) }
         }
-        // Knights and pawns threatening `p` (pawns only threaten knights and rooks).
+        // Pawns only threaten knights and rooks.
         let mut incoming = KNIGHT_ATTACKS[s] & self.pieces[KNIGHT];
         if pt == KNIGHT || pt == ROOK {
             incoming |= (PAWN_ATTACKS[BLACK][s] & self.pieces[PAWN] & self.colors[WHITE])
@@ -657,6 +742,12 @@ mod tests {
                 let mut child = pos.clone();
                 child.make(m);
                 recs.of_move(pos, m, true, true);
+                if !m.is_castle() {
+                    let all: std::collections::HashSet<u32> = recs.threats().iter().copied().collect();
+                    for &r in recs.threats() {
+                        assert!(is_add(r) || !all.contains(&(r | ADD)), "{} then {m:?}: a threat goes and comes", pos.to_fen());
+                    }
+                }
                 for persp in [WHITE, BLACK] {
                     for flip in [56 * persp as u8, (56 * persp as u8) ^ 7] {
                         let mut rows = sorted_active(l, pos, persp, flip);
