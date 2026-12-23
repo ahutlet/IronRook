@@ -220,6 +220,9 @@ params! {
     TmDrop = "TmScoreDrop", 1350, 1000, 2500;
     TmDropMargin = "TmScoreDropMargin", 25, 5, 100;
     TmSoftPct = "TmSoftPct", 60, 30, 120;
+    // TmOppClock: the planned time follows the two clocks: this many per cent
+    // more or less for every (own - opponent's) / (own + opponent's).
+    TmOppClock = "TmOppClock", 0, 0, 200;
     TmHardMult = "TmHardPct", 300, 150, 600;
     TmHardMaxPct = "TmHardMaxPct", 40, 20, 70;
     TmHardClockPct = "TmHardClockPct", 50, 20, 80;
@@ -510,6 +513,12 @@ params! {
     // V2IirPrior: no internal reduction when the parent already reduced this
     // search by more than this many plies (0: always reduce).
     V2IirPrior = "V2IirPrior", 0, 0, 8;
+    // V2IirTt: where a missing hash move will cost this search a ply (internal
+    // reduction), a hash entry of that lower depth is deep enough for a cutoff.
+    V2IirTt = "V2IirTt", 0, 0, 1;
+    // V2LmrCheck: quiet moves that give check are reduced by this much less
+    // (1/1024 ply).
+    V2LmrCheck = "V2LmrCheck", 0, 0, 3000;
     // Off until tested (2026-12-21). UseUnfinished: when the time runs out
     // in the middle of a depth, play the best move that depth has proven so
     // far instead of the last finished depth's. SmpVote: with several threads,

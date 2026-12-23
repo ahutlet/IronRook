@@ -1,6 +1,6 @@
 # All UCI options
 
-IronRook has 315 options. The 16 that players use are explained in [Options](../using/options.md). The rest are the search's own values, kept settable so that changes can be tested and tuned with one binary. The engine doesn't list them in its UCI handshake (a GUI shows only the main options and three time-management ones), but `setoption` sets them; `IRONROOK_ALL_OPTIONS=1` lists them all. Their defaults are the tested ones: change them only to experiment. A "switch" is 0 or 1.
+IronRook has 318 options. The 16 that players use are explained in [Options](../using/options.md). The rest are the search's own values, kept settable so that changes can be tested and tuned with one binary. The engine doesn't list them in its UCI handshake (a GUI shows only the main options and three time-management ones), but `setoption` sets them; `IRONROOK_ALL_OPTIONS=1` lists them all. Their defaults are the tested ones: change them only to experiment. A "switch" is 0 or 1.
 
 This page is generated from the engine (`tools/book_options.py`), so it always matches the build it was made from.
 
@@ -150,6 +150,8 @@ The values of the second search, `SearchV2` (off by default). They mirror the gr
 | `V2TtTrust` | 100 | 0 to 1000 |
 | `V2ProbCutEvalDiv` | 0 | 0 to 1000 |
 | `V2IirPrior` | 0 | 0 to 8 |
+| `V2IirTt` | off | switch |
+| `V2LmrCheck` | 0 | 0 to 3000 |
 
 ## Stockfish comparison switches
 
@@ -212,6 +214,7 @@ How the clock is spent: see [Time management](../inside/time.md). `TmShare…` s
 | `TmScoreDrop` | 1350 | 1000 to 2500 |
 | `TmScoreDropMargin` | 25 | 5 to 100 |
 | `TmSoftPct` | 60 | 30 to 120 |
+| `TmOppClock` | 0 | 0 to 200 |
 | `TmHardPct` | 300 | 150 to 600 |
 | `TmHardMaxPct` | 40 | 20 to 70 |
 | `TmHardClockPct` | 50 | 20 to 80 |

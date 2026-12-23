@@ -201,6 +201,9 @@ pub struct Limits {
     /// Our remaining clock and increment, in ms.
     pub time: Option<u64>,
     pub inc: u64,
+    /// The opponent's clock and increment, in ms.
+    pub opp_time: Option<u64>,
+    pub opp_inc: u64,
     pub movestogo: Option<u64>,
     /// No limit: searches, and waits when it has nothing left to search,
     /// until `Shared::stop`.
@@ -1340,6 +1343,15 @@ impl Searcher {
                 ((left as f64 * share / 1000.0) as u64).max(avail / 200).max(1)
             } else {
                 base
+            };
+            // TmOppClock: with more time than the opponent over the moves to
+            // go, spend more of it; with less, save some.
+            let base = match (get(P::TmOppClock), limits.opp_time) {
+                (pct, Some(opp)) if pct != 0 => {
+                    let (own, opp) = ((time + limits.inc * mtg) as f64, (opp + limits.opp_inc * mtg) as f64);
+                    ((base as f64 * (1.0 + pct as f64 / 100.0 * (own - opp) / (own + opp).max(1.0))) as u64).max(1)
+                }
+                _ => base,
             };
             self.hard_ms = if get(P::TmHardClock) != 0 {
                 avail * get(P::TmHardClockPct) as u64 / 100

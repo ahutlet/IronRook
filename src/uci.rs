@@ -160,8 +160,11 @@ impl Engine {
             match a {
                 "wtime" if white => limits.time = num(i),
                 "btime" if !white => limits.time = num(i),
+                "wtime" => limits.opp_time = num(i),
+                "btime" => limits.opp_time = num(i),
                 "winc" if white => limits.inc = num(i).unwrap_or(0),
                 "binc" if !white => limits.inc = num(i).unwrap_or(0),
+                "winc" | "binc" => limits.opp_inc = num(i).unwrap_or(0),
                 "movestogo" => limits.movestogo = num(i).filter(|&v| v > 0),
                 "depth" => limits.depth = num(i).map(|v| v as i32),
                 "nodes" => limits.nodes = num(i),

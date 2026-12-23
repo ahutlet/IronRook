@@ -282,10 +282,11 @@ impl Searcher {
 
         // Hash cutoff: a fail-high entry needs one ply more than a fail-low
         // one, and at shallow depth its direction must match the node type.
+        let will_reduce = get(P::V2IirTt) != 0 && cut_node && !in_check && tt_move.is_null() && depth >= get(P::V2IirDepth);
         if !pv_node
             && excluded.is_null()
             && tt_valid
-            && tt_depth > depth - (tt_score <= beta) as i32
+            && tt_depth > depth - (tt_score <= beta) as i32 - will_reduce as i32
             && (tt_bound & if tt_score >= beta { BOUND_LOWER } else { BOUND_UPPER }) != 0
             && (cut_node == (tt_score >= beta) || depth > 4)
             && pos.halfmove < 96
@@ -699,6 +700,9 @@ impl Searcher {
             let stat = if is_quiet { 2 * main + c1 + c2 } else { victim_value(pos, m) * get(P::V2StatVictim) / 128 + capt };
             self.stat_score[ply + 1] = stat;
             r -= stat * get(P::V2LmrStat) / 4096;
+            if is_quiet && gives_check {
+                r -= get(P::V2LmrCheck);
+            }
             if is_quiet && !in_check && alpha.abs() < MATE_BOUND {
                 r += get(P::V2LmrAlphaEval) * (alpha - eval).clamp(-48, 72);
             }
