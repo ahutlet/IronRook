@@ -53,8 +53,9 @@ nets themselves are on the [`nets` release](https://github.com/ahutlet/IronRook/
 
 Without a built-in net the engine falls back to a small hand-written
 evaluation until `setoption name EvalFile value <file>` loads one. Hot loops
-have AVX-512, AVX2 and NEON versions; `target-cpu=native` picks the right one
-(on x86 with BMI2, slider attacks use `pext`).
+have AVX-512, AVX2 and NEON versions. On x86 every build has all of them and
+picks the processor's best when it runs; `target-cpu=native` tunes the rest of
+the engine too (with BMI2, slider attacks use `pext`).
 
 The bench node count is the engine's signature: identical on every machine,
 it changes only when search or evaluation behaviour changes.

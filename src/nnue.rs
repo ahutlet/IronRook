@@ -138,6 +138,87 @@ pub struct RefreshCache {
     entries: Vec<CacheEntry>,
 }
 
+/// Which kernels to use. x86 builds carry the AVX-512, AVX2 and plain ones and
+/// take the best the processor has, whatever they were built for; what the
+/// build already requires (`-C target-cpu=...`) is known at compile time and
+/// costs no check. On ARM the build decides (`BASE` is then NEON).
+mod isa {
+    pub const BASE: u8 = 0;
+    pub const AVX2: u8 = 1;
+    pub const AVX512: u8 = 2;
+
+    /// For adding weight rows to accumulators.
+    #[inline(always)]
+    pub fn rows() -> u8 {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if is_x86_feature_detected!("avx512bw") {
+                return AVX512;
+            } else if is_x86_feature_detected!("avx2") {
+                return AVX2;
+            }
+        }
+        BASE
+    }
+
+    /// For the layers after the accumulator.
+    #[inline(always)]
+    pub fn layers() -> u8 {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if is_x86_feature_detected!("avx512vnni") && is_x86_feature_detected!("avx512vl") && is_x86_feature_detected!("avx512bw") {
+                return AVX512;
+            } else if is_x86_feature_detected!("avx2") {
+                return AVX2;
+            }
+        }
+        BASE
+    }
+}
+
+/// `$e` with the constant `$v` = the processor's set for the layers.
+macro_rules! run_isa {
+    ($v:ident => $e:expr) => {{
+        // SAFETY: the set is the one the processor was found to have.
+        unsafe {
+            match isa::layers() {
+                isa::AVX512 => {
+                    const $v: u8 = isa::AVX512;
+                    $e
+                }
+                isa::AVX2 => {
+                    const $v: u8 = isa::AVX2;
+                    $e
+                }
+                _ => {
+                    const $v: u8 = isa::BASE;
+                    $e
+                }
+            }
+        }
+    }};
+}
+
+/// A kernel in the version for instruction set `V` (see `isa`).
+macro_rules! kernel {
+    ($v:expr, $avx512:expr, $avx2:expr, $base:expr) => {{
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: the caller promises that the processor has V.
+        let r = unsafe {
+            match $v {
+                isa::AVX512 => $avx512,
+                isa::AVX2 => $avx2,
+                _ => $base,
+            }
+        };
+        #[cfg(not(target_arch = "x86_64"))]
+        #[allow(unused_unsafe)]
+        // SAFETY: as above.
+        let (_, r) = ($v, unsafe { $base });
+        r
+    }};
+}
+
 struct CacheEntry {
     v: Vec<i16>,
     pieces: [u64; 12],
@@ -155,10 +236,9 @@ pub const L1_SIZES: [usize; 2] = [16, 32];
 /// more per block (x86 AVX2: 160 vs 147 ns at 60%; Apple M4: 132 vs 96 ns at
 /// 60%, and TG1-1024 regrouped to 44% still -3.6% nodes/s), so they are for
 /// much sparser nets.
-#[cfg(all(target_arch = "x86_64", target_feature = "avx512vnni", target_feature = "avx512vl"))]
-const SPARSE_BELOW: f64 = 0.50;
-#[cfg(not(all(target_arch = "x86_64", target_feature = "avx512vnni", target_feature = "avx512vl")))]
-const SPARSE_BELOW: f64 = 0.40;
+fn sparse_below() -> f64 {
+    if isa::layers() == isa::AVX512 { 0.50 } else { 0.40 }
+}
 /// Room for the non-zero block list: every block, plus slack for the
 /// 4- or 8-entry stores that may run past the end.
 const NZ_LEN: usize = MAX_HIDDEN / 4 + 8;
@@ -306,7 +386,12 @@ pub unsafe fn rows8_groups<const H: usize>(p16: Rows16, groups: &[RowGroup], src
         }
     }
     // SAFETY: rows checked above; lanes by the caller.
-    unsafe { x_rows::<H>(p16, groups, src, dst) }
+    kernel!(
+        isa::rows(),
+        x_rows_avx512::<H>(p16, groups, src, dst),
+        x_rows_avx2::<H>(p16, groups, src, dst),
+        x_rows_base::<H>(p16, groups, src, dst)
+    )
 }
 
 /// `dst = src + the added rows - the removed rows` of every group (8-bit rows
@@ -316,9 +401,10 @@ pub unsafe fn rows8_groups<const H: usize>(p16: Rows16, groups: &[RowGroup], src
 ///
 /// # Safety
 /// Every row must lie inside its table; src and dst hold H lanes.
-#[cfg(all(target_arch = "x86_64", target_feature = "avx512bw"))]
-#[inline(always)]
-unsafe fn x_rows<const H: usize>(p16: Rows16, groups: &[RowGroup], src: *const i16, dst: *mut i16) {
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx512f,avx512bw")]
+unsafe fn x_rows_avx512<const H: usize>(p16: Rows16, groups: &[RowGroup], src: *const i16, dst: *mut i16) {
     use std::arch::x86_64::*;
     const K: usize = 8;
     unsafe {
@@ -362,9 +448,10 @@ unsafe fn x_rows<const H: usize>(p16: Rows16, groups: &[RowGroup], src: *const i
 }
 
 /// AVX2: 8 ymm (128 lanes) per tile.
-#[cfg(all(target_arch = "x86_64", target_feature = "avx2", not(target_feature = "avx512bw")))]
-#[inline(always)]
-unsafe fn x_rows<const H: usize>(p16: Rows16, groups: &[RowGroup], src: *const i16, dst: *mut i16) {
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn x_rows_avx2<const H: usize>(p16: Rows16, groups: &[RowGroup], src: *const i16, dst: *mut i16) {
     use std::arch::x86_64::*;
     const K: usize = 8;
     unsafe {
@@ -411,7 +498,7 @@ unsafe fn x_rows<const H: usize>(p16: Rows16, groups: &[RowGroup], src: *const i
 /// 8 lanes in one instruction.
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
-unsafe fn x_rows<const H: usize>(p16: Rows16, groups: &[RowGroup], src: *const i16, dst: *mut i16) {
+unsafe fn x_rows_base<const H: usize>(p16: Rows16, groups: &[RowGroup], src: *const i16, dst: *mut i16) {
     use std::arch::aarch64::*;
     const K: usize = 16;
     unsafe {
@@ -459,9 +546,9 @@ unsafe fn x_rows<const H: usize>(p16: Rows16, groups: &[RowGroup], src: *const i
 }
 
 /// Portable: tiles of 128 lanes.
-#[cfg(not(any(all(target_arch = "x86_64", target_feature = "avx2"), target_arch = "aarch64")))]
+#[cfg(not(target_arch = "aarch64"))]
 #[inline(always)]
-unsafe fn x_rows<const H: usize>(p16: Rows16, groups: &[RowGroup], src: *const i16, dst: *mut i16) {
+unsafe fn x_rows_base<const H: usize>(p16: Rows16, groups: &[RowGroup], src: *const i16, dst: *mut i16) {
     const T: usize = 128;
     unsafe {
         for c in (0..H).step_by(T) {
@@ -743,7 +830,7 @@ impl Network {
                 net.regroup();
                 let share = net.nonzero_block_share();
                 if let Some(l) = net.layers.as_mut() {
-                    l.sparse = share < SPARSE_BELOW;
+                    l.sparse = share < sparse_below();
                 }
                 return Ok(net);
             }
@@ -785,7 +872,7 @@ impl Network {
             net.regroup();
             let share = net.nonzero_block_share();
             if let Some(l) = net.layers.as_mut() {
-                l.sparse = share < SPARSE_BELOW;
+                l.sparse = share < sparse_below();
             }
             return Ok(net);
         }
@@ -844,10 +931,10 @@ impl Network {
                     self.refresh(&pos, &mut acc);
                 }
                 match h {
-                    256 => pairwise::<256, false>(&acc, std::ptr::null(), pos.stm, (&mut s[..256]).try_into().unwrap()),
-                    512 => pairwise::<512, false>(&acc, std::ptr::null(), pos.stm, (&mut s[..512]).try_into().unwrap()),
-                    768 => pairwise::<768, false>(&acc, std::ptr::null(), pos.stm, (&mut s[..768]).try_into().unwrap()),
-                    _ => pairwise::<1024, false>(&acc, std::ptr::null(), pos.stm, (&mut s[..1024]).try_into().unwrap()),
+                    256 => run_isa!(V => pairwise::<V, 256, false>(&acc, std::ptr::null(), pos.stm, (&mut s[..256]).try_into().unwrap())),
+                    512 => run_isa!(V => pairwise::<V, 512, false>(&acc, std::ptr::null(), pos.stm, (&mut s[..512]).try_into().unwrap())),
+                    768 => run_isa!(V => pairwise::<V, 768, false>(&acc, std::ptr::null(), pos.stm, (&mut s[..768]).try_into().unwrap())),
+                    _ => run_isa!(V => pairwise::<V, 1024, false>(&acc, std::ptr::null(), pos.stm, (&mut s[..1024]).try_into().unwrap())),
                 }
                 f(&s[..h]);
             }
@@ -1286,24 +1373,12 @@ impl Network {
         let b = bucket(pos.occ().count_ones(), self.buckets);
         if let Some(l) = &self.layers {
             let xp: *const XAcc = x.map_or(std::ptr::null(), |x| x as *const XAcc);
-            let v = match (x.is_some(), self.hidden, l.l1) {
-                (false, 256, 16) => eval_layered::<256, false, 16>(l, acc, xp, pos.stm, b),
-                (false, 512, 16) => eval_layered::<512, false, 16>(l, acc, xp, pos.stm, b),
-                (false, 768, 16) => eval_layered::<768, false, 16>(l, acc, xp, pos.stm, b),
-                (false, _, 16) => eval_layered::<1024, false, 16>(l, acc, xp, pos.stm, b),
-                (true, 256, 16) => eval_layered::<256, true, 16>(l, acc, xp, pos.stm, b),
-                (true, 512, 16) => eval_layered::<512, true, 16>(l, acc, xp, pos.stm, b),
-                (true, 768, 16) => eval_layered::<768, true, 16>(l, acc, xp, pos.stm, b),
-                (true, _, 16) => eval_layered::<1024, true, 16>(l, acc, xp, pos.stm, b),
-                (false, 256, _) => eval_layered::<256, false, 32>(l, acc, xp, pos.stm, b),
-                (false, 512, _) => eval_layered::<512, false, 32>(l, acc, xp, pos.stm, b),
-                (false, 768, _) => eval_layered::<768, false, 32>(l, acc, xp, pos.stm, b),
-                (false, _, _) => eval_layered::<1024, false, 32>(l, acc, xp, pos.stm, b),
-                (true, 256, _) => eval_layered::<256, true, 32>(l, acc, xp, pos.stm, b),
-                (true, 512, _) => eval_layered::<512, true, 32>(l, acc, xp, pos.stm, b),
-                (true, 768, _) => eval_layered::<768, true, 32>(l, acc, xp, pos.stm, b),
-                (true, _, _) => eval_layered::<1024, true, 32>(l, acc, xp, pos.stm, b),
-            };
+            let v = kernel!(
+                isa::layers(),
+                eval_layers_avx512(l, self.hidden, acc, xp, pos.stm, b),
+                eval_layers_avx2(l, self.hidden, acc, xp, pos.stm, b),
+                eval_layers::<{ isa::BASE }>(l, self.hidden, acc, xp, pos.stm, b)
+            );
             return if self.mat.is_empty() { v } else { v + self.material(pos, b) };
         }
         match self.hidden {
@@ -1400,9 +1475,9 @@ fn block_layout(l1_w: &[i8], buckets: usize, hidden: usize, l1: usize) -> Vec<i8
 
 /// L1's integer sums for all N outputs where no single-pass kernel exists:
 /// N / 16 chunks of 16 (a block is 4·N bytes; chunk c starts 64·c bytes into it).
-#[cfg(not(any(all(target_arch = "x86_64", target_feature = "avx2"), all(target_arch = "aarch64", target_feature = "dotprod"))))]
+#[cfg(not(all(target_arch = "aarch64", target_feature = "dotprod")))]
 #[inline(always)]
-fn l1_sums<const N: usize>(s: &[u8], blocks: &[i8], h: usize) -> [i32; N] {
+fn l1_sums_base<const N: usize>(s: &[u8], blocks: &[i8], h: usize) -> [i32; N] {
     let mut z = [0i32; N];
     for c in 0..N / 16 {
         z[16 * c..16 * c + 16].copy_from_slice(&l1_sums16(s, blocks, h, 4 * N, 64 * c));
@@ -1411,9 +1486,9 @@ fn l1_sums<const N: usize>(s: &[u8], blocks: &[i8], h: usize) -> [i32; N] {
 }
 
 /// The same over the listed non-zero blocks only.
-#[cfg(not(any(all(target_arch = "x86_64", target_feature = "avx2"), all(target_arch = "aarch64", target_feature = "dotprod"))))]
+#[cfg(not(all(target_arch = "aarch64", target_feature = "dotprod")))]
 #[inline(always)]
-fn l1_sparse<const N: usize>(s: &[u8], blocks: &[i8], nz: &[u16]) -> [i32; N] {
+fn l1_sparse_base<const N: usize>(s: &[u8], blocks: &[i8], nz: &[u16]) -> [i32; N] {
     let mut z = [0i32; N];
     for c in 0..N / 16 {
         z[16 * c..16 * c + 16].copy_from_slice(&l1_sparse16(s, blocks, nz, 4 * N, 64 * c));
@@ -1428,8 +1503,10 @@ fn l1_sparse<const N: usize>(s: &[u8], blocks: &[i8], nz: &[u16]) -> [i32; N] {
 /// per block (with the activations' broadcast), and Intel client cores do
 /// two a cycle: L1 was load-bound (102 ns for H = 1024 on Tiger Lake).
 /// 8 blocks per step into 8 independent sums hide the latency. Exact.
-#[cfg(all(target_arch = "x86_64", target_feature = "avx512vnni", target_feature = "avx512vl"))]
-fn l1_sums<const N: usize>(s: &[u8], blocks: &[i8], h: usize) -> [i32; N] {
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+fn l1_sums_avx512<const N: usize>(s: &[u8], blocks: &[i8], h: usize) -> [i32; N] {
     use std::arch::x86_64::*;
     // One pass over the inputs for all N outputs: per block, one broadcast and
     // one 64-byte load + `vpdpbusd` per 16 outputs. Eight accumulators in all
@@ -1465,8 +1542,10 @@ fn l1_sums<const N: usize>(s: &[u8], blocks: &[i8], h: usize) -> [i32; N] {
 
 /// x86 with AVX2, dense: per block of 4 inputs, `vpmaddubsw` + `vpmaddwd`
 /// give its dot products for 8 outputs per register. Exact integers.
-#[cfg(all(target_arch = "x86_64", target_feature = "avx2", not(all(target_feature = "avx512vnni", target_feature = "avx512vl"))))]
-fn l1_sums<const N: usize>(s: &[u8], blocks: &[i8], h: usize) -> [i32; N] {
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2")]
+fn l1_sums_avx2<const N: usize>(s: &[u8], blocks: &[i8], h: usize) -> [i32; N] {
     use std::arch::x86_64::*;
     // One pass over the inputs: per block, `vpmaddubsw` + `vpmaddwd` give
     // 8 outputs per register (N / 8 registers); two blocks per step into two
@@ -1505,14 +1584,14 @@ fn l1_sums<const N: usize>(s: &[u8], blocks: &[i8], h: usize) -> [i32; N] {
 /// that block's 4-term dot product to 4 outputs. 16 independent sums (4 per
 /// lane) keep the multiply units busy instead of waiting on each other. Exact.
 #[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
-fn l1_sums<const N: usize>(s: &[u8], blocks: &[i8], h: usize) -> [i32; N] {
+fn l1_sums_base<const N: usize>(s: &[u8], blocks: &[i8], h: usize) -> [i32; N] {
     use std::arch::aarch64::*;
     // One pass, 16 inputs (4 blocks, one per lane of `x`) per step: `sdot` by
     // lane adds a block's 4-term products to 4 outputs; N / 4 output vectors.
     // Lane k goes to set k % S (S = 4 at N = 16, 2 at N = 32: 16 accumulators).
     let (v_n, sets) = (N / 4, 16 / (N / 4));
     let mut z = [0i32; N];
-    assert!((N == 16 || N == 32) && h % 16 == 0 && s.len() >= h && blocks.len() >= h * N);
+    assert!((N == 16 || N == 32) && h.is_multiple_of(16) && s.len() >= h && blocks.len() >= h * N);
     // SAFETY: NEON and dotprod are enabled; h is a multiple of 16; block q's
     // weights are bytes q·4N .. (q + 1)·4N of `blocks`, every 16-byte read inside.
     unsafe {
@@ -1578,7 +1657,7 @@ fn l1_sums16(s: &[u8], blocks: &[i8], h: usize, stride: usize, off: usize) -> [i
     z
 }
 
-#[cfg(not(any(all(target_arch = "x86_64", target_feature = "avx2"), target_arch = "aarch64")))]
+#[cfg(not(target_arch = "aarch64"))]
 fn l1_sums16(s: &[u8], blocks: &[i8], h: usize, stride: usize, off: usize) -> [i32; 16] {
     let mut z = [0i32; 16];
     for q in 0..h / 4 {
@@ -1596,18 +1675,99 @@ fn l1_sums16(s: &[u8], blocks: &[i8], h: usize, stride: usize, off: usize) -> [i
     z
 }
 
+/// The layered nets' evaluation from the accumulators, in code compiled for
+/// AVX-512 (with VNNI), AVX2 or what the build is for.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+fn eval_layers_avx512(l: &Layers, hidden: usize, acc: &Accumulator, x: *const XAcc, stm: usize, b: usize) -> i32 {
+    // SAFETY: this function's own features.
+    unsafe { eval_layers::<{ isa::AVX512 }>(l, hidden, acc, x, stm, b) }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn eval_layers_avx2(l: &Layers, hidden: usize, acc: &Accumulator, x: *const XAcc, stm: usize, b: usize) -> i32 {
+    // SAFETY: this function's own features.
+    unsafe { eval_layers::<{ isa::AVX2 }>(l, hidden, acc, x, stm, b) }
+}
+
+/// # Safety
+/// The processor must have `V`; `x` is null or the extra inputs' accumulator.
+#[inline(always)]
+unsafe fn eval_layers<const V: u8>(l: &Layers, hidden: usize, acc: &Accumulator, x: *const XAcc, stm: usize, b: usize) -> i32 {
+    // SAFETY: passed on.
+    unsafe {
+        match (!x.is_null(), hidden, l.l1) {
+        (false, 256, 16) => eval_layered::<V, 256, false, 16>(l, acc, x, stm, b),
+        (false, 512, 16) => eval_layered::<V, 512, false, 16>(l, acc, x, stm, b),
+        (false, 768, 16) => eval_layered::<V, 768, false, 16>(l, acc, x, stm, b),
+        (false, _, 16) => eval_layered::<V, 1024, false, 16>(l, acc, x, stm, b),
+        (true, 256, 16) => eval_layered::<V, 256, true, 16>(l, acc, x, stm, b),
+        (true, 512, 16) => eval_layered::<V, 512, true, 16>(l, acc, x, stm, b),
+        (true, 768, 16) => eval_layered::<V, 768, true, 16>(l, acc, x, stm, b),
+        (true, _, 16) => eval_layered::<V, 1024, true, 16>(l, acc, x, stm, b),
+        (false, 256, _) => eval_layered::<V, 256, false, 32>(l, acc, x, stm, b),
+        (false, 512, _) => eval_layered::<V, 512, false, 32>(l, acc, x, stm, b),
+        (false, 768, _) => eval_layered::<V, 768, false, 32>(l, acc, x, stm, b),
+        (false, _, _) => eval_layered::<V, 1024, false, 32>(l, acc, x, stm, b),
+        (true, 256, _) => eval_layered::<V, 256, true, 32>(l, acc, x, stm, b),
+        (true, 512, _) => eval_layered::<V, 512, true, 32>(l, acc, x, stm, b),
+        (true, 768, _) => eval_layered::<V, 768, true, 32>(l, acc, x, stm, b),
+        (true, _, _) => eval_layered::<V, 1024, true, 32>(l, acc, x, stm, b),
+        }
+    }
+}
+
+/// The kernels by instruction set: `V` is `isa::layers()`, or in tests any
+/// set the processor has.
+///
+/// # Safety
+/// The processor must have `V`.
+#[inline(always)]
+unsafe fn pairwise<const V: u8, const H: usize, const X: bool>(acc: &Accumulator, xa: *const XAcc, stm: usize, s: &mut [u8; H]) {
+    kernel!(V, pairwise_avx512::<H, X>(acc, xa, stm, s), pairwise_avx2::<H, X>(acc, xa, stm, s), pairwise_base::<H, X>(acc, xa, stm, s))
+}
+
+/// # Safety
+/// The processor must have `V`.
+#[inline(always)]
+unsafe fn find_nnz<const V: u8>(s: &[u8], nz: &mut [u16; NZ_LEN]) -> usize {
+    kernel!(V, find_nnz_avx2(s, nz), find_nnz_avx2(s, nz), find_nnz_base(s, nz))
+}
+
+/// # Safety
+/// The processor must have `V`.
+#[inline(always)]
+unsafe fn l1_sums<const V: u8, const N: usize>(s: &[u8], blocks: &[i8], h: usize) -> [i32; N] {
+    kernel!(V, l1_sums_avx512::<N>(s, blocks, h), l1_sums_avx2::<N>(s, blocks, h), l1_sums_base::<N>(s, blocks, h))
+}
+
+/// # Safety
+/// The processor must have `V`.
+#[inline(always)]
+unsafe fn l1_sparse<const V: u8, const N: usize>(s: &[u8], blocks: &[i8], nz: &[u16]) -> [i32; N] {
+    kernel!(V, l1_sparse_avx512::<N>(s, blocks, nz), l1_sparse_avx2::<N>(s, blocks, nz), l1_sparse_base::<N>(s, blocks, nz))
+}
+
+/// # Safety
+/// The processor must have `V`.
+#[inline(always)]
+unsafe fn layered_tail<const V: u8, const N: usize>(l: &Layers, z: &[i32; N], b: usize) -> i32 {
+    kernel!(V, layered_tail_avx2::<N>(l, z, b), layered_tail_avx2::<N>(l, z, b), layered_tail_base::<N>(l, z, b))
+}
+
 /// Version 4's evaluation (see the module comment).
 #[inline(always)]
 /// `X`: add the extra inputs' accumulator `x` (else `x` is null and unused).
-fn eval_layered<const H: usize, const X: bool, const N: usize>(l: &Layers, acc: &Accumulator, x: *const XAcc, stm: usize, b: usize) -> i32 {
+unsafe fn eval_layered<const V: u8, const H: usize, const X: bool, const N: usize>(l: &Layers, acc: &Accumulator, x: *const XAcc, stm: usize, b: usize) -> i32 {
     let blocks = &l.l1_blocks[b * H * N..(b + 1) * H * N];
     // Exact integer sums: the order does not matter, so dense and sparse agree.
     let z: [i32; N] = if l.sparse {
         let mut s = [0u8; H];
-        pairwise::<H, X>(acc, x, stm, &mut s);
+        unsafe { pairwise::<V, H, X>(acc, x, stm, &mut s) };
         let mut nz = [0u16; NZ_LEN];
-        let n = find_nnz(&s, &mut nz);
-        l1_sparse::<N>(&s, blocks, &nz[..n])
+        let n = unsafe { find_nnz::<V>(&s, &mut nz) };
+        unsafe { l1_sparse::<V, N>(&s, blocks, &nz[..n]) }
     } else {
         #[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
         if N == 16 {
@@ -1616,24 +1776,24 @@ fn eval_layered<const H: usize, const X: bool, const N: usize>(l: &Layers, acc: 
             z
         } else {
             let mut s = [0u8; H];
-            pairwise::<H, X>(acc, x, stm, &mut s);
-            l1_sums::<N>(&s, blocks, H)
+            unsafe { pairwise::<V, H, X>(acc, x, stm, &mut s) };
+            unsafe { l1_sums::<V, N>(&s, blocks, H) }
         }
         #[cfg(not(all(target_arch = "aarch64", target_feature = "dotprod")))]
         {
             let mut s = [0u8; H];
-            pairwise::<H, X>(acc, x, stm, &mut s);
-            l1_sums::<N>(&s, blocks, H)
+            unsafe { pairwise::<V, H, X>(acc, x, stm, &mut s) };
+            unsafe { l1_sums::<V, N>(&s, blocks, H) }
         }
     };
     if let Some(ints) = &l.int {
-        layered_tail_int::<N>(ints, &z, b)
+        unsafe { layered_tail_int::<V, N>(ints, &z, b) }
     } else if l.dual {
         layered_tail_dual::<N>(l, &z, b)
     } else if l.direct.is_empty() {
-        layered_tail::<N>(l, &z, b)
+        unsafe { layered_tail::<V, N>(l, &z, b) }
     } else {
-        layered_tail::<N>(l, &z, b) + direct_output::<N>(l, &z, b)
+        (unsafe { layered_tail::<V, N>(l, &z, b) }) + direct_output::<N>(l, &z, b)
     }
 }
 
@@ -1657,7 +1817,7 @@ fn direct_output<const N: usize>(l: &Layers, z: &[i32; N], b: usize) -> i32 {
 /// The dual heads in integers (V5_INT): every step is integer arithmetic,
 /// so any order the compiler vectorises in gives the same score everywhere.
 #[inline(always)]
-fn layered_tail_int<const N: usize>(q: &IntHeads, z: &[i32; N], b: usize) -> i32 {
+unsafe fn layered_tail_int<const V: u8, const N: usize>(q: &IntHeads, z: &[i32; N], b: usize) -> i32 {
     let m: &[i32; N] = q.l1_m[b * N..(b + 1) * N].try_into().unwrap();
     let c: &[i32; N] = q.l1_c[b * N..(b + 1) * N].try_into().unwrap();
     let mut x = [0i32; N];
@@ -1680,7 +1840,8 @@ fn layered_tail_int<const N: usize>(q: &IntHeads, z: &[i32; N], b: usize) -> i32
         }
         &shifted[..2 * N]
     };
-    let z2 = l1_sums::<L2>(l2_in, &q.l2_blocks[b * 2 * N * L2..(b + 1) * 2 * N * L2], 2 * N);
+    // SAFETY: passed on.
+    let z2 = unsafe { l1_sums::<V, L2>(l2_in, &q.l2_blocks[b * 2 * N * L2..(b + 1) * 2 * N * L2], 2 * N) };
     let b2: &[i32; L2] = q.l2_bq[b * L2..(b + 1) * L2].try_into().unwrap();
     for k in 0..L2 {
         let v = (z2[k] + b2[k]).clamp(0, INT_K);
@@ -1765,10 +1926,10 @@ const NNZ4: [u64; 16] = {
 /// (each step writes 4 entries and advances by the number that count).
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
-fn find_nnz(s: &[u8], nz: &mut [u16; NZ_LEN]) -> usize {
+fn find_nnz_base(s: &[u8], nz: &mut [u16; NZ_LEN]) -> usize {
     use std::arch::aarch64::*;
     let mut n = 0;
-    assert!(s.len() % 16 == 0 && s.len() / 4 + 4 <= NZ_LEN);
+    assert!(s.len().is_multiple_of(16) && s.len() / 4 + 4 <= NZ_LEN);
     // SAFETY: NEON is always present on aarch64; 16-byte reads inside `s`;
     // the 8-byte write at n <= s.len() / 4 stays inside `nz` (NZ_LEN slack).
     unsafe {
@@ -1785,7 +1946,7 @@ fn find_nnz(s: &[u8], nz: &mut [u16; NZ_LEN]) -> usize {
 }
 
 /// For each 8-bit mask, the positions of its set bits.
-#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[cfg(target_arch = "x86_64")]
 const NNZ8: [[u16; 8]; 256] = {
     let mut t = [[0u16; 8]; 256];
     let mut m = 0;
@@ -1805,9 +1966,10 @@ const NNZ8: [[u16; 8]; 256] = {
 
 /// The 4-input blocks of `s` that are not all zero, listed without branches
 /// (each step writes 8 entries and advances by the number that count).
-#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
-#[inline(always)]
-fn find_nnz(s: &[u8], nz: &mut [u16; NZ_LEN]) -> usize {
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2")]
+fn find_nnz_avx2(s: &[u8], nz: &mut [u16; NZ_LEN]) -> usize {
     use std::arch::x86_64::*;
     let mut n = 0;
     assert!(s.len().is_multiple_of(32) && s.len() / 4 + 8 <= NZ_LEN);
@@ -1830,8 +1992,8 @@ fn find_nnz(s: &[u8], nz: &mut [u16; NZ_LEN]) -> usize {
     n
 }
 
-#[cfg(not(any(target_arch = "aarch64", all(target_arch = "x86_64", target_feature = "avx2"))))]
-fn find_nnz(s: &[u8], nz: &mut [u16; NZ_LEN]) -> usize {
+#[cfg(not(target_arch = "aarch64"))]
+fn find_nnz_base(s: &[u8], nz: &mut [u16; NZ_LEN]) -> usize {
     let mut n = 0;
     for q in 0..s.len() / 4 {
         nz[n] = q as u16;
@@ -1844,7 +2006,7 @@ fn find_nnz(s: &[u8], nz: &mut [u16; NZ_LEN]) -> usize {
 /// activations in every lane and one `sdot` per 4 outputs; 4 blocks per step
 /// into 16 independent sums. Exact.
 #[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
-fn l1_sparse<const N: usize>(s: &[u8], blocks: &[i8], nz: &[u16]) -> [i32; N] {
+fn l1_sparse_base<const N: usize>(s: &[u8], blocks: &[i8], nz: &[u16]) -> [i32; N] {
     use std::arch::aarch64::*;
     // One pass over the listed blocks: the block's 4 activations in every lane
     // and one `sdot` per 4 outputs (N / 4 vectors); blocks alternate between
@@ -1891,8 +2053,10 @@ fn l1_sparse<const N: usize>(s: &[u8], blocks: &[i8], nz: &[u16]) -> [i32; N] {
 /// load and one `vpdpbusd`, and only the lines of non-zero blocks are read
 /// (the dense kernel streams all 16 KB of the bucket's weights). 8 blocks per
 /// step into independent sums hide the latency. Exact.
-#[cfg(all(target_arch = "x86_64", target_feature = "avx512vnni", target_feature = "avx512vl"))]
-fn l1_sparse<const N: usize>(s: &[u8], blocks: &[i8], nz: &[u16]) -> [i32; N] {
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+fn l1_sparse_avx512<const N: usize>(s: &[u8], blocks: &[i8], nz: &[u16]) -> [i32; N] {
     use std::arch::x86_64::*;
     // One pass over the listed blocks: per block one broadcast and one 64-byte
     // load + `vpdpbusd` per 16 outputs; blocks alternate between sets (8 sets
@@ -1937,12 +2101,10 @@ fn l1_sparse<const N: usize>(s: &[u8], blocks: &[i8], nz: &[u16]) -> [i32; N] {
 /// L1 over the listed non-zero blocks only (x86, AVX2): per block
 /// `vpmaddubsw` + `vpmaddwd` for 8 outputs per register; 4 blocks per step
 /// into independent sums. Exact.
-#[cfg(all(
-    target_arch = "x86_64",
-    target_feature = "avx2",
-    not(all(target_feature = "avx512vnni", target_feature = "avx512vl"))
-))]
-fn l1_sparse<const N: usize>(s: &[u8], blocks: &[i8], nz: &[u16]) -> [i32; N] {
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2")]
+fn l1_sparse_avx2<const N: usize>(s: &[u8], blocks: &[i8], nz: &[u16]) -> [i32; N] {
     use std::arch::x86_64::*;
     // One pass over the listed blocks: `vpmaddubsw` + `vpmaddwd`, 8 outputs
     // per register (N / 8); blocks alternate between sets (4 at N = 16, 2 at N = 32).
@@ -1985,7 +2147,7 @@ fn l1_sparse<const N: usize>(s: &[u8], blocks: &[i8], nz: &[u16]) -> [i32; N] {
     z
 }
 
-#[cfg(not(any(all(target_arch = "aarch64", target_feature = "dotprod"), all(target_arch = "x86_64", target_feature = "avx2"))))]
+#[cfg(not(all(target_arch = "aarch64", target_feature = "dotprod")))]
 fn l1_sparse16(s: &[u8], blocks: &[i8], nz: &[u16], stride: usize, off: usize) -> [i32; 16] {
     let mut z = [0i32; 16];
     for &q in nz {
@@ -2010,7 +2172,7 @@ fn l1_fused_neon<const H: usize, const X: bool>(acc: &Accumulator, xa: *const XA
     use std::arch::aarch64::*;
     let half = H / 2;
     let mut z = [0i32; 16];
-    assert!(blocks.len() >= H * 16 && half % 16 == 0);
+    assert!(blocks.len() >= H * 16 && half.is_multiple_of(16));
     // SAFETY: NEON and dotprod are enabled; each perspective's row holds H
     // i16 (16-element reads at g·16 and half + g·16 stay below H) and
     // `blocks` holds H · L1 bytes (256-byte reads at (k·half + 16g) · L1).
@@ -2070,9 +2232,10 @@ fn l1_fused_neon<const H: usize, const X: bool>(acc: &Accumulator, xa: *const XA
 /// AVX-512: the same operations on 64 products per step. (Left to itself
 /// the compiler turned the AVX2 version into 512-bit `vpmovwb` stores, slow
 /// on Intel: 97 ns for H = 1024 on the laptop's Tiger Lake.)
-#[cfg(all(target_arch = "x86_64", target_feature = "avx512bw"))]
-#[inline(always)]
-fn pairwise<const H: usize, const X: bool>(acc: &Accumulator, xa: *const XAcc, stm: usize, s: &mut [u8; H]) {
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+fn pairwise_avx512<const H: usize, const X: bool>(acc: &Accumulator, xa: *const XAcc, stm: usize, s: &mut [u8; H]) {
     use std::arch::x86_64::*;
     let half = H / 2;
     assert!(half.is_multiple_of(64));
@@ -2105,12 +2268,13 @@ fn pairwise<const H: usize, const X: bool>(acc: &Accumulator, xa: *const XAcc, s
     }
 }
 
-#[cfg(all(target_arch = "x86_64", target_feature = "avx2", not(target_feature = "avx512bw")))]
-#[inline(always)]
-fn pairwise<const H: usize, const X: bool>(acc: &Accumulator, xa: *const XAcc, stm: usize, s: &mut [u8; H]) {
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2")]
+fn pairwise_avx2<const H: usize, const X: bool>(acc: &Accumulator, xa: *const XAcc, stm: usize, s: &mut [u8; H]) {
     use std::arch::x86_64::*;
     let half = H / 2;
-    assert!(half % 32 == 0);
+    assert!(half.is_multiple_of(32));
     // SAFETY: AVX2 is enabled; reads stay inside each H-long row (g·32 + 16
     // + 16 <= half, and half + the same), writes inside `s` (k·half + g·32 + 32 <= H).
     unsafe {
@@ -2139,9 +2303,8 @@ fn pairwise<const H: usize, const X: bool>(acc: &Accumulator, xa: *const XAcc, s
 
 /// The pairwise products of both perspectives (side to move first), rounded,
 /// in 16-bit lanes: 255 · 255 + 256 < 65536, so the unsigned sum is exact.
-#[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
 #[inline(always)]
-fn pairwise<const H: usize, const X: bool>(acc: &Accumulator, xa: *const XAcc, stm: usize, s: &mut [u8; H]) {
+fn pairwise_base<const H: usize, const X: bool>(acc: &Accumulator, xa: *const XAcc, stm: usize, s: &mut [u8; H]) {
     let half = H / 2;
     for (k, persp) in [stm, stm ^ 1].into_iter().enumerate() {
         let v = arr::<H>(&acc.v[persp]);
@@ -2162,7 +2325,7 @@ fn pairwise<const H: usize, const X: bool>(acc: &Accumulator, xa: *const XAcc, s
 /// fused multiply-add; the output summed as a tree).
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
-fn layered_tail<const N: usize>(l: &Layers, z: &[i32; N], b: usize) -> i32 {
+fn layered_tail_base<const N: usize>(l: &Layers, z: &[i32; N], b: usize) -> i32 {
     use std::arch::aarch64::*;
     let l1b: &[f32; N] = l.l1_b[b * N..(b + 1) * N].try_into().unwrap();
     let l1s: &[f32; N] = l.l1_s[b * N..(b + 1) * N].try_into().unwrap();
@@ -2208,9 +2371,10 @@ fn layered_tail<const N: usize>(l: &Layers, z: &[i32; N], b: usize) -> i32 {
 /// L1's activation, L2 and the output in AVX registers: the same operations in
 /// the same order as the portable version below (multiply, then add: no fused
 /// multiply-add; the output summed as a tree).
-#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
-#[inline(always)]
-fn layered_tail<const N: usize>(l: &Layers, z: &[i32; N], b: usize) -> i32 {
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2")]
+fn layered_tail_avx2<const N: usize>(l: &Layers, z: &[i32; N], b: usize) -> i32 {
     use std::arch::x86_64::*;
     let l1b: &[f32; N] = l.l1_b[b * N..(b + 1) * N].try_into().unwrap();
     let l1s: &[f32; N] = l.l1_s[b * N..(b + 1) * N].try_into().unwrap();
@@ -2254,9 +2418,9 @@ fn layered_tail<const N: usize>(l: &Layers, z: &[i32; N], b: usize) -> i32 {
 }
 
 /// L1's activation, L2 and the output.
-#[cfg(not(any(target_arch = "aarch64", all(target_arch = "x86_64", target_feature = "avx2"))))]
+#[cfg(not(target_arch = "aarch64"))]
 #[inline(always)]
-fn layered_tail<const N: usize>(l: &Layers, z: &[i32; N], b: usize) -> i32 {
+fn layered_tail_base<const N: usize>(l: &Layers, z: &[i32; N], b: usize) -> i32 {
     let mut h1 = [0f32; N];
     for (j, h) in h1.iter_mut().enumerate() {
         let c = (z[j] as f32 * l.l1_s[b * N + j] + l.l1_b[b * N + j]).clamp(0.0, 1.0);
@@ -2431,7 +2595,7 @@ fn evalbench_sparsity<const H: usize>(items: &[(Position, Box<Accumulator>)]) {
     let mut all = Vec::new();
     for (pos, acc) in all_items {
         let mut s = [0u8; H];
-        pairwise::<H, false>(acc, std::ptr::null(), pos.stm, &mut s);
+        run_isa!(V => pairwise::<V, H, false>(acc, std::ptr::null(), pos.stm, &mut s));
         for p in 0..H / 2 {
             freq[p] += (s[p] != 0) as usize + (s[H / 2 + p] != 0) as usize;
         }
@@ -2475,7 +2639,7 @@ fn evalbench_stages<const H: usize, const N: usize>(
     let mut ss = vec![[0u8; H]; n];
     let pw = time(&mut || {
         for ((pos, acc), s) in items.iter().zip(ss.iter_mut()) {
-            pairwise::<H, false>(black_box(acc), std::ptr::null(), pos.stm, s);
+            run_isa!(V => pairwise::<V, H, false>(black_box(acc), std::ptr::null(), pos.stm, s));
             black_box(&*s);
         }
     });
@@ -2483,16 +2647,16 @@ fn evalbench_stages<const H: usize, const N: usize>(
     let mut zs = vec![[0i32; N]; n];
     let l1t = time(&mut || {
         for ((s, &b), z) in ss.iter().zip(&bs).zip(zs.iter_mut()) {
-            *z = l1_sums::<N>(black_box(&s[..]), &l.l1_blocks[b * H * N..(b + 1) * H * N], H);
+            *z = run_isa!(V => l1_sums::<V, N>(black_box(&s[..]), &l.l1_blocks[b * H * N..(b + 1) * H * N], H));
             black_box(&*z);
         }
     });
     let tail = time(&mut || {
         for (z, &b) in zs.iter().zip(&bs) {
             black_box(match &l.int {
-                Some(ints) => layered_tail_int::<N>(ints, black_box(z), b),
+                Some(ints) => run_isa!(V => layered_tail_int::<V, N>(ints, black_box(z), b)),
                 None if l.dual => layered_tail_dual::<N>(l, black_box(z), b),
-                None => layered_tail::<N>(l, black_box(z), b),
+                None => run_isa!(V => layered_tail::<V, N>(l, black_box(z), b)),
             });
         }
     });
@@ -2514,6 +2678,28 @@ mod tests {
     use crate::movegen::{MoveList, generate_all};
 
     /// Four king buckets on the mirrored half: a1-b1, c1-d1, rank 2, ranks 3-8.
+    /// Runs `$e` for every instruction set this processor has kernels for.
+    macro_rules! each_isa {
+        ($v:ident => $e:expr) => {{
+            #[allow(unused_unsafe)]
+            // SAFETY: each set only where the processor has it.
+            unsafe {
+                {
+                    const $v: u8 = isa::BASE;
+                    $e;
+                }
+                if isa::layers() >= isa::AVX2 {
+                    const $v: u8 = isa::AVX2;
+                    $e;
+                }
+                if isa::layers() == isa::AVX512 {
+                    const $v: u8 = isa::AVX512;
+                    $e;
+                }
+            }
+        }};
+    }
+
     fn test_layout() -> [u8; 64] {
         let mut l = [3u8; 64];
         for sq in 0..64 {
@@ -2702,6 +2888,93 @@ mod tests {
         }
     }
 
+    /// Every kernel gives the same numbers in every instruction set: weight
+    /// rows, pairwise products, the list of non-zero blocks, and whole
+    /// evaluations (their float layers to the bit).
+    #[test]
+    fn every_instruction_set_agrees() {
+        crate::attacks::init();
+        let mut rng = 0xD1B54A32D192ED03u64;
+        let mut next = move || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        fn check<const H: usize>(next: &mut dyn FnMut() -> u64) {
+            const ROWS: usize = 40;
+            let w8: Vec<i8> = (0..ROWS * H).map(|_| next() as i8).collect();
+            let w16: Vec<i16> = (0..ROWS * H).map(|_| next() as i16).collect();
+            for (na, ns, pa, ps) in [(0, 0, 1, 1), (3, 5, 1, 2), (9, 7, 2, 2), (1, 0, 0, 0)] {
+                let mut list = |n: usize| (0..n).map(|_| (next() % ROWS as u64) as u16).collect::<Vec<u16>>();
+                let (add, sub, padd, psub) = (list(na), list(ns), list(pa), list(ps));
+                let src: Vec<i16> = (0..H).map(|_| next() as i16).collect();
+                let (p16, g) = (Rows16 { w: &w16, add: &padd, sub: &psub }, [RowGroup { w: &w8, add: &add, sub: &sub }]);
+                let want: Vec<i16> = (0..H)
+                    .map(|i| {
+                        let at = |r: &u16| *r as usize * H + i;
+                        let sum = add.iter().map(|r| w8[at(r)] as i32).sum::<i32>() - sub.iter().map(|r| w8[at(r)] as i32).sum::<i32>()
+                            + padd.iter().map(|r| w16[at(r)] as i32).sum::<i32>()
+                            - psub.iter().map(|r| w16[at(r)] as i32).sum::<i32>();
+                        (src[i] as i32 + sum) as i16
+                    })
+                    .collect();
+                each_isa!(V => {
+                    let mut dst = vec![0i16; H];
+                    kernel!(
+                        V,
+                        x_rows_avx512::<H>(p16, &g, src.as_ptr(), dst.as_mut_ptr()),
+                        x_rows_avx2::<H>(p16, &g, src.as_ptr(), dst.as_mut_ptr()),
+                        x_rows_base::<H>(p16, &g, src.as_ptr(), dst.as_mut_ptr())
+                    );
+                    assert!(dst == want, "{H} lanes, {na} + {ns} rows, set {V}");
+                });
+            }
+            for round in 0..20 {
+                // Around and past both ends of the clipping range.
+                let mut acc = Box::new(Accumulator::default());
+                for v in acc.v.iter_mut().flat_map(|v| v.iter_mut()) {
+                    *v = (next() % 900) as i16 - 450;
+                }
+                let stm = round & 1;
+                let mut want = [0u8; H];
+                pairwise_base::<H, false>(&acc, std::ptr::null(), stm, &mut want);
+                assert!(want.iter().any(|&x| x > 0) && want.contains(&0));
+                let blocks: Vec<u16> = (0..H / 4).filter(|&q| want[4 * q..4 * q + 4] != [0; 4]).map(|q| q as u16).collect();
+                each_isa!(V => {
+                    let (mut s, mut nz) = ([0u8; H], [0u16; NZ_LEN]);
+                    pairwise::<V, H, false>(&acc, std::ptr::null(), stm, &mut s);
+                    assert!(s == want, "pairwise, {H} lanes, set {V}");
+                    let n = find_nnz::<V>(&s, &mut nz);
+                    assert_eq!(nz[..n], blocks, "non-zero blocks, {H} lanes, set {V}");
+                });
+            }
+        }
+        check::<256>(&mut next);
+        check::<512>(&mut next);
+        check::<768>(&mut next);
+        check::<1024>(&mut next);
+        fn tail<const N: usize>(next: &mut dyn FnMut() -> u64) {
+            let mut f = |n: usize, size: f32| (0..n).map(|_| ((next() % 2001) as f32 / 1000.0 - 1.0) * size).collect::<Vec<f32>>();
+            let (l1_b, l1_s, l2_wt, l2_b) = (f(N, 0.5), f(N, 1e-3), f(N * L2, 1.0), f(L2, 0.5));
+            let (l3_w, l3_b) = (f(L2, 2.0), f(1, 0.2));
+            let l = Layers {
+                l1: N, dual: false, l3_pad: vec![], int: None, l1_w: vec![], l1_blocks: vec![].into(), l1_b, l1_s,
+                l2_w: vec![], l2_wt, l2_b, l3_w, l3_b, direct: vec![], sparse: false,
+            };
+            let mut seen = std::collections::HashSet::new();
+            for _ in 0..500 {
+                let z: [i32; N] = std::array::from_fn(|_| (next() % 4000) as i32 - 2000);
+                let want = layered_tail_base::<N>(&l, &z, 0);
+                seen.insert(want);
+                each_isa!(V => assert_eq!(layered_tail::<V, N>(&l, &z, 0), want, "{N} outputs, set {V}"));
+            }
+            assert!(seen.len() > 50, "only {} different scores", seen.len());
+        }
+        tail::<16>(&mut next);
+        tail::<32>(&mut next);
+    }
+
     #[test]
     fn sparse_l1_matches_dense() {
         // Random activations (0..127) with whole blocks zeroed, random weights.
@@ -2723,7 +2996,7 @@ mod tests {
                     }
                 }
                 let mut nz = [0u16; NZ_LEN];
-                let n = find_nnz(&s, &mut nz);
+                let n = run_isa!(V => find_nnz::<V>(&s, &mut nz));
                 let expect_n = (0..h / 4).filter(|&q| s[4 * q..4 * q + 4] != [0; 4]).count();
                 assert_eq!(n, expect_n, "h {h} density {density}");
                 fn check<const N: usize>(s: &[u8], h: usize, nz: &[u16], next: &mut dyn FnMut() -> u64, what: &str) {
@@ -2736,8 +3009,10 @@ mod tests {
                             }
                         }
                     }
-                    assert_eq!(l1_sparse::<N>(s, &blocks, nz), want, "sparse, {N} outputs, {what}");
-                    assert_eq!(l1_sums::<N>(s, &blocks, h), want, "dense, {N} outputs, {what}");
+                    each_isa!(V => {
+                        assert_eq!(l1_sparse::<V, N>(s, &blocks, nz), want, "sparse, {N} outputs, {what}, set {V}");
+                        assert_eq!(l1_sums::<V, N>(s, &blocks, h), want, "dense, {N} outputs, {what}, set {V}");
+                    });
                 }
                 let what = format!("h {h} density {density}");
                 check::<16>(&s, h, &nz[..n], &mut next, &what);
@@ -2792,7 +3067,7 @@ mod tests {
                     act.extend(copies(&z2));
                     let out = b3[b] + act.iter().zip(&w3[b * l3_in..]).map(|(a, w)| a * w).sum::<i64>() + 16 * x[N - 1];
                     let want = (out * SCALE as i64 / (128 * 1024)) as i32;
-                    assert_eq!(layered_tail_int::<N>(&heads, &z, b), want, "L1 {N}, round {round}, bucket {b}");
+                    each_isa!(V => assert_eq!(layered_tail_int::<V, N>(&heads, &z, b), want, "L1 {N}, round {round}, bucket {b}, set {V}"));
                 }
             }
             assert!(full > 1000, "only {full} fully active inputs: the test misses its case");

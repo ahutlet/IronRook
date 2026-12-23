@@ -166,7 +166,11 @@ with flag bits saying which. The two kinds take different accumulator paths:
   (`combined_update`). `--features verify-acc` checks all of this.
 
 Hot loops have AVX-512, AVX2 and NEON (aarch64) versions; nets of hidden
-size 256 / 512 / 768 / 1024 each get their own monomorphised code.
+size 256 / 512 / 768 / 1024 each get their own monomorphised code. Every x86
+build carries all the x86 versions of the net's code and picks the
+processor's best when it runs (`isa` in src/nnue.rs), so a new kernel needs
+its `#[target_feature]`, its line in the `kernel!` dispatcher and a place in
+the test `every_instruction_set_agrees`.
 
 **Data.** Self-play (src/datagen.rs) writes compact game files (`.games`: a
 start position, then a move and a score per ply); `unpack` / `unpackall`

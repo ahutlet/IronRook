@@ -2,7 +2,7 @@
 name = "ironrook"
 version = "1.2.4"
 edition = "2024"
-rust-version = "1.97"
+rust-version = "1.98"
 description = "IronRook: an alpha-beta chess engine aimed at full strength"
 license = "AGPL-3.0-or-later"
 publish = false
