@@ -502,7 +502,8 @@ params! {
     // V2TtTrust: how often the hash move turned out best lately (kept per
     // search thread) lowers the double and triple extension margins by up to
     // this much, or raises them when hash moves have been failing.
-    V2TtTrust = "V2TtTrust", 0, 0, 1000;
+    // +12.1 [+5.7, +18.5] at 10+0.1 (2026-12-23).
+    V2TtTrust = "V2TtTrust", 100, 0, 1000;
     // V2PcEvalDiv: ProbCut searches a ply less for every this much the static
     // evaluation is above beta (at most three; 0: the same depth always).
     V2PcEvalDiv = "V2ProbCutEvalDiv", 0, 0, 1000;

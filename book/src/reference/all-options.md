@@ -147,7 +147,7 @@ The values of the second search, `SearchV2` (off by default). They mirror the gr
 | `V2EvalHist` | 0 | 0 to 256 |
 | `V2EvalHistBase` | 200 | 0 to 1000 |
 | `V2EvalHistMax` | 1000 | 0 to 4000 |
-| `V2TtTrust` | 0 | 0 to 1000 |
+| `V2TtTrust` | 100 | 0 to 1000 |
 | `V2ProbCutEvalDiv` | 0 | 0 to 1000 |
 | `V2IirPrior` | 0 | 0 to 8 |
 
