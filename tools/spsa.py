@@ -25,6 +25,13 @@ Evidence it is worth it: with a better evaluation the switches lose far less
 (RfpSf -117 on BG1-1024s, -81 on TG1-60, about -31 on a Leela-trained net;
 NmpSf -40 -> about -11), so the rest is co-tuning.
     SPSA_SET=sf SPSA_STATE=logs/spsa-sf-state.json python3 tools/spsa.py <engine> <net> 1200 16 8
+
+A short tune needs few values and big steps: a value's largest possible move is
+about iterations x r_end x games won minus lost per iteration, in units of its
+perturbation. The SearchV2 tune of 2026-12-10 (110 values, 28,800 games,
+r_end 0.002) left nearly every value where it started. SPSA_ONLY="Name,..."
+tunes only these, SPSA_R sets r_end (0.002), SPSA_LIMIT the time control or
+nodes (tc=5+0.05), SPSA_MATCH the match runner (./bin/ironrook-match).
 """
 
 import json
@@ -133,6 +140,16 @@ elif os.environ.get("SPSA_SET") == "v2":
     fix = dict(kv.split("=") for kv in os.environ.get("SPSA_FIX", "").split(",") if kv)
     PARAMS = {n: (d, lo, hi, max(0.75, (hi - lo) / 25), 0.002) for n, (d, lo, hi) in spec.items() if n.startswith("V2") and n not in fix}
     FIXED = ["SearchV2=1"] + [f"{n}={v}" for n, v in fix.items()]
+only = [n for n in os.environ.get("SPSA_ONLY", "").split(",") if n]
+if only:
+    unknown = [n for n in only if n not in PARAMS]
+    assert not unknown, f"SPSA_ONLY: not in this set: {unknown}"
+    PARAMS = {n: PARAMS[n] for n in only}
+if os.environ.get("SPSA_R"):
+    PARAMS = {n: (*p[:4], float(os.environ["SPSA_R"])) for n, p in PARAMS.items()}
+LIMIT = os.environ.get("SPSA_LIMIT", "tc=5+0.05")
+MATCH = os.environ.get("SPSA_MATCH", "./bin/ironrook-match")
+print(f"{len(PARAMS)} values, {ITERS} iterations of {GAMES} games at {LIMIT}, r_end {next(iter(PARAMS.values()))[4]}", flush=True)
 A_FRAC, ALPHA, GAMMA = 0.1, 0.602, 0.101
 
 state = {"k": 0, "theta": {n: float(p[0]) for n, p in PARAMS.items()}}
@@ -155,8 +172,8 @@ while state["k"] < ITERS and not os.path.exists(STOP):
         u = rng.random()
         plus[name] = int(math.floor(min(hi, max(lo, t + c_k * signs[name])) + u))
         minus[name] = int(math.floor(min(hi, max(lo, t - c_k * signs[name])) + u))
-    args = ["./bin/ironrook-match", f"a={ENGINE}", f"b={ENGINE}", f"a.EvalFile={NET}", f"b.EvalFile={NET}",
-            "name_a=plus", "name_b=minus", "book=books/natural8.epd", "tc=5+0.05",
+    args = [MATCH, f"a={ENGINE}", f"b={ENGINE}", f"a.EvalFile={NET}", f"b.EvalFile={NET}",
+            "name_a=plus", "name_b=minus", "book=books/natural8.epd", LIMIT,
             f"games={GAMES}", f"concurrency={CONC}", f"seed={k + 1}"]
     args += [f"a.{n}={v}" for n, v in plus.items()] + [f"b.{n}={v}" for n, v in minus.items()]
     args += [f"{side}.{o}" for o in FIXED for side in "ab"]
