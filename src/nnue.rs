@@ -580,7 +580,7 @@ const HEADER: usize = 16;
 const HEADER_V3: usize = HEADER + 8 + 64;
 const HEADER_V4: usize = HEADER_V3 + 8;
 /// Version 5 adds a flags word (bit 0: 8-bit feature weights) and a reserved word.
-const HEADER_V5: usize = HEADER_V4 + 8;
+pub(crate) const HEADER_V5: usize = HEADER_V4 + 8;
 const V5_FT8: u32 = 1;
 const V5_THREATS: u32 = 2;
 const V5_PAIRS: u32 = 4;

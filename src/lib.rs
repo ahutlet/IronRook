@@ -17,6 +17,7 @@ pub mod san;
 pub mod search;
 pub mod tb;
 pub mod mem;
+pub mod netcheck;
 pub mod threats;
 pub mod tt;
 pub mod types;

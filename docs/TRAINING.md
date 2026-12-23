@@ -121,13 +121,21 @@ one is `ls runs/N1 | sort -t- -k3 -n | tail -1`.
 python3 train/from_bullet.py runs/N1/N1-150 nets/N1.nnue --raw logs/bullet-N1.log           # plain
 python3 train/from_bullet.py runs/T1/T1-150 nets/T1.nnue --x threats,pairs,hm               # threat net
 ironrook checknet nets/N1.nnue nets/N1.nnue.check            # plain: engine == trainer, bit-exact
-ironrook xcheck runs/T1/T1-150 nets/T1.nnue data/g1/val.bin  # threat net: engine vs float weights
+ironrook calibrate runs/T1/T1-150 nets/T1.nnue sample.bin nets/T1c.nnue  # threat net: take the steady part of the rounding error off
+ironrook xcheck runs/T1/T1-150 nets/T1c.nnue data/g1/val.bin  # threat net: engine vs float weights
 ```
 
 The exporter quantises the float weights into the engine's format (version 4:
 layered; version 5: 8-bit weights and extra inputs) and, for plain nets,
 compares bullet's own outputs with its integer evaluation. `checknet` then
 replays the same positions through the engine and must find 0 mismatches.
+Exporting rounds the first layer's weights to 8 bits, which pushes its sums a
+little high or low in every position. `calibrate` measures that on training
+positions (a few million records of the shuffled file are plenty) and takes it
+off the layer's biases. It matters more the longer a net trains: on a 1024-wide
+net after 400 superbatches the engine's scores were 12.4 cp from the trainer's
+in positions within 300 cp, and 5.8 cp after it.
+
 For threat nets, `xcheck` compares the engine's evaluation with the float
 net over validation records, and a build with `--features verify-acc`
 checks every incrementally updated accumulator against a full rebuild during

@@ -23,7 +23,7 @@ cargo build --release --features verify-acc  # checks every lazy threat-net accu
 ```
 
 Subcommands of the `ironrook` binary (src/main.rs): `bench`, `datagen`,
-`unpack`, `unpackall`, `datastats`, `checknet`, `xcheck`, `evalbench`,
+`unpack`, `unpackall`, `datastats`, `checknet`, `calibrate`, `xcheck`, `evalbench`,
 `genbook`, `makebook`, `tbprobe`; anything else starts UCI.
 
 Matches and SPRTs (src/bin/ironrook-match.rs; options per side as `a.<UciOption>=v`):
@@ -41,6 +41,7 @@ cd bullet && cargo run --release --features metal --bin threats -- data=... hidd
 # fine-tune: resume=<checkpoint dir> lr=... final_lr=...; 8-bit piece-square rows: ft8=1
 python3 train/from_bullet.py <checkpoint dir> nets/X.nnue [--x threats,pairs,hm] [--ft8] --raw <bullet log>
 ironrook checknet nets/X.nnue nets/X.nnue.check            # plain nets: engine == trainer, exactly
+ironrook calibrate <checkpoint dir> nets/X.nnue <train records> nets/Xc.nnue   # threat nets: correct the steady rounding error
 ironrook xcheck <checkpoint dir> nets/X.nnue <val records> # threat nets: engine vs float checkpoint
 ```
 
