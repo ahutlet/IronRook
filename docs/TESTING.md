@@ -51,7 +51,8 @@ gh run list --workflow sprt.yml       # the newest run's page has the result so 
 to 8 machines (4 games at once on each, every pair with an opening of its own),
 adds the results up and starts the next batch itself until the SPRT decides. Nets
 come from the `nets` release. The machines differ in speed from run to run;
-both sides always share one. The same split works by hand: `first=` and `minutes=`
+both sides always share one. Tests wait in line; `-f line=2` plays one on the
+tunes' machines (`spsa.yml`) when no tune needs them. The same split works by hand: `first=` and `minutes=`
 for each part, `ironrook-match sum=<folder>` for the total.
 
 ## Tuning

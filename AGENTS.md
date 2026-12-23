@@ -105,7 +105,8 @@ with `ls runs/X | sort -t- -k3 -n | tail -1`.
 - SPRTs and SPSA tunes run on GitHub's runners too (`sprt.yml`, `spsa.yml`,
   started with `gh workflow run`; see docs/TESTING.md): one SPRT batch and one
   tuning round at a time, 8 machines each (the account has 20; builds and
-  checks need the rest). They are for testing the engine: no datagen or
+  checks need the rest); without a tune, `-f line=2` gives a second SPRT its
+  machines. They are for testing the engine: no datagen or
   training there. Everything in them is public, the net included.
 
 ## Documentation

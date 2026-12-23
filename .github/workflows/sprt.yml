@@ -8,9 +8,10 @@ name: SPRT
 #
 # Every machine plays its own openings of the book, both ways round. After a
 # batch the results are added up; without a decision this workflow starts its
-# next batch itself. One batch at a time in the whole repository (tests wait in
-# line), on at most 8 machines (tunes have 8 of their own, spsa.yml), and no
-# self-play data generation: these machines are for testing the engine (see
+# next batch itself. One batch at a time in each of two lines (tests wait), on at
+# most 8 machines: line=1, and line=2, which shares the machines of the tunes
+# (spsa.yml: a batch there waits for a running round, and the other way round).
+# No self-play data generation: these machines are for testing the engine (see
 # AGENTS.md).
 
 run-name: "SPRT ${{ inputs.title }}: batch ${{ inputs.batch }}"
@@ -30,6 +31,7 @@ on:
       machines: { description: "Machines at once (at most 8)", default: "8" }
       minutes: { description: "Minutes of games per batch", default: "20" }
       batches: { description: "Give up after this many batches", default: "10" }
+      line: { description: "1, or 2: the tunes' machines, when no tune needs them", default: "1" }
       batch: { description: "Leave at 1 (set by the workflow itself)", default: "1" }
       from_run: { description: "Leave empty (the run whose games these are added to)", default: "" }
 
@@ -38,7 +40,7 @@ permissions:
   actions: write # to start the next batch
 
 concurrency:
-  group: sprt
+  group: ${{ inputs.line == '2' && 'spsa' || 'sprt' }}
   queue: max
 
 defaults:
