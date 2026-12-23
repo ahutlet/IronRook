@@ -32,6 +32,12 @@ perturbation. The SearchV2 tune of 2026-12-10 (110 values, 28,800 games,
 r_end 0.002) left nearly every value where it started. SPSA_ONLY="Name,..."
 tunes only these, SPSA_R sets r_end (0.002), SPSA_LIMIT the time control or
 nodes (tc=5+0.05), SPSA_MATCH the match runner (./bin/ironrook-match).
+
+Several machines on one tune (.github/workflows/spsa.yml), in rounds: each
+starts from the same state with SPSA_SHARD=i/n and does its own SPSA_STEPS of
+the iterations; then
+    python3 tools/spsa.py merge <new state> <each machine's state>...
+applies all their steps to the values they started from.
 """
 
 import json
@@ -41,6 +47,17 @@ import random
 import re
 import subprocess
 import sys
+
+if sys.argv[1] == "merge":
+    parts = [json.load(open(f)) for f in sys.argv[3:]]
+    start = parts[0]["start"]
+    assert all(p["start"] == start and p["k"] == parts[0]["k"] for p in parts), "these did not start from the same state"
+    assert any(p["done"] for p in parts), "no machine finished an iteration"
+    theta = {n: min(hi, max(lo, start[n] + sum(p["theta"][n] - start[n] for p in parts))) for n, (lo, hi) in parts[0]["range"].items()}
+    k = parts[0]["k"] + sum(p["done"] for p in parts)
+    json.dump({"k": k, "theta": theta}, open(sys.argv[2], "w"), indent=1)
+    print(f"iteration {k}, {len(parts)} machines: " + ", ".join(f"{n} {v:.1f}" for n, v in theta.items()))
+    sys.exit()
 
 ENGINE, NET = sys.argv[1], sys.argv[2]
 ITERS = int(sys.argv[3]) if len(sys.argv) > 3 else 2000
@@ -158,10 +175,17 @@ if os.path.exists(STATE):
     for n, p in PARAMS.items():  # parameters added since the state was saved
         state["theta"].setdefault(n, float(p[0]))
 A = A_FRAC * ITERS
-rng = random.Random(state["k"] * 7919 + 1)
+# One of several machines: iterations k0 + shard, k0 + shard + shards, ...
+shard, shards = map(int, os.environ.get("SPSA_SHARD", "0/1").split("/"))
+split = shards > 1 or "SPSA_STEPS" in os.environ
+k0, todo = state["k"], int(os.environ.get("SPSA_STEPS", ITERS))
+if split:
+    state |= {"start": dict(state["theta"]), "range": {n: p[1:3] for n, p in PARAMS.items()}, "done": 0}
+rng = random.Random((k0 + shard) * 7919 + 1)
 
-while state["k"] < ITERS and not os.path.exists(STOP):
-    k = state["k"]
+for k in range(k0 + shard, min(ITERS, k0 + shards * todo), shards):
+    if os.path.exists(STOP):
+        break
     plus, minus, signs = {}, {}, {}
     for name, (start, lo, hi, c_end, r_end) in PARAMS.items():
         c_k = c_end * (ITERS ** GAMMA) / ((k + 1) ** GAMMA)
@@ -190,10 +214,13 @@ while state["k"] < ITERS and not os.path.exists(STOP):
         a_k = a_end * (A + ITERS) ** ALPHA / (A + k + 1) ** ALPHA
         r_k = a_k / c_k ** 2
         state["theta"][name] = min(hi, max(lo, state["theta"][name] + r_k * c_k * result * signs[name]))
-    state["k"] = k + 1
+    if split:
+        state["done"] += 1
+    else:
+        state["k"] = k + 1
     json.dump(state, open(STATE + ".tmp", "w"), indent=1)
     os.replace(STATE + ".tmp", STATE)
-    if state["k"] % 10 == 0 or state["k"] == 1:
+    if split or state["k"] % 10 == 0 or state["k"] == 1:
         shown = ", ".join(f"{n} {v:.1f}" for n, v in state["theta"].items())
-        print(f"iter {state['k']}: +{w} ={d} -{l} | {shown}", flush=True)
-print("stopped at iteration", state["k"])
+        print(f"iter {k + 1}: +{w} ={d} -{l} | {shown}", flush=True)
+print(f"did {state['done']} iterations" if split else f"stopped at iteration {state['k']}")

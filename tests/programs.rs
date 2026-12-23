@@ -129,6 +129,35 @@ fn opening_lists_are_playable() {
 }
 
 #[test]
+fn a_match_split_in_parts_adds_up_to_the_whole() {
+    let d = Dir::new("match");
+    let (book, engine) = (d.file("book.epd"), env!("CARGO_BIN_EXE_ironrook"));
+    run(&["genbook", &format!("out={book}"), "count=12", "nodes=500", "seed=9"]);
+    let play = |args: &[&str]| -> String {
+        let out = Command::new(env!("CARGO_BIN_EXE_ironrook-match")).args(args).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let (a, b, book) = (format!("a={engine}"), format!("b={engine}"), format!("book={book}"));
+    // Not the same engine twice: one side sees less, so games are won and lost.
+    let part = |first: &str, games: &str| play(&[&a, &b, &book, "nodes=600", "b.LmpBase=0", "seed=5", first, games]);
+    let line = |text: &str, key: &str| text.lines().find(|l| l.starts_with(key)).unwrap().to_string();
+    std::fs::write(d.file("1.log"), part("first=0", "games=8")).unwrap();
+    std::fs::write(d.file("2.log"), part("first=4", "games=16")).unwrap();
+    std::fs::write(d.file("broken.log"), "engine start failed").unwrap();
+    let (whole, sum) = (part("first=0", "games=24"), play(&[&format!("sum={}", d.file("")), "sprt=0,5"]));
+    assert!(sum.starts_with("2 matches"), "{sum}");
+    assert_eq!(line(&sum, "final").split("  LLR").next(), Some(&*line(&whole, "final")));
+    let endings = |t: &str| {
+        let mut v: Vec<String> = line(t, "endings: ")[9..].split(", ").map(String::from).collect();
+        v.sort_unstable();
+        v
+    };
+    assert_eq!(endings(&sum), endings(&whole));
+    assert!(line(&sum, "SPRT").contains("inconclusive"));
+}
+
+#[test]
 fn a_move_book_gives_legal_moves_by_weight() {
     let d = Dir::new("makebook");
     let file = d.file("book.txt");

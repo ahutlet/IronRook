@@ -1,0 +1,200 @@
+name: SPRT
+
+# Tests a change by games: version A against version B, on several of GitHub's
+# machines at once, in batches until the SPRT decides.
+#
+#   gh workflow run sprt.yml -f title="futility margin" -f a=my-branch -f b=main
+#   gh workflow run sprt.yml -f title="SearchV2" -f a_options="SearchV2=1"
+#
+# Every machine plays its own openings of the book, both ways round. After a
+# batch the results are added up; without a decision this workflow starts its
+# next batch itself. One batch at a time in the whole repository (tests wait in
+# line), at most 10 machines, and no self-play data generation: these machines
+# are for testing the engine (see AGENTS.md).
+
+run-name: "SPRT ${{ inputs.title }}: batch ${{ inputs.batch }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      title: { description: "What is tested", required: true }
+      a: { description: "Version A, the new one (branch, tag or commit)", default: "main" }
+      b: { description: "Version B, the old one", default: "main" }
+      a_options: { description: "UCI options of A: Name=value ...", default: "" }
+      b_options: { description: "UCI options of B", default: "" }
+      a_net: { description: "Net of A (a file of the nets release)", default: "TF16-1024.nnue" }
+      b_net: { description: "Net of B", default: "TF16-1024.nnue" }
+      limit: { description: "tc=10+0.1 or nodes=8000; more match options may follow (lag=100)", default: "tc=10+0.1" }
+      bounds: { description: "SPRT bounds in Elo", default: "0,5" }
+      machines: { description: "Machines at once (at most 10)", default: "10" }
+      minutes: { description: "Minutes of games per batch", default: "20" }
+      batches: { description: "Give up after this many batches", default: "10" }
+      batch: { description: "Leave at 1 (set by the workflow itself)", default: "1" }
+      from_run: { description: "Leave empty (the run whose games these are added to)", default: "" }
+
+permissions:
+  contents: read
+  actions: write # to start the next batch
+
+concurrency:
+  group: games
+  queue: max
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+  GH_TOKEN: ${{ github.token }}
+  GH_REPO: ${{ github.repository }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      machines: ${{ steps.plan.outputs.machines }}
+      pairs: ${{ steps.plan.outputs.pairs }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - id: plan
+        env:
+          MACHINES: ${{ inputs.machines }}
+          BATCHES: ${{ inputs.batches }}
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, os
+          n, batches = int(os.environ["MACHINES"]), int(os.environ["BATCHES"])
+          assert 1 <= n <= 10 and batches >= 1, "1 to 10 machines, at least one batch"
+          openings = sum(1 for _ in open("books/natural8.epd"))
+          print("machines=" + json.dumps(list(range(n))))
+          # Every pair of the whole test has an opening of its own.
+          print(f"pairs={openings // (n * batches)}")
+          PY
+      - name: Build both versions and the match runner
+        env:
+          A: ${{ inputs.a }}
+          B: ${{ inputs.b }}
+          A_NET: ${{ inputs.a_net }}
+          B_NET: ${{ inputs.b_net }}
+          # Every machine can run it; both sides are built the same way.
+          RUSTFLAGS: -C target-cpu=x86-64-v3
+        run: |
+          mkdir out
+          cargo build --release --bin ironrook-match
+          cp target/release/ironrook-match books/natural8.epd out/
+          commit() { git rev-parse --verify --quiet "origin/$1^{commit}" || git rev-parse --verify "$1^{commit}"; }
+          for side in a b; do
+            ref=$A net=$A_NET; [ $side = b ] && ref=$B net=$B_NET
+            sha=$(commit "$ref")
+            if [ ! -f "$sha.engine" ]; then
+              git worktree add --detach "wt-$side" "$sha"
+              cargo build --release --bin ironrook --manifest-path "wt-$side/Cargo.toml" --target-dir target
+              cp target/release/ironrook "$sha.engine"
+            fi
+            cp "$sha.engine" "out/$side"
+            gh release download nets -p "$net" -O "out/$side.nnue"
+            echo "$side: $ref = $sha, $net, bench $("out/$side" bench "EvalFile=out/$side.nnue" | tail -1)" | tee -a out/versions
+          done
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: engines
+          path: out
+          retention-days: 3
+
+  play:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        machine: ${{ fromJSON(needs.build.outputs.machines) }}
+    name: games ${{ matrix.machine }}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: engines
+      - name: Play
+        env:
+          I: ${{ matrix.machine }}
+          N: ${{ strategy.job-total }}
+          PAIRS: ${{ needs.build.outputs.pairs }}
+          BATCH: ${{ inputs.batch }}
+          MINUTES: ${{ inputs.minutes }}
+          LIMIT: ${{ inputs.limit }}
+          A_OPTIONS: ${{ inputs.a_options }}
+          B_OPTIONS: ${{ inputs.b_options }}
+        run: |
+          set -f # options are words, never file names
+          chmod +x a b ironrook-match
+          args=(a=./a b=./b a.EvalFile=a.nnue b.EvalFile=b.nnue)
+          for o in $A_OPTIONS; do args+=("a.$o"); done
+          for o in $B_OPTIONS; do args+=("b.$o"); done
+          lscpu | grep "Model name"
+          ./ironrook-match "${args[@]}" book=natural8.epd $LIMIT concurrency="$(nproc)" seed=1 \
+            first=$((((BATCH - 1) * N + I) * PAIRS)) games=$((2 * PAIRS)) minutes="$MINUTES" pgn="games-$I.pgn" | tee "$I.log"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: games-${{ matrix.machine }}
+          path: |
+            *.log
+            *.pgn
+          retention-days: 14
+
+  result:
+    needs: [build, play]
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: engines
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: games-*
+          path: logs
+          merge-multiple: true
+      - name: Add up, and go on if it is undecided
+        env:
+          IN: ${{ toJSON(inputs) }}
+        run: |
+          get() { jq -r --arg k "$1" '.[$k]' <<< "$IN"; }
+          chmod +x ironrook-match
+          from=$(get from_run)
+          if [ -n "$from" ]; then gh run download "$from" -n total -D earlier && cp earlier/total.log logs/earlier.log; fi
+          mkdir total
+          ./ironrook-match sum=logs sprt="$(get bounds)" | tee total/total.log
+          batch=$(get batch)
+          {
+            echo "### $(get title), after batch $batch"
+            echo '```'
+            cat versions
+            echo "A: $(get a_options)"; echo "B: $(get b_options)"; echo "$(get limit)"
+            cat total/total.log
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          if grep -E "^endings:.*(illegal move|no move)" total/total.log; then
+            echo "::error::An engine crashed or played an illegal move: see the games. Not going on."
+            exit 1
+          fi
+          if grep -q "inconclusive" total/total.log && [ "$batch" -lt "$(get batches)" ]; then
+            echo next=1 >> "$GITHUB_ENV"
+          fi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: total
+          path: total
+          retention-days: 90
+      - name: Start the next batch
+        if: env.next == '1'
+        env:
+          IN: ${{ toJSON(inputs) }}
+        run: |
+          jq --arg run "$GITHUB_RUN_ID" '.batch = (.batch | tonumber + 1 | tostring) | .from_run = $run' <<< "$IN" |
+            gh workflow run sprt.yml --ref "$GITHUB_REF_NAME" --json

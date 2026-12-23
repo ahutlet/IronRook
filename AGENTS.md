@@ -102,8 +102,10 @@ with `ls runs/X | sort -t- -k3 -n | tail -1`.
   the current net built in (`NET` and `BENCH` in the workflow), checks their
   bench, and attaches them and the net to a draft release; write its notes
   (what changed, with Elo), then publish it.
-- No datagen, SPRTs or other bulk compute on GitHub's runners: they are for
-  building and checking the project.
+- SPRTs and SPSA tunes run on GitHub's runners too (`sprt.yml`, `spsa.yml`,
+  started with `gh workflow run`; see docs/TESTING.md): one batch at a time, at
+  most 10 machines. They are for testing the engine: no datagen or training
+  there. Everything in them is public, the net included.
 
 ## Documentation
 

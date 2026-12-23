@@ -21,6 +21,11 @@
 //! then `ponderhit`, or `stop` and a new search; each game then keeps two
 //! engines busy, so halve `concurrency`).
 //!
+//! One test on several machines: give each the same `seed=` and its own
+//! `first=` (how many openings of the shuffled book to skip), and `minutes=` to
+//! start no new pair after that long. Then `ironrook-match sum=<folder>
+//! sprt=0,5` adds up the outputs saved there as `*.log`.
+//!
 //! An engine that crashes or gives no move in time loses that game and is
 //! started afresh. The exit status is 1 when an engine cannot be started or
 //! no game was played.
@@ -340,13 +345,46 @@ struct Tally {
     w: u64,
     d: u64,
     l: u64,
-    reasons: HashMap<&'static str, u64>,
+    reasons: HashMap<String, u64>,
     /// The LLR when it first crossed a bound: the SPRT's decision. Pairs
     /// still being played then are counted in the totals but don't change it.
     decided: Option<f64>,
 }
 
 impl Tally {
+    /// Adds the totals another match printed (its `final:` and `endings:` lines).
+    fn add_log(&mut self, text: &str) -> Option<()> {
+        let line = text.lines().rfind(|l| l.starts_with("final: games "))?;
+        let after = |k: &str| line.split_once(k)?.1.trim_start().split(' ').next()?.parse::<u64>().ok();
+        let (w, d, l) = (after(" W ")?, after(" D ")?, after(" L ")?);
+        let pairs: Vec<u64> = line.split_once("pairs [")?.1.split(']').next()?.split(", ").map(|n| n.parse().ok()).collect::<Option<_>>()?;
+        for (t, n) in self.pairs.iter_mut().zip(<[u64; 5]>::try_from(pairs).ok()?) {
+            *t += n;
+        }
+        (self.w, self.d, self.l) = (self.w + w, self.d + d, self.l + l);
+        for e in text.lines().rfind(|l| l.starts_with("endings: ")).map_or("", |l| &l[9..]).split(", ") {
+            if let Some((reason, n)) = e.rsplit_once(' ') {
+                *self.reasons.entry(reason.to_string()).or_default() += n.parse::<u64>().ok()?;
+            }
+        }
+        Some(())
+    }
+
+    fn endings(&self) -> String {
+        let mut reasons: Vec<_> = self.reasons.iter().collect();
+        reasons.sort_by(|x, y| y.1.cmp(x.1));
+        format!("endings: {}", reasons.iter().map(|(r, n)| format!("{r} {n}")).collect::<Vec<_>>().join(", "))
+    }
+
+    fn verdict(&self, (e0, e1): (f64, f64)) -> String {
+        let llr = self.decided.unwrap_or_else(|| self.llr(e0, e1));
+        format!(
+            "SPRT [{e0}, {e1}]: {}{}",
+            if llr >= 2.94 { "H1 accepted (a is better)" } else if llr <= -2.94 { "H0 accepted (not better)" } else { "inconclusive" },
+            if self.decided.is_some() { format!(" (LLR {llr:.2} when it crossed; games in progress then were finished and counted above)") } else { String::new() }
+        )
+    }
+
     fn n_pairs(&self) -> u64 {
         self.pairs.iter().sum()
     }
@@ -406,6 +444,7 @@ fn main() {
     let mut lag = 0i64;
     let mut sprt: Option<(f64, f64)> = None;
     let mut pgn_path: Option<String> = None;
+    let (mut first, mut minutes, mut sum) = (0usize, f64::INFINITY, None);
     for arg in std::env::args().skip(1) {
         let Some((k, v)) = arg.split_once('=') else {
             eprintln!("expected key=value, got {arg}");
@@ -423,6 +462,9 @@ fn main() {
             "book" => book = v.into(),
             "games" => games = v.parse().expect("games"),
             "concurrency" => concurrency = v.parse().expect("concurrency"),
+            "first" => first = v.parse().expect("first"),
+            "minutes" => minutes = v.parse().expect("minutes"),
+            "sum" => sum = Some(v.to_string()),
             "seed" => seed = v.parse().expect("seed"),
             "pgn" => pgn_path = Some(v.into()),
             "nodes" => limit = Limit::Nodes(v.parse().expect("nodes")),
@@ -448,6 +490,24 @@ fn main() {
     }
     if let Limit::Clock { lag_ms, .. } = &mut limit {
         *lag_ms = lag;
+    }
+    if let Some(dir) = sum {
+        let (mut t, mut logs) = (Tally::default(), 0);
+        for f in std::fs::read_dir(&dir).expect("read the folder of logs") {
+            let f = f.expect("log").path();
+            if f.extension().is_some_and(|e| e == "log") {
+                if t.add_log(&std::fs::read_to_string(&f).expect("read log")).is_none() {
+                    eprintln!("{}: no final result in it: left out", f.display());
+                    continue;
+                }
+                logs += 1;
+            }
+        }
+        println!("{logs} matches\nfinal: {}\n{}", t.line(sprt), t.endings());
+        if let Some(bounds) = sprt {
+            println!("{}", t.verdict(bounds));
+        }
+        std::process::exit(if t.n_pairs() == 0 { 1 } else { 0 });
     }
     if a.path.is_empty() || b.path.is_empty() {
         eprintln!("need a=<engine> and b=<engine>");
@@ -509,10 +569,11 @@ fn main() {
                 let mut engines: Option<[Engine; 2]> = None;
                 while !stop.load(Relaxed) {
                     let i = next.fetch_add(1, Relaxed);
-                    if i >= pairs_total {
+                    // Pairs under way when the time is up are finished and counted.
+                    if i >= pairs_total || started.elapsed().as_secs_f64() >= 60.0 * minutes {
                         break;
                     }
-                    let opening = &openings[i % openings.len()];
+                    let opening = &openings[(first + i) % openings.len()];
                     let mut pair = 0.0;
                     for a_white in [true, false] {
                         if engines.is_none() {
@@ -542,7 +603,7 @@ fn main() {
                             x if x < 0.25 => t.l += 1,
                             _ => t.d += 1,
                         }
-                        *t.reasons.entry(r.reason).or_default() += 1;
+                        *t.reasons.entry(r.reason.to_string()).or_default() += 1;
                         drop(t);
                         if let Some(f) = pgn_file.as_ref() {
                             let _ = f.lock().unwrap().write_all(r.pgn.as_bytes());
@@ -575,20 +636,13 @@ fn main() {
     }
     let t = tally.lock().unwrap();
     println!("final: {}", t.line(sprt));
-    let mut reasons: Vec<_> = t.reasons.iter().collect();
-    reasons.sort_by(|x, y| y.1.cmp(x.1));
-    println!("endings: {}", reasons.iter().map(|(r, n)| format!("{r} {n}")).collect::<Vec<_>>().join(", "));
+    println!("{}", t.endings());
     if PONDER.load(Relaxed) {
         let (n, h) = (PONDERS.load(Relaxed), PONDER_HITS.load(Relaxed));
         println!("pondering: {n} ponder searches, {h} hits ({:.0}%)", 100.0 * h as f64 / n.max(1) as f64);
     }
-    if let Some((e0, e1)) = sprt {
-        let llr = t.decided.unwrap_or_else(|| t.llr(e0, e1));
-        println!(
-            "SPRT [{e0}, {e1}]: {}{}",
-            if llr >= 2.94 { "H1 accepted (a is better)" } else if llr <= -2.94 { "H0 accepted (not better)" } else { "inconclusive" },
-            if t.decided.is_some() { format!(" (LLR {llr:.2} when it crossed; games in progress then were finished and counted above)") } else { String::new() }
-        );
+    if let Some(bounds) = sprt {
+        println!("{}", t.verdict(bounds));
     }
     if cannot_start.load(Relaxed) || t.n_pairs() == 0 {
         std::process::exit(1);

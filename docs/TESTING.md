@@ -39,6 +39,21 @@ MultiPV searches). Usual practice: a quick screen with bounds `[-5, 5]` to
 drop clear losers, then `[0, 5]` to confirm; time-sensitive changes (nets,
 speed, time management) at 10+0.1 and again at 20+0.2.
 
+### On GitHub's machines
+
+```sh
+gh workflow run sprt.yml -f title="futility margin" -f a=my-branch -f b=main
+gh workflow run sprt.yml -f title="SearchV2" -f a_options="SearchV2=1" -f bounds=-5,5
+gh run list --workflow sprt.yml       # the newest run's page has the result so far
+```
+
+`.github/workflows/sprt.yml` builds two versions the same way, plays them on up
+to 10 machines (4 games at once on each, every pair with an opening of its own),
+adds the results up and starts the next batch itself until the SPRT decides. Nets
+come from the `nets` release. The machines differ in speed from run to run;
+both sides always share one. The same split works by hand: `first=` and `minutes=`
+for each part, `ironrook-match sum=<folder>` for the total.
+
 ## Tuning
 
 ```sh
@@ -50,3 +65,6 @@ option): each iteration perturbs all values at once, plays the plus and
 minus versions against each other and steps along the result. State is saved
 after every iteration; `touch logs/spsa.stop` stops it. Tuned values become
 defaults only after an SPRT against the current ones.
+
+`.github/workflows/spsa.yml` does the same on up to 10 of GitHub's machines, in
+rounds: `gh workflow run spsa.yml -f title="futility" -f values=FutBase,FutMult`.

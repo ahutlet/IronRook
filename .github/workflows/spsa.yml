@@ -1,0 +1,174 @@
+name: SPSA
+
+# Tunes search values by games (tools/spsa.py) on several of GitHub's machines
+# at once. In every round each machine starts from the same values and does its
+# own share of the iterations; their steps are added up, and the next round
+# starts from there.
+#
+#   gh workflow run spsa.yml -f title="futility" -f values=FutBase,FutMult,FutDepth
+#
+# Tuned values become defaults only after an SPRT (sprt.yml). One batch of games
+# at a time in the whole repository, at most 10 machines (see AGENTS.md).
+
+run-name: "SPSA ${{ inputs.title }}: round ${{ inputs.round }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      title: { description: "What is tuned", required: true }
+      ref: { description: "Version to tune (branch, tag or commit)", default: "main" }
+      set: { description: "v2 for the SearchV2 values, empty for the default search", default: "" }
+      values: { description: "Only these values: Name,Name,... (empty: the whole set)", default: "" }
+      fix: { description: "With set v2: held at Name=value,... on both sides", default: "" }
+      net: { description: "Net (a file of the nets release)", default: "TF16-1024.nnue" }
+      limit: { description: "tc=5+0.05 or nodes=8000", default: "tc=5+0.05" }
+      iterations: { description: "Iterations in all (16 games each)", default: "1200" }
+      steps: { description: "Iterations per machine and round", default: "12" }
+      rate: { description: "Step size at the end (SPSA_R; empty: 0.002)", default: "0.01" }
+      machines: { description: "Machines at once (at most 10)", default: "10" }
+      round: { description: "Leave at 1 (set by the workflow itself)", default: "1" }
+      from_run: { description: "Leave empty (the run whose values this round starts from)", default: "" }
+
+permissions:
+  contents: read
+  actions: write # to start the next round
+
+concurrency:
+  group: games
+  queue: max
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+  GH_TOKEN: ${{ github.token }}
+  GH_REPO: ${{ github.repository }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      machines: ${{ steps.plan.outputs.machines }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - id: plan
+        env:
+          MACHINES: ${{ inputs.machines }}
+        run: |
+          [[ "$MACHINES" =~ ^([1-9]|10)$ ]] || { echo "1 to 10 machines"; exit 1; }
+          echo "machines=[$(seq -s, 0 $((MACHINES - 1)))]" >> "$GITHUB_OUTPUT"
+      - name: Build
+        env:
+          REF: ${{ inputs.ref }}
+          NET: ${{ inputs.net }}
+          FROM: ${{ inputs.from_run }}
+          RUSTFLAGS: -C target-cpu=x86-64-v3
+        run: |
+          mkdir -p out/books
+          cargo build --release --bin ironrook-match
+          cp target/release/ironrook-match tools/spsa.py out/
+          cp books/natural8.epd out/books/
+          if [ -n "$FROM" ]; then
+            # Later rounds: the same engine, and the values reached so far.
+            gh run download "$FROM" -n engine -D before
+            gh run download "$FROM" -n values -D values
+            cp before/ironrook before/params.rs before/version out/
+            cp values/state.json out/
+          else
+            sha=$(git rev-parse --verify --quiet "origin/$REF^{commit}" || git rev-parse --verify "$REF^{commit}")
+            git worktree add --detach wt "$sha"
+            cargo build --release --bin ironrook --manifest-path wt/Cargo.toml --target-dir target
+            cp target/release/ironrook wt/src/params.rs out/
+            echo "$REF = $sha" > out/version
+          fi
+          gh release download nets -p "$NET" -O out/net.nnue
+          echo "$(cat out/version), bench $(out/ironrook bench EvalFile=out/net.nnue | tail -1)"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: engine
+          path: out
+          retention-days: 5
+
+  play:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        machine: ${{ fromJSON(needs.build.outputs.machines) }}
+    name: games ${{ matrix.machine }}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: engine
+      - name: Tune
+        env:
+          I: ${{ matrix.machine }}
+          SPSA_SHARD: ${{ matrix.machine }}/${{ strategy.job-total }}
+          SPSA_STEPS: ${{ inputs.steps }}
+          SPSA_SET: ${{ inputs.set }}
+          SPSA_ONLY: ${{ inputs.values }}
+          SPSA_FIX: ${{ inputs.fix }}
+          SPSA_R: ${{ inputs.rate }}
+          SPSA_LIMIT: ${{ inputs.limit }}
+          SPSA_PARAMS_RS: params.rs
+          SPSA_MATCH: ./ironrook-match
+          ITERATIONS: ${{ inputs.iterations }}
+        run: |
+          chmod +x ironrook ironrook-match
+          mkdir -p logs
+          export SPSA_STATE="state-$I.json"
+          if [ -f state.json ]; then cp state.json "$SPSA_STATE"; fi
+          python3 spsa.py ./ironrook net.nnue "$ITERATIONS" 16 "$(nproc)"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: state-${{ matrix.machine }}
+          path: state-*.json
+          retention-days: 5
+
+  result:
+    needs: [build, play]
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: engine
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: state-*
+          path: states
+          merge-multiple: true
+      - name: Add up the steps
+        env:
+          ITERATIONS: ${{ inputs.iterations }}
+          TITLE: ${{ inputs.title }}
+        run: |
+          mkdir values
+          {
+            echo "### $TITLE ($(cat version))"
+            echo '```'
+            python3 spsa.py merge values/state.json states/*.json
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          if [ "$(jq .k values/state.json)" -lt "$ITERATIONS" ]; then echo next=1 >> "$GITHUB_ENV"; fi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: values
+          path: values
+          retention-days: 90
+      - name: Start the next round
+        if: env.next == '1'
+        env:
+          IN: ${{ toJSON(inputs) }}
+        run: |
+          jq --arg run "$GITHUB_RUN_ID" '.round = (.round | tonumber + 1 | tostring) | .from_run = $run' <<< "$IN" |
+            gh workflow run spsa.yml --ref "$GITHUB_REF_NAME" --json
