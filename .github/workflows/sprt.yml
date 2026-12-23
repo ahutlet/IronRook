@@ -57,6 +57,8 @@ jobs:
     outputs:
       machines: ${{ steps.plan.outputs.machines }}
       pairs: ${{ steps.plan.outputs.pairs }}
+      a: ${{ steps.engines.outputs.a }}
+      b: ${{ steps.engines.outputs.b }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -77,6 +79,7 @@ jobs:
           print(f"pairs={openings // (n * batches)}")
           PY
       - name: Build both versions and the match runner
+        id: engines
         env:
           A: ${{ inputs.a }}
           B: ${{ inputs.b }}
@@ -92,6 +95,7 @@ jobs:
           for side in a b; do
             ref=$A net=$A_NET; [ $side = b ] && ref=$B net=$B_NET
             sha=$(commit "$ref")
+            echo "$side=$sha" >> "$GITHUB_OUTPUT"
             if [ ! -f "$sha.engine" ]; then
               git worktree add --detach "wt-$side" "$sha"
               cargo build --release --bin ironrook --manifest-path "wt-$side/Cargo.toml" --target-dir target
@@ -196,6 +200,10 @@ jobs:
         if: env.next == '1'
         env:
           IN: ${{ toJSON(inputs) }}
+          A: ${{ needs.build.outputs.a }}
+          B: ${{ needs.build.outputs.b }}
         run: |
-          jq --arg run "$GITHUB_RUN_ID" '.batch = (.batch | tonumber + 1 | tostring) | .from_run = $run' <<< "$IN" |
+          # The commits of this batch, not the branches: these may move on meanwhile.
+          jq --arg run "$GITHUB_RUN_ID" --arg a "$A" --arg b "$B" \
+            '.batch = (.batch | tonumber + 1 | tostring) | .from_run = $run | .a = $a | .b = $b' <<< "$IN" |
             gh workflow run sprt.yml --ref "$GITHUB_REF_NAME" --json
