@@ -16,8 +16,8 @@ struct FloatNet<'a> {
     layout: [u8; 64],
     l1: usize,
     dual: bool,
-    /// Where each part starts: ft, ft bias, extra rows, L1, its bias, L2, its bias, output, its bias, material.
-    at: [usize; 10],
+    /// Where each part starts: ft, ft bias, extra rows, L1, its bias, L2, its bias, output, its bias, material, direct.
+    at: [usize; 11],
 }
 
 impl<'a> FloatNet<'a> {
@@ -46,12 +46,13 @@ impl<'a> FloatNet<'a> {
         let fixed = B * l1 + B * L2 * l2_in + B * L2 + B * l3_in + B;
         let h = w.len().saturating_sub(fixed) / (k + 1 + xr + B * l1);
         let mats = if net.mat.is_empty() { 0 } else { 768 * B };
-        let used = k * h + h + xr * h + B * l1 * h + fixed + mats;
+        let direct = net.layers.as_ref().map_or(0, |l| l.direct.len());
+        let used = k * h + h + xr * h + B * l1 * h + fixed + mats + direct;
         if h != net.hidden || w.len() < used || w.len() - used >= 16 {
             return Err(format!("checkpoint has {} floats: hidden {h} vs the net's {} (extra rows {xr})", w.len(), net.hidden));
         }
-        let mut at = [0; 10];
-        for (i, len) in [k * h, h, xr * h, B * l1 * h, B * l1, B * L2 * l2_in, B * L2, B * l3_in, B].into_iter().enumerate() {
+        let mut at = [0; 11];
+        for (i, len) in [k * h, h, xr * h, B * l1 * h, B * l1, B * L2 * l2_in, B * L2, B * l3_in, B, mats].into_iter().enumerate() {
             at[i + 1] = at[i] + len;
         }
         Ok(FloatNet { net, w, layout, l1, dual, at })
@@ -101,6 +102,10 @@ impl<'a> FloatNet<'a> {
         for (o, z) in z1.iter_mut().enumerate() {
             *z += l1_b[b * l1 + o];
         }
+        let direct: f32 = match &self.net.layers {
+            Some(l) if !l.direct.is_empty() => part(10)[b * l1..][..l1].iter().zip(&z1).map(|(w, z)| w * z).sum(),
+            _ => 0.0,
+        };
         let clip = |v: &f32| v.clamp(0.0, 1.0);
         let layer2 = |h1: &[f32]| -> Vec<f32> {
             let n = h1.len();
@@ -117,7 +122,7 @@ impl<'a> FloatNet<'a> {
             let h1: Vec<f32> = z1.iter().map(|v| clip(v).powi(2)).collect();
             output(&layer2(&h1).iter().map(|v| clip(v).powi(2)).collect::<Vec<f32>>())
         };
-        f64::from(out + mat) * 400.0
+        f64::from(out + mat + direct) * 400.0
     }
 }
 

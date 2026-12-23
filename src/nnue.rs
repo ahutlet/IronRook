@@ -194,6 +194,8 @@ pub struct Layers {
     /// [buckets][L2]
     pub l3_w: Vec<f32>,
     pub l3_b: Vec<f32>,
+    /// [buckets][L1]: the direct output's weights (V5_DIRECT), or empty.
+    pub direct: Vec<f32>,
     /// Most 4-input blocks of L1's input are zero (a net trained with an
     /// activation penalty): L1 then runs over the non-zero blocks only.
     /// Measured when the net is loaded.
@@ -612,6 +614,12 @@ const V5_INT: u32 = 64;
 /// off when one side is far ahead. The values end the file:
 /// [INPUTS][buckets] i32, in 1/32 centipawns.
 const V5_MAT: u32 = 128;
+/// Version 5 flag (plain heads): a direct output. Every L1 output, before its
+/// activation clips it, also goes straight to the score with a weight per
+/// output bucket: [buckets][L1] f32 after the output bias. A skip connection:
+/// what the net sees in the whole position keeps counting past the activations'
+/// bounds, as the material output does for the pieces alone.
+const V5_DIRECT: u32 = 256;
 const INT_K: i32 = 128 * 64;
 /// The ARM kernels read L1's inputs as signed bytes (`sdot`; the unsigned
 /// `usdot` needs newer cores than the M1 or Neoverse-N1). L1's inputs stop at
@@ -661,7 +669,7 @@ impl Network {
                 return Err(format!("unsupported layer sizes {l1} and {} (supported: {L1_SIZES:?}, {L2})", word(92)));
             }
             let flags = if version == 5 { word(96) } else { 0 };
-            if flags & !(V5_FT8 | V5_THREATS | V5_PAIRS | V5_HM | V5_L1S | V5_DUAL | V5_INT | V5_MAT) != 0 {
+            if flags & !(V5_FT8 | V5_THREATS | V5_PAIRS | V5_HM | V5_L1S | V5_DUAL | V5_INT | V5_MAT | V5_DIRECT) != 0 {
                 return Err(format!("unsupported network features (flags {flags:#x})"));
             }
             let ft8 = flags & V5_FT8 != 0;
@@ -675,11 +683,15 @@ impl Network {
             if int && !(dual && l1s) {
                 return Err("integer heads need dual heads and L1 scales".into());
             }
+            let direct = flags & V5_DIRECT != 0;
+            if direct && dual {
+                return Err("the direct output needs plain heads (dual heads have their own)".into());
+            }
             let mat_bytes = if flags & V5_MAT != 0 { 4 * INPUTS * buckets } else { 0 };
             let want = mat_bytes + header + ft + buckets * l1 * hidden + if int {
                 buckets * (8 * l1 + L2 * l2_in + 4 * L2 + 2 * l3_in + 4)
             } else {
-                4 * buckets * (l1 + L2 * l2_in + L2 + l3_in + 1) + if l1s { 4 * buckets * l1 } else { 0 }
+                4 * buckets * (l1 + L2 * l2_in + L2 + l3_in + 1) + if l1s { 4 * buckets * l1 } else { 0 } + if direct { 4 * buckets * l1 } else { 0 }
             };
             if b.len() != want {
                 return Err(format!("network file is {} bytes, expected {want}", b.len()));
@@ -722,7 +734,7 @@ impl Network {
                 let ints = IntHeads::new(buckets, l1, l1_m, l1_c, &w2, l2_bq, &w3, l3_bq);
                 let layers = Some(Box::new(Layers {
                     l1, dual, int: Some(ints), l3_pad: Vec::new(), l1_w, l1_blocks: l1_blocks.into(), l1_b: Vec::new(), l1_s: Vec::new(),
-                    l2_w: Vec::new(), l2_wt: Vec::new(), l2_b: Vec::new(), l3_w: Vec::new(), l3_b: Vec::new(), sparse: false,
+                    l2_w: Vec::new(), l2_wt: Vec::new(), l2_b: Vec::new(), l3_w: Vec::new(), l3_b: Vec::new(), direct: Vec::new(), sparse: false,
                 }));
                 let mut net = Box::new(Network {
                     hidden, buckets, mirror, kbuckets, layout, ft_w: ft_w.into(), ft_w8: ft_w8.into(), x, x_w: x_w.into(), ft_b, out_w: Vec::new(), out_b: Vec::new(), layers, mat,
@@ -749,6 +761,7 @@ impl Network {
             let l2_b = f32s(buckets * L2);
             let l3_w = f32s(buckets * l3_in);
             let l3_b = f32s(buckets);
+            let direct = if direct { f32s(buckets * l1) } else { Vec::new() };
             let l1_blocks = block_layout(&l1_w, buckets, hidden, l1);
             let mut l2_wt = vec![0f32; buckets * l2_in * L2];
             for bb in 0..buckets {
@@ -764,7 +777,7 @@ impl Network {
                     l3_pad[bb * DUAL_OUT..bb * DUAL_OUT + l3_in].copy_from_slice(&l3_w[bb * l3_in..(bb + 1) * l3_in]);
                 }
             }
-            let layers = Some(Box::new(Layers { l1, dual, int: None, l3_pad, l1_w, l1_blocks: l1_blocks.into(), l1_b, l1_s, l2_w, l2_wt, l2_b, l3_w, l3_b, sparse: false }));
+            let layers = Some(Box::new(Layers { l1, dual, int: None, l3_pad, l1_w, l1_blocks: l1_blocks.into(), l1_b, l1_s, l2_w, l2_wt, l2_b, l3_w, l3_b, direct, sparse: false }));
             let mut net = Box::new(Network {
                 hidden, buckets, mirror, kbuckets, layout, ft_w: ft_w.into(), ft_w8: ft_w8.into(), x, x_w: x_w.into(), ft_b, out_w: Vec::new(), out_b: Vec::new(), layers, mat,
                 id: next_net_id(),
@@ -905,7 +918,8 @@ impl Network {
                 _ => "",
             };
             let mat = if self.mat.is_empty() { "" } else { ", material output" };
-            return format!("({inputs} -> {})x2 -> pairwise -> {} ({kind}) -> {L2} -> 1, {} buckets{heads}{mat}", self.hidden, l.l1, self.buckets);
+            let direct = if l.direct.is_empty() { "" } else { ", direct output" };
+            return format!("({inputs} -> {})x2 -> pairwise -> {} ({kind}) -> {L2} -> 1, {} buckets{heads}{mat}{direct}", self.hidden, l.l1, self.buckets);
         }
         format!("({inputs} -> {})x2 -> {}", self.hidden, self.buckets)
     }
@@ -1616,9 +1630,28 @@ fn eval_layered<const H: usize, const X: bool, const N: usize>(l: &Layers, acc: 
         layered_tail_int::<N>(ints, &z, b)
     } else if l.dual {
         layered_tail_dual::<N>(l, &z, b)
-    } else {
+    } else if l.direct.is_empty() {
         layered_tail::<N>(l, &z, b)
+    } else {
+        layered_tail::<N>(l, &z, b) + direct_output::<N>(l, &z, b)
     }
+}
+
+/// The direct output (V5_DIRECT) in centipawns.
+#[inline(always)]
+fn direct_output<const N: usize>(l: &Layers, z: &[i32; N], b: usize) -> i32 {
+    let at = |v: &[f32]| -> [f32; N] { v[b * N..(b + 1) * N].try_into().unwrap() };
+    let (s, bias, w) = (at(&l.l1_s), at(&l.l1_b), at(&l.direct));
+    let mut t: [f32; N] = std::array::from_fn(|j| (z[j] as f32 * s[j] + bias[j]) * w[j]);
+    // Summed as a tree, as the output layer is: the same order everywhere.
+    let mut n = N / 2;
+    while n >= 1 {
+        for k in 0..n {
+            t[k] += t[k + n];
+        }
+        n /= 2;
+    }
+    (t[0] * SCALE as f32) as i32
 }
 
 /// The dual heads in integers (V5_INT): every step is integer arithmetic,
@@ -2554,6 +2587,51 @@ mod tests {
                 };
                 assert_eq!(net.material(&pos, b), (view(pos.stm) - view(pos.stm ^ 1)) / 64, "{fen}");
             }
+        }
+    }
+
+    /// A version 5 file with a direct and a material output, all other weights
+    /// zero: the score is the L1 biases times the direct weights (the last
+    /// biases are past where the activations clip) plus the material.
+    #[test]
+    fn direct_output_is_unclipped() {
+        crate::attacks::init();
+        const H: usize = 256;
+        const B: usize = 8;
+        const L1: usize = 16;
+        let mut f = b"HDXN".to_vec();
+        for w in [5, H as u32, B as u32, 0, 1] {
+            f.extend(w.to_le_bytes());
+        }
+        f.extend([0u8; 64]);
+        for w in [L1 as u32, L2 as u32, V5_L1S | V5_MAT | V5_DIRECT, 0] {
+            f.extend(w.to_le_bytes());
+        }
+        f.extend(vec![0u8; 2 * (INPUTS * H + H) + B * L1 * H]);
+        let mut floats = |v: Vec<f32>| v.iter().for_each(|x| f.extend(x.to_le_bytes()));
+        let bias: Vec<f32> = (0..B * L1).map(|i| (i % L1) as f32 * 0.25).collect();
+        let direct: Vec<f32> = (0..B * L1).map(|i| if i % 2 == 0 { 0.5 } else { -0.125 } * (1 + i / L1) as f32).collect();
+        floats(bias.clone());
+        floats(vec![1.0; B * L1]);
+        floats(vec![0.0; B * L2 * L1 + B * L2 + B * L2 + B]);
+        floats(direct.clone());
+        // Own queens are worth 10 pawns, theirs minus 10, in 1/32 centipawns.
+        for i in 0..INPUTS * B {
+            let v: i32 = match i / B / 64 {
+                4 => 32_000,
+                10 => -32_000,
+                _ => 0,
+            };
+            f.extend(v.to_le_bytes());
+        }
+        let net = Network::from_bytes(&f).unwrap();
+        for fen in ["rnb1kbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1", "rnb1kbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR b KQkq - 0 1"] {
+            let pos = Position::from_fen(fen).unwrap();
+            let b = bucket(pos.occ().count_ones(), B);
+            let want: f32 = (0..L1).map(|j| bias[b * L1 + j] * direct[b * L1 + j]).sum::<f32>() * 400.0;
+            let mut acc = Accumulator::default();
+            net.refresh(&pos, &mut acc);
+            assert_eq!(net.evaluate(&acc, &pos), want as i32 + if pos.stm == WHITE { 1000 } else { -1000 }, "{fen}");
         }
     }
 
