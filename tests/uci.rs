@@ -190,3 +190,153 @@ fn scores_are_normalised_by_default() {
     let (a, _) = ironrook::search::wdl_params(31);
     assert!(shown[1] < -300.0 && (shown[0] - shown[1] * 100.0 / a).abs() <= 0.5, "{shown:?}");
 }
+
+#[test]
+fn the_handshake_is_complete() {
+    let mut e = Uci::new();
+    e.send("uci");
+    let lines = e.until("uciok");
+    assert!(lines.iter().any(|l| l.starts_with("id name IronRook ")) && lines.iter().any(|l| l.starts_with("id author ")));
+    let mut names = Vec::new();
+    for l in lines.iter().filter(|l| l.starts_with("option ")) {
+        let (name, rest) = l.strip_prefix("option name ").unwrap().split_once(" type ").unwrap();
+        names.push(name.to_lowercase());
+        let w: Vec<&str> = rest.split(' ').collect();
+        let value = |k: &str| w.iter().position(|x| *x == k).map(|i| w[i + 1]);
+        match w[0] {
+            "spin" => {
+                let [d, lo, hi] = ["default", "min", "max"].map(|k| value(k).unwrap().parse::<i64>().unwrap());
+                assert!((lo..=hi).contains(&d), "{l}");
+            }
+            "check" => assert!(matches!(value("default"), Some("true" | "false")), "{l}"),
+            _ => {}
+        }
+    }
+    let all = names.len();
+    names.sort_unstable();
+    names.dedup();
+    assert_eq!(names.len(), all, "an option is listed twice");
+    assert!(["hash", "threads", "multipv", "evalfile"].iter().all(|n| names.iter().any(|m| m == n)));
+}
+
+/// Castling, en passant and promotion as they come from a GUI, and a game
+/// longer than the search's own stack.
+#[test]
+fn long_games_and_special_moves_are_followed() {
+    let mut e = Uci::new();
+    e.send("position startpos moves e2e4 a7a6 e4e5 d7d5 e5d6 b7b5 d6c7 b5b4 c7b8q a8b8 g1f3 g8f6 f1e2 g7g6 e1g1");
+    e.send("go depth 4");
+    assert_ne!(e.best(), "0000");
+    let shuffle = ["g1f3", "g8f6", "f3g1", "f6g8"];
+    e.send(&format!("position startpos moves {}", (0..600).map(|i| shuffle[i % 4]).collect::<Vec<_>>().join(" ")));
+    e.send("go depth 4");
+    assert_ne!(e.best(), "0000");
+    // The one move that is legal comes back whatever the depth asked for.
+    e.send("position fen 7k/8/8/8/8/8/1r6/K7 w - - 0 1");
+    e.send("go depth 1");
+    assert_eq!(e.best(), "a1b2");
+}
+
+#[test]
+fn settings_can_change_between_searches() {
+    let mut e = Uci::new();
+    for (hash, threads) in [(1, 1), (64, 3), (2, 2), (16, 1)] {
+        e.send(&format!("setoption name Hash value {hash}"));
+        e.send(&format!("setoption name Threads value {threads}"));
+        e.send("ucinewgame");
+        e.ready();
+        e.send("position startpos moves e2e4");
+        e.send("go nodes 20000");
+        assert_ne!(e.best(), "0000");
+    }
+    for bad in ["Hash value 0", "Hash value -5", "Hash value lots", "Threads value 0", "MultiPV value 0", "EvalFile value /nonexistent.nnue", "Nonsense value 3"] {
+        e.send(&format!("setoption name {bad}"));
+    }
+    e.ready();
+    e.send("go depth 5");
+    assert_ne!(e.best(), "0000");
+}
+
+#[test]
+fn pondering_ends_with_a_hit_or_a_stop() {
+    let mut e = Uci::new();
+    for end in ["ponderhit", "stop"] {
+        e.send("position startpos moves e2e4 e7e5");
+        e.send("go ponder wtime 1000 btime 1000 winc 10 binc 10");
+        std::thread::sleep(Duration::from_millis(100));
+        while let Ok(l) = e.rx.try_recv() {
+            assert!(!l.starts_with("bestmove"), "answered before {end}");
+        }
+        let t = Instant::now();
+        e.send(end);
+        assert_ne!(e.best(), "0000");
+        assert!(t.elapsed() < Duration::from_secs(5));
+    }
+}
+
+/// The whole of `movetime` is used, however clear the best move is.
+#[test]
+fn movetime_is_used_in_full() {
+    let mut e = Uci::new();
+    e.send("setoption name Move Overhead value 0");
+    e.send("position fen r1bqkbnr/pppp1ppp/2n5/4p3/2B1P3/5Q2/PPPP1PPP/RNB1K1NR b KQkq - 0 3");
+    e.ready();
+    let t = Instant::now();
+    e.send("go movetime 400");
+    e.best();
+    let ms = t.elapsed().as_millis();
+    assert!((390..3000).contains(&ms), "400 ms took {ms}");
+}
+
+#[test]
+fn several_lines_come_best_first() {
+    let mut e = Uci::new();
+    e.send("setoption name MultiPV value 5");
+    e.send("setoption name NormalizeScore value false");
+    for fen in ["r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1", "r4rk1/1pp1qppp/p1np1n2/2b1p1B1/2B1P1b1/P1NP1N2/1PP1QPPP/R4RK1 w - - 0 10"] {
+        e.send(&format!("position fen {fen}"));
+        e.send("go depth 9");
+        let lines = e.until("bestmove");
+        let last: Vec<&String> = lines.iter().filter(|l| l.starts_with("info depth 9 ")).collect();
+        let field = |l: &str, k: &str| l.split(&format!(" {k} ")).nth(1).unwrap().split(' ').next().unwrap().to_string();
+        assert_eq!(last.iter().map(|l| field(l, "multipv")).collect::<Vec<_>>(), ["1", "2", "3", "4", "5"]);
+        let cp: Vec<i32> = last.iter().map(|l| field(l, "cp").parse().unwrap()).collect();
+        assert!(cp.windows(2).all(|w| w[0] >= w[1]), "{cp:?}");
+        assert_eq!(field(last[0], "pv"), lines.last().unwrap().split(' ').nth(1).unwrap());
+    }
+}
+
+#[test]
+fn quit_and_a_closed_input_end_the_program() {
+    for quit in [true, false] {
+        let mut child = Command::new(ENGINE).stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        writeln!(stdin, "position startpos\ngo infinite").unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        if quit {
+            writeln!(stdin, "quit").unwrap();
+        }
+        drop(stdin);
+        let end = Instant::now() + Duration::from_secs(10);
+        let status = loop {
+            if let Some(s) = child.try_wait().unwrap() {
+                break s;
+            }
+            assert!(Instant::now() < end, "still running ({})", if quit { "quit" } else { "closed input" });
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert!(status.success(), "{status}");
+    }
+}
+
+/// The same engine on both sides, a fixed number of nodes: every pair of
+/// games (one opening, colours swapped) must come out exactly even.
+#[test]
+fn an_engine_is_exactly_as_strong_as_itself() {
+    let book = script("even.epd", "rnbqkbnr/pp1ppppp/8/2p5/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2\nrnbqkb1r/pppppp1p/5np1/8/2PP4/8/PP2PPPP/RNBQKBNR w KQkq - 0 3\nrnbqkbnr/ppp1pppp/8/3p4/3P4/8/PPP1PPPP/RNBQKBNR w KQkq - 0 2\n");
+    let (ok, out) = play(&[&format!("a={ENGINE}"), &format!("b={ENGINE}"), &format!("book={book}"), "nodes=1500", "games=12", "concurrency=3"]);
+    assert!(ok, "{out}");
+    let last = out.lines().rfind(|l| l.starts_with("final:")).unwrap_or_else(|| panic!("{out}"));
+    assert!(last.contains("games 12 ") && last.contains("score 50.0%"), "{last}");
+    assert!(last.contains("pairs [0, 0, 6, 0, 0]"), "{last}");
+}

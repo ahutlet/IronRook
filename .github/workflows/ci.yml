@@ -49,6 +49,10 @@ jobs:
       - name: Tests
         run: cargo test --release
 
+      # Again with the engine's own checks on: debug_assert!, overflow.
+      - name: Tests (checked build)
+        run: cargo test --profile checked
+
       - name: Build
         run: cargo build --release
         env:

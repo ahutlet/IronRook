@@ -27,6 +27,15 @@ debug = false
 [profile.test]
 opt-level = 3
 
+# `cargo test --profile checked`: optimised, with every internal check on
+# (`debug_assert!`, arithmetic overflow, array indexes the release build trusts).
+[profile.checked]
+inherits = "release"
+lto = false
+codegen-units = 16
+debug-assertions = true
+overflow-checks = true
+
 [features]
 # Checks every lazily updated combined accumulator (nets with threats, pawn
 # pairs, fifty-move buckets) against a full rebuild at each evaluation; panics

@@ -66,6 +66,7 @@ impl Searcher {
     /// (main, pawn, continuation 1 back, continuation 2 back) of a quiet move.
     #[inline(always)]
     fn quiet_parts(&self, pos: &Position, m: Move, ply: usize) -> (i32, i32, i32, i32) {
+        debug_assert!(self.threat_ok[ply], "the threat map at ply {ply} is another position's");
         let key = key_of(pos, m);
         let tb = self.threat_bb[ply];
         let (fi, ti) = ((tb >> m.from()) as usize & 1, (tb >> m.to()) as usize & 1);
@@ -94,6 +95,7 @@ impl Searcher {
 
     /// Every history of quiet move `m` at the node on `ply` (its threat map known).
     fn update_quiet2(&mut self, pos: &Position, m: Move, ply: usize, bonus: i32) {
+        debug_assert!(self.threat_ok[ply], "the threat map at ply {ply} is another position's");
         let key = key_of(pos, m);
         let tb = self.threat_bb[ply];
         let (fi, ti) = ((tb >> m.from()) as usize & 1, (tb >> m.to()) as usize & 1);

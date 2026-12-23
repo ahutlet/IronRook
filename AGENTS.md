@@ -14,7 +14,8 @@ games played with our own runner, `ironrook-match`.
 ```sh
 RUSTFLAGS="-C target-cpu=native" cargo build --release
 IRONROOK_NET=nets/X.nnue RUSTFLAGS="-C target-cpu=native" cargo build --release   # net built in (build.rs)
-cargo test --release                         # unit tests + tests/perft.rs
+cargo test --release                         # all tests (list below)
+cargo test --profile checked                 # the same with debug_assert! and overflow checks on
 cargo test --release perft_fast              # one test, by name filter
 cargo test --release -- --ignored            # deep perft
 cargo clippy --release --all-targets -- -D warnings   # as CI runs it
@@ -70,10 +71,28 @@ with `ls runs/X | sort -t- -k3 -n | tail -1`.
   fused multiply-add. Changing the net format means changing
   `train/from_bullet.py` and `src/nnue.rs` together.
 
+## Tests
+
+- `tests/core/`: the parts below the search, against a second plain set of
+  chess rules (`rules.rs`) or rules that always hold (board, exchanges, hash
+  table, notation, training records, net files).
+- `tests/common/search.rs`: what any search must do; `tests/search.rs` runs it
+  on the default search, `tests/search_v2.rs` on SearchV2. A new search test
+  goes there and covers both. `tests/search_v2.rs` also holds SearchV2's node
+  count (as `bench.txt` for the default search): a change in how it searches
+  updates it in the same commit.
+- `tests/options.rs`: every setting in range, used, and right in the book.
+- `tests/uci.rs`, `tests/programs.rs`: the engine, match runner, datagen,
+  unpacking and books run as programs. `tests/perft.rs`: move counts.
+- Settings belong to the whole process: a test that changes one needs its own
+  test file. Per-ply data another node may have left behind gets a
+  `debug_assert!` where it is read (as SearchV2's threat map has).
+- A bug fix comes with the test that would have caught it.
+
 ## CI and releases
 
 - `.github/workflows/ci.yml` runs on pushes that touch code: clippy with
-  warnings as errors, the tests, the bench signatures in `bench.txt`, a
+  warnings as errors, the tests (twice, once with the engine's own checks on), the bench signatures in `bench.txt`, a
   100-game smoke match between the threat and plain nets (any illegal move or
   crash fails it), and a `verify-acc` bench with the threat net. Nets come
   from the `nets` release; a new net is added there (and to `bench.txt`)
