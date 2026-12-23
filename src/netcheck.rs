@@ -29,7 +29,7 @@ impl<'a> FloatNet<'a> {
         let layout: [u8; 64] = std::array::from_fn(|sq| {
             let (r, f) = (sq / 8, sq % 8);
             let i = r * 4 + if f < 4 { f } else { 7 - f };
-            if kb == 32 { i as u8 } else { KB16[i] }
+            if kb == 32 && net.per_band == 0 { i as u8 } else { KB16[i] }
         });
         if net.layout != layout {
             return Err("the net's king-bucket layout differs from the trainer's".into());
@@ -68,7 +68,7 @@ impl<'a> FloatNet<'a> {
         let mut mat = 0f32;
         for (side, persp) in [pos.stm, pos.stm ^ 1].into_iter().enumerate() {
             let (mut psq, mut rows) = (Vec::new(), Vec::new());
-            inputs_of(pos, &self.layout, true, &self.net.x, persp, &mut psq, &mut rows);
+            inputs_of(pos, &self.layout, true, self.net.per_band, &self.net.x, persp, &mut psq, &mut rows);
             let mut acc = ft_b.to_vec();
             for &f in &psq {
                 if !self.net.mat.is_empty() {
@@ -133,7 +133,7 @@ fn engine_l1_sums(net: &Network, pos: &Position) -> Vec<f32> {
     let mut s = vec![0i32; h];
     for (side, persp) in [pos.stm, pos.stm ^ 1].into_iter().enumerate() {
         let (mut psq, mut rows) = (Vec::new(), Vec::new());
-        inputs_of(pos, &net.layout, net.mirror, &net.x, persp, &mut psq, &mut rows);
+        inputs_of(pos, &net.layout, net.mirror, net.per_band, &net.x, persp, &mut psq, &mut rows);
         let mut acc: Vec<i32> = net.ft_b.iter().map(|&v| v.into()).collect();
         for &f in &psq {
             let at = f as usize * h;

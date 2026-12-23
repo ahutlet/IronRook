@@ -98,6 +98,8 @@ pub struct Network {
     pub mirror: bool,
     /// Number of king input buckets, and each relative king square's bucket.
     pub kbuckets: usize,
+    /// King buckets per material band (kbuckets / BANDS), 0 without bands.
+    pub per_band: usize,
     pub layout: [u8; 64],
     /// [kbuckets * INPUTS][hidden], 16-bit (versions 1-4) or 8-bit
     /// (`ft_w8`, version 5): exactly one of the two is non-empty.
@@ -604,6 +606,18 @@ impl Default for XAcc {
     }
 }
 
+/// Material bands (V5_BANDS): the king buckets exist four times over, one set
+/// for each band of the opponent's non-pawn material (minor 3, rook 5, queen
+/// 9): below 6, below 14, below 25, and more. About a quarter of self-play's
+/// positions each.
+pub const BANDS: usize = 4;
+#[inline(always)]
+pub fn band(pieces: &[u64; 6], colors: &[u64; 2], persp: usize) -> usize {
+    let n = |p: usize| (pieces[p] & colors[persp ^ 1]).count_ones();
+    let m = 3 * (n(KNIGHT) + n(BISHOP)) + 5 * n(ROOK) + 9 * n(QUEEN);
+    (m >= 6) as usize + (m >= 14) as usize + (m >= 25) as usize
+}
+
 /// How `persp` sees the board with its king on `king_sq`, for king buckets
 /// `layout` (by the king's square from its own side), mirrored or not.
 #[inline]
@@ -618,8 +632,13 @@ pub fn orient_with(layout: &[u8; 64], mirror: bool, king_sq: usize, persp: usize
 /// them (for trainers): the piece-square feature numbers (king buckets
 /// `layout`, mirrored or not) into `psq`, and the extra inputs' rows (`x`)
 /// into `rows`. A net's feature table has one row per number.
-pub fn inputs_of(pos: &Position, layout: &[u8; 64], mirror: bool, x: &crate::threats::Layout, persp: usize, psq: &mut Vec<u32>, rows: &mut Vec<u16>) {
-    let o = orient_with(layout, mirror, pos.king_sq(persp), persp);
+/// (`per_band`: king buckets per material band, 0 without bands.)
+#[allow(clippy::too_many_arguments)]
+pub fn inputs_of(pos: &Position, layout: &[u8; 64], mirror: bool, per_band: usize, x: &crate::threats::Layout, persp: usize, psq: &mut Vec<u32>, rows: &mut Vec<u16>) {
+    let mut o = orient_with(layout, mirror, pos.king_sq(persp), persp);
+    if per_band > 0 {
+        o.base += (band(&pos.pieces, &pos.colors, persp) * per_band * INPUTS) as u32;
+    }
     let mut occ = pos.occ();
     while occ != 0 {
         let sq = pop_lsb(&mut occ);
@@ -707,6 +726,9 @@ const V5_MAT: u32 = 128;
 /// what the net sees in the whole position keeps counting past the activations'
 /// bounds, as the material output does for the pieces alone.
 const V5_DIRECT: u32 = 256;
+/// Version 5 flag: the king buckets come once per material band (`band`): the
+/// header's bucket count is BANDS x the layout's.
+const V5_BANDS: u32 = 512;
 const INT_K: i32 = 128 * 64;
 /// The ARM kernels read L1's inputs as signed bytes (`sdot`; the unsigned
 /// `usdot` needs newer cores than the M1 or Neoverse-N1). L1's inputs stop at
@@ -732,11 +754,15 @@ impl Network {
             v => return Err(format!("unsupported network version {v}")),
         };
         let (mut mirror, mut kbuckets, mut layout) = (false, 1, [0u8; 64]);
+        let mut per_band = 0;
         if version >= 3 {
             mirror = word(16) & 1 != 0;
             kbuckets = word(20) as usize;
             layout.copy_from_slice(&b[24..88]);
-            if !(1..=32).contains(&kbuckets) || layout.iter().any(|&k| k as usize >= kbuckets) {
+            let bands = version == 5 && b.len() >= HEADER_V5 && word(96) & V5_BANDS != 0;
+            let of = if bands { BANDS } else { 1 };
+            // (64 x 768 rows still fit the 16-bit row numbers.)
+            if !(1..=64).contains(&kbuckets) || !kbuckets.is_multiple_of(of) || layout.iter().any(|&k| k as usize >= kbuckets / of) {
                 return Err(format!("bad king buckets ({kbuckets}, layout {layout:?})"));
             }
             if mirror && (0..64).any(|sq| layout[sq] != layout[sq ^ 7]) {
@@ -756,13 +782,19 @@ impl Network {
                 return Err(format!("unsupported layer sizes {l1} and {} (supported: {L1_SIZES:?}, {L2})", word(92)));
             }
             let flags = if version == 5 { word(96) } else { 0 };
-            if flags & !(V5_FT8 | V5_THREATS | V5_PAIRS | V5_HM | V5_L1S | V5_DUAL | V5_INT | V5_MAT | V5_DIRECT) != 0 {
+            if flags & !(V5_FT8 | V5_THREATS | V5_PAIRS | V5_HM | V5_L1S | V5_DUAL | V5_INT | V5_MAT | V5_DIRECT | V5_BANDS) != 0 {
                 return Err(format!("unsupported network features (flags {flags:#x})"));
             }
             let ft8 = flags & V5_FT8 != 0;
             let x = crate::threats::Layout::new(flags & V5_THREATS != 0, flags & V5_PAIRS != 0, flags & V5_HM != 0);
             let ft0 = if ft8 { inputs * hidden + 2 * hidden } else { 2 * (inputs * hidden + hidden) };
             let ft = ft0 + x.rows * hidden;
+            if flags & V5_BANDS != 0 {
+                if !x.any() || flags & V5_MAT != 0 {
+                    return Err("material bands need extra inputs and no material output".into());
+                }
+                per_band = kbuckets / BANDS;
+            }
             let l1s = flags & V5_L1S != 0;
             let dual = flags & V5_DUAL != 0;
             let (l2_in, l3_in) = if dual { (2 * l1, 2 * l1 + 2 * L2) } else { (l1, L2) };
@@ -824,7 +856,7 @@ impl Network {
                     l2_w: Vec::new(), l2_wt: Vec::new(), l2_b: Vec::new(), l3_w: Vec::new(), l3_b: Vec::new(), direct: Vec::new(), sparse: false,
                 }));
                 let mut net = Box::new(Network {
-                    hidden, buckets, mirror, kbuckets, layout, ft_w: ft_w.into(), ft_w8: ft_w8.into(), x, x_w: x_w.into(), ft_b, out_w: Vec::new(), out_b: Vec::new(), layers, mat,
+                    hidden, buckets, mirror, kbuckets, per_band, layout, ft_w: ft_w.into(), ft_w8: ft_w8.into(), x, x_w: x_w.into(), ft_b, out_w: Vec::new(), out_b: Vec::new(), layers, mat,
                     id: next_net_id(),
                 });
                 net.regroup();
@@ -866,7 +898,7 @@ impl Network {
             }
             let layers = Some(Box::new(Layers { l1, dual, int: None, l3_pad, l1_w, l1_blocks: l1_blocks.into(), l1_b, l1_s, l2_w, l2_wt, l2_b, l3_w, l3_b, direct, sparse: false }));
             let mut net = Box::new(Network {
-                hidden, buckets, mirror, kbuckets, layout, ft_w: ft_w.into(), ft_w8: ft_w8.into(), x, x_w: x_w.into(), ft_b, out_w: Vec::new(), out_b: Vec::new(), layers, mat,
+                hidden, buckets, mirror, kbuckets, per_band, layout, ft_w: ft_w.into(), ft_w8: ft_w8.into(), x, x_w: x_w.into(), ft_b, out_w: Vec::new(), out_b: Vec::new(), layers, mat,
                 id: next_net_id(),
             });
             net.regroup();
@@ -886,7 +918,7 @@ impl Network {
         let ft_b = take(hidden);
         let out_w = take(buckets * 2 * hidden);
         let out_b = take(buckets);
-        Ok(Box::new(Network { hidden, buckets, mirror, kbuckets, layout, ft_w: ft_w.into(), ft_w8: Vec::new().into(), x: Default::default(), x_w: Vec::new().into(), ft_b, out_w, out_b, layers: None, mat: Vec::new(), id: next_net_id() }))
+        Ok(Box::new(Network { hidden, buckets, mirror, kbuckets, per_band, layout, ft_w: ft_w.into(), ft_w8: Vec::new().into(), x: Default::default(), x_w: Vec::new().into(), ft_b, out_w, out_b, layers: None, mat: Vec::new(), id: next_net_id() }))
     }
 
     /// Share of L1's 4-input blocks that are not all zero, over the bench
@@ -1017,6 +1049,17 @@ impl Network {
         orient_with(&self.layout, self.mirror, king_sq, persp)
     }
 
+    /// The orientation of `persp`'s inputs on a whole board: king bucket and
+    /// mirror half, and with bands the opponent's material.
+    #[inline(always)]
+    pub fn orient_of(&self, pieces: &[u64; 6], colors: &[u64; 2], persp: usize) -> Orient {
+        let mut o = self.orient(lsb(pieces[KING] & colors[persp]), persp);
+        if self.per_band > 0 {
+            o.base += (band(pieces, colors, persp) * self.per_band * INPUTS) as u32;
+        }
+        o
+    }
+
     /// Whether `m` moves the side to move's king into another king bucket
     /// or mirror half (its accumulator must then be rebuilt).
     #[inline]
@@ -1040,7 +1083,7 @@ impl Network {
     fn refresh_w<W: FtW>(&self, ft_w: &[W], pos: &Position, acc: &mut Accumulator) {
         let h = self.hidden;
         for persp in [WHITE, BLACK] {
-            let o = self.orient(pos.king_sq(persp), persp);
+            let o = self.orient_of(&pos.pieces, &pos.colors, persp);
             acc.orient[persp] = o;
             acc.v[persp][..h].copy_from_slice(&self.ft_b);
             let mut occ = pos.occ();
@@ -1083,7 +1126,7 @@ impl Network {
                 (0..2 * per_persp).map(|_| CacheEntry { v: vec![0; self.hidden], pieces: [0; 12], valid: false }).collect();
         }
         let h = self.hidden;
-        let o = self.orient(lsb(pieces[KING] & colors[persp]), persp);
+        let o = self.orient_of(pieces, colors, persp);
         let idx = persp * per_persp + (o.base as usize / INPUTS) * 2 + (o.flip & 7 != 0) as usize;
         let e = &mut cache.entries[idx];
         if !e.valid {
@@ -2731,6 +2774,7 @@ mod tests {
             buckets,
             mirror,
             kbuckets,
+            per_band: 0,
             layout,
             ft_w: v(kbuckets * INPUTS * hidden).into(),
             ft_w8: Vec::new().into(),
@@ -2768,7 +2812,7 @@ mod tests {
                 let b = bucket(pos.occ().count_ones(), B);
                 let view = |persp: usize| -> i32 {
                     let (mut psq, mut rows) = (Vec::new(), Vec::new());
-                    inputs_of(&pos, &net.layout, mirror, &net.x, persp, &mut psq, &mut rows);
+                    inputs_of(&pos, &net.layout, mirror, net.per_band, &net.x, persp, &mut psq, &mut rows);
                     psq.iter().map(|&f| w[f as usize * B + b]).sum()
                 };
                 assert_eq!(net.material(&pos, b), (view(pos.stm) - view(pos.stm ^ 1)) / 64, "{fen}");
@@ -2819,6 +2863,51 @@ mod tests {
             net.refresh(&pos, &mut acc);
             assert_eq!(net.evaluate(&acc, &pos), want as i32 + if pos.stm == WHITE { 1000 } else { -1000 }, "{fen}");
         }
+    }
+
+    /// Material bands: the bands' limits, each side reading the other's
+    /// material, and a net file whose king buckets come once per band.
+    #[test]
+    fn material_bands_pick_the_opponents_band() {
+        crate::attacks::init();
+        const H: usize = 256;
+        const B: usize = 8;
+        // White: king alone, a rook, queen and rook, everything. Black: a minor.
+        for (white, want) in [("4K3", 0), ("R3K3", 0), ("RN2K3", 1), ("R2QK3", 2), ("RNBQK2R", 3)] {
+            let gap = 8 - white.chars().map(|c| c.to_digit(10).unwrap_or(1)).sum::<u32>();
+            let row = if gap > 0 { format!("{white}{gap}") } else { white.to_string() };
+            let pos = Position::from_fen(&format!("2n1k3/8/8/8/8/8/8/{row} w - - 0 1")).unwrap();
+            assert_eq!(band(&pos.pieces, &pos.colors, BLACK), want, "{white}");
+            assert_eq!(band(&pos.pieces, &pos.colors, WHITE), 0);
+        }
+        let layout: [u8; 64] = std::array::from_fn(|sq| (sq / 8 / 4) as u8);
+        let file = |buckets: u32, flags: u32| {
+            let rows = crate::threats::Layout::new(flags & V5_THREATS != 0, false, false).rows;
+            let mut f = b"HDXN".to_vec();
+            for w in [5, H as u32, B as u32, 1, buckets] {
+                f.extend(w.to_le_bytes());
+            }
+            f.extend(layout);
+            for w in [16, L2 as u32, flags, 0] {
+                f.extend(w.to_le_bytes());
+            }
+            f.extend(vec![0u8; 2 * (buckets as usize * INPUTS * H + H) + rows * H + B * 16 * H + 4 * B * (16 + L2 * 16 + L2 + L2 + 1)]);
+            f
+        };
+        let net = Network::from_bytes(&file(8, V5_THREATS | V5_BANDS)).unwrap();
+        assert_eq!((net.kbuckets, net.per_band), (8, 2));
+        // Black's king on its last rank is in bucket 0, white's in the opponent's half in bucket 1.
+        let pos = Position::from_fen("3qkr2/8/8/3K4/8/8/8/R2Q4 w - - 0 1").unwrap();
+        for (persp, bucket) in [(WHITE, 1), (BLACK, 0)] {
+            let o = net.orient_of(&pos.pieces, &pos.colors, persp);
+            assert_eq!(o.base as usize / INPUTS, 2 * 2 + bucket);
+            let (mut psq, mut rows) = (Vec::new(), Vec::new());
+            inputs_of(&pos, &net.layout, net.mirror, net.per_band, &net.x, persp, &mut psq, &mut rows);
+            assert!(psq.iter().all(|&f| f as usize / INPUTS == 2 * 2 + bucket));
+        }
+        // Without the extra inputs, or with buckets that are not in sets of four: refused.
+        assert!(Network::from_bytes(&file(8, V5_BANDS)).is_err());
+        assert!(Network::from_bytes(&file(6, V5_THREATS | V5_BANDS)).is_err());
     }
 
     /// Incremental updates must equal a fresh refresh after every move.

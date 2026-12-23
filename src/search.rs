@@ -1516,7 +1516,7 @@ impl Searcher {
             self.nn.hm[0] = hm_bucket(pos.halfmove);
             self.nn.null[0] = false;
             if net.x.any() {
-                self.nn.ori[0] = [net.orient(pos.king_sq(WHITE), WHITE), net.orient(pos.king_sq(BLACK), BLACK)];
+                self.nn.ori[0] = [WHITE, BLACK].map(|persp| net.orient_of(&pos.pieces, &pos.colors, persp));
                 self.nn.ensure_c(net, 0, pos);
             }
         }
@@ -1929,8 +1929,11 @@ impl Searcher {
             nn.ori[ply] = nn.ori[ply - 1];
             if !m.is_null() {
                 nn.dirty[ply] = Dirty::of_move(pos, m);
-                if net.needs_refresh(pos, m) {
-                    nn.ori[ply][pos.stm] = net.orient(child.king_sq(pos.stm), pos.stm);
+                if net.per_band > 0 && (m.is_capture() || m.is_promo()) {
+                    // Someone's material changed: maybe the other side's band.
+                    nn.ori[ply] = [WHITE, BLACK].map(|persp| net.orient_of(&child.pieces, &child.colors, persp));
+                } else if net.needs_refresh(pos, m) {
+                    nn.ori[ply][pos.stm] = net.orient_of(&child.pieces, &child.colors, pos.stm);
                 }
             }
             nn.xbefore[ply] = Before::new(pos, m);

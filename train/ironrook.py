@@ -40,12 +40,16 @@ PIECE_CHARS = "PNBRQK"
 class Inputs:
     """Input layout: optional left-right mirroring (own king on files e-h)
     and king buckets (a bucket per own-king square, relative to the
-    perspective). Matches nnue::Network::orient."""
+    perspective). Matches nnue::Network::orient. bands: that many copies of
+    the king buckets, one per band of the opponent's non-pawn material
+    (nnue::band; the rows themselves exist only in the engine)."""
 
-    def __init__(self, name, mirror, layout):
+    def __init__(self, name, mirror, layout, bands=1):
         self.name, self.mirror = name, mirror
         self.layout = np.asarray(layout, dtype=np.int64)
         self.k = int(self.layout.max()) + 1
+        self.bands = bands
+        self.k *= bands
         self.size = self.k * INPUTS
         if mirror:
             assert all(self.layout[sq] == self.layout[sq ^ 7] for sq in range(64))
@@ -88,6 +92,7 @@ INPUT_SETS = {
     "kb4": Inputs("kb4", True, _kb4()),
     "kb16": Inputs("kb16", True, _kb16()),
     "kb32": Inputs("kb32", True, _kb32()),
+    "kb16b4": Inputs("kb16b4", True, _kb16(), bands=4),
 }
 PLAIN = INPUT_SETS["plain"]
 
@@ -199,7 +204,8 @@ def export(path, ft_w, ft_b, out_w, out_b, inputs=PLAIN):
 # input sets, whose 8-bit rows follow the feature bias in this order.
 V5_FT8, V5_THREATS, V5_PAIRS, V5_HM, V5_L1S, V5_DUAL, V5_INT = 1, 2, 4, 8, 16, 32, 64
 V5_MAT = 128  # material output: [768][B] i32, in 1/32 centipawns, ends the file
-V5_DIRECT = 256  # direct output: [B][L1] f32 after the output bias
+V5_DIRECT = 256
+V5_BANDS = 512  # king buckets once per band of the opponent's material (inputs.bands)  # direct output: [B][L1] f32 after the output bias
 # Integer dual heads (V5_INT): L1 outputs rescaled to K = 128 x 64 by a per-output
 # multiplier M (>> 16); activations 0..128; L2 weights x 64 (i8), biases x K
 # (i32); output weights x 1024 (i16), bias x 128 x 1024 (i32).
@@ -264,7 +270,7 @@ def export_layered(path, ft_w, ft_b, l1_w, l1_b, l2_w, l2_b, l3_w, l3_b, inputs=
         qx = np.clip(qx, -127, 127).astype("i1")
         assert qx.shape == (x_flags_rows(xflags), hidden), qx.shape
     assert not int_heads or (dual and l1s), "integer heads need dual heads and per-output L1 scales"
-    flags = (V5_FT8 if ft8 else 0) | xflags | (V5_L1S if l1s else 0) | (V5_DUAL if dual else 0) | (V5_INT if int_heads else 0) | (V5_MAT if mat_w is not None else 0) | (V5_DIRECT if direct_w is not None else 0)
+    flags = (V5_FT8 if ft8 else 0) | xflags | (V5_L1S if l1s else 0) | (V5_DUAL if dual else 0) | (V5_INT if int_heads else 0) | (V5_MAT if mat_w is not None else 0) | (V5_DIRECT if direct_w is not None else 0) | (V5_BANDS if inputs.bands > 1 else 0)
     with open(path + ".tmp", "wb") as fh:
         fh.write(b"HDXN" + struct.pack("<IIIII", 5 if flags else 4, hidden, buckets, int(inputs.mirror), inputs.k))
         fh.write(inputs.layout.astype(np.uint8).tobytes())

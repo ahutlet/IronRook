@@ -120,11 +120,13 @@ def main():
     ap.add_argument("--ft8", action="store_true", help="write version 5 with 8-bit feature weights (train with bullet ft8=1)")
     ap.add_argument("--x", default="", help="extra inputs of a bullet `threats` checkpoint, e.g. threats,pairs,hm")
     ap.add_argument("--kb", type=int, default=16, choices=(16, 32), help="king buckets the net was trained with (bullet kb=)")
+    ap.add_argument("--bands", action="store_true", help="king buckets per band of the opponent's material (bullet bands=1)")
     ap.add_argument("--l1", type=int, default=16, choices=(16, 32), help="first hidden layer size (bullet l1=)")
     ap.add_argument("--heads", default="plain", choices=("plain", "dual"), help="hidden layers' heads (bullet heads=)")
     ap.add_argument("--int-heads", action="store_true", help="write the dual heads as integers (net flag 64)")
     args = ap.parse_args()
-    inputs = ironrook.INPUT_SETS[f"kb{args.kb}"]
+    inputs = ironrook.INPUT_SETS[f"kb{args.kb}" + ("b4" if args.bands else "")]
+    assert args.x or not args.bands, "material bands need extra inputs"
     if args.x:
         # Extra inputs: their features exist only in the engine (src/threats.rs),
         # so the float checks here are skipped; compare the engine's `eval`

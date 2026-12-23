@@ -23,7 +23,9 @@
 //! value per output bucket, without king buckets, that goes straight to the
 //! score; it starts from plain piece values), direct (1: a direct output, plain
 //! heads, engine flag V5_DIRECT: every L1 output, unclipped, also goes straight
-//! to the score with a weight per output bucket), map_threads (8),
+//! to the score with a weight per output bucket), bands (1: the king buckets
+//! once per band of the opponent's non-pawn material, engine flag V5_BANDS),
+//! map_threads (8),
 //! debug (print the first n mapped samples) and read_test (seconds: only measure
 //! how fast the disk and CPU deliver positions, then stop).
 //!
@@ -84,7 +86,7 @@ use bullet_compiler::tensor::TValue;
 use ironrook_bullet::{BUFFER, RecordReader, Rng, data_files};
 use ironrook::{
     data::{pack, unpack},
-    nnue::{bucket, inputs_of},
+    nnue::{BANDS, bucket, inputs_of},
     position::Position,
     threats::Layout,
     types::*,
@@ -252,7 +254,8 @@ fn keep(rec: &[u8], r: u64) -> bool {
 /// training positions, with the run's own files, filters, `threads` and
 /// IRONROOK_BLOCK; no GPU used. Run it before paying for a long run: a rate
 /// below the GPU's means the GPU will wait for data.
-fn read_test(files: &[std::path::PathBuf], seed: u64, threads: usize, filtering: bool, layout: &[u8; 64], x: &Layout, secs: f64) {
+#[allow(clippy::too_many_arguments)]
+fn read_test(files: &[std::path::PathBuf], seed: u64, threads: usize, filtering: bool, layout: &[u8; 64], per_band: usize, x: &Layout, secs: f64) {
     use std::{io::Read, time::Instant};
     let bytes: u64 = files.iter().map(|f| std::fs::metadata(f).expect("data file").len()).sum();
     // One thread over the first records: the share the filters keep, and the
@@ -268,7 +271,7 @@ fn read_test(files: &[std::path::PathBuf], seed: u64, threads: usize, filtering:
     for r in &kept {
         let pos = unpack(&r[..]).position();
         for persp in 0..2 {
-            fill(&pos, layout, x, persp, &mut psq, &mut rows);
+            fill(&pos, layout, per_band, x, persp, &mut psq, &mut rows);
             std::hint::black_box((&psq, &rows));
         }
     }
@@ -294,12 +297,12 @@ thread_local! {
 }
 
 /// `persp`'s inputs for `pos` into bullet's lists (-1 ends a short list).
-fn fill(pos: &Position, layout: &[u8; 64], x: &Layout, persp: usize, psq_out: &mut [i32], x_out: &mut [i32]) {
+fn fill(pos: &Position, layout: &[u8; 64], per_band: usize, x: &Layout, persp: usize, psq_out: &mut [i32], x_out: &mut [i32]) {
     BUF.with(|b| {
         let (psq, rows) = &mut *b.borrow_mut();
         psq.clear();
         rows.clear();
-        inputs_of(pos, layout, true, x, persp, psq, rows);
+        inputs_of(pos, layout, true, per_band, x, persp, psq, rows);
         assert!(psq.len() <= MAX_PSQ && rows.len() <= MAX_X, "{} piece-square and {} extra inputs: {}", psq.len(), rows.len(), pos.to_fen());
         for (o, &f) in psq_out.iter_mut().zip(psq.iter()) {
             *o = f as i32;
@@ -316,13 +319,13 @@ fn fill(pos: &Position, layout: &[u8; 64], x: &Layout, persp: usize, psq_out: &m
     });
 }
 
-fn mapper(inputs: &ModelInputs<InputTy>, x: Layout, wdl: f32, layout: [u8; 64]) -> ModelInputsMapper<Rec> {
+fn mapper(inputs: &ModelInputs<InputTy>, x: Layout, wdl: f32, layout: [u8; 64], per_band: usize) -> ModelInputsMapper<Rec> {
     ModelInputsMapper::build(inputs, move |rec: &Rec, step, ((((((stm_psq, ntm_psq), stm_x), ntm_x), out_bucket), target), curve)| {
         let r = unpack(&rec.0);
         let pos = r.position();
         let stm = pos.stm;
-        fill(&pos, &layout, &x, stm, stm_psq, stm_x);
-        fill(&pos, &layout, &x, stm ^ 1, ntm_psq, ntm_x);
+        fill(&pos, &layout, per_band, &x, stm, stm_psq, stm_x);
+        fill(&pos, &layout, per_band, &x, stm ^ 1, ntm_psq, ntm_x);
         out_bucket[0] = bucket(pos.occ().count_ones(), OUTPUT_BUCKETS) as i32;
         // Records hold white's score and result (0, 1, 2): the side to move's here.
         let (score, result) = if stm == WHITE {
@@ -470,6 +473,10 @@ fn main() {
     assert!(kb == 16 || kb == 32, "kb must be 16 or 32");
     assert!(l1_size == 16 || l1_size == 32, "l1 must be 16 or 32");
     let layout = layout64(kb);
+    // bands=1: the king buckets once per band of the opponent's material.
+    let bands = get("bands", "0") == "1";
+    assert!(!(bands && (mat || kb != 16)), "bands=1 needs kb=16 and no material output");
+    let (per_band, kb) = if bands { (kb, kb * BANDS) } else { (0, kb) };
     let psq_inputs = 768 * kb;
     // Which positions train, and the loss (module comment); filter=1 sets every filter's default.
     let all = get("filter", "0") == "1";
@@ -510,10 +517,10 @@ fn main() {
     let resume = args.get("resume").cloned();
     DEBUG_LEFT.store(get("debug", "0").parse().unwrap(), std::sync::atomic::Ordering::Relaxed);
     let files = data_files(&get("data", "data/g1"));
-    println!("hidden {hidden}, king buckets {kb}, l1 {l1_size}, heads {}, material output {mat}, direct output {direct}, extra inputs {sets} ({} rows), ft8 {ft8}, resume {resume:?}, data: {} files", if dual { "dual" } else { "plain" }, x.rows, files.len());
+    println!("hidden {hidden}, king buckets {kb} (material bands {bands}), l1 {l1_size}, heads {}, material output {mat}, direct output {direct}, extra inputs {sets} ({} rows), ft8 {ft8}, resume {resume:?}, data: {} files", if dual { "dual" } else { "plain" }, x.rows, files.len());
 
     if let Some(secs) = args.get("read_test") {
-        read_test(&files, seed, threads, filtering, &layout, &x, secs.parse().expect("read_test=<seconds>"));
+        read_test(&files, seed, threads, filtering, &layout, per_band, &x, secs.parse().expect("read_test=<seconds>"));
         return;
     }
 
@@ -695,7 +702,7 @@ fn main() {
             log_rate: 128,
             track_grad_norms: false,
         },
-        ReadMapLoader::new(reader, mapper(&inputs, x, wdl, layout), map_threads),
+        ReadMapLoader::new(reader, mapper(&inputs, x, wdl, layout, per_band), map_threads),
         |_, _, _| {},
         |optimiser, step| {
             let sb = step.superbatch();
@@ -711,7 +718,7 @@ fn main() {
 
     // Raw outputs (x 400 = centipawns) to compare with the engine's evaluation of the exported net.
     evaluator.load_device_weights(optimiser.weights()).unwrap();
-    let eval_mapper = mapper(&inputs, x, 0.0, layout);
+    let eval_mapper = mapper(&inputs, x, 0.0, layout, per_band);
     let pool = HostPool::new(device.clone());
     for fen in ironrook::bench::POSITIONS {
         let pos = Position::from_fen(fen).unwrap();
