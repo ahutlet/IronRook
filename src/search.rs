@@ -1296,9 +1296,8 @@ impl Searcher {
         }
         let overhead = limits.move_overhead;
         if let Some(mt) = limits.movetime {
-            let t = mt.saturating_sub(overhead).max(1);
-            self.soft_ms = t;
-            self.hard_ms = t;
+            // All of it: only the hard limit, no early stop for a clear move.
+            self.hard_ms = mt.saturating_sub(overhead).max(1);
         } else if let Some(time) = limits.time {
             let avail = time.saturating_sub(overhead).max(1);
             // Without an increment the clock must last the whole game: plan
@@ -1483,6 +1482,13 @@ impl Searcher {
         self.excluded = [Move::NULL; MAX_PLY + 2];
         self.cont_key[0] = NO_KEY;
         self.moves[0] = Move::NULL;
+        // Per-ply notes a node leaves for its neighbours: none from the last search.
+        self.cutoff_cnt = [0; MAX_PLY + 3];
+        self.stat_score = [0; MAX_PLY + 2];
+        self.move_count = [0; MAX_PLY + 2];
+        self.reductions = [0; MAX_PLY + 2];
+        self.pv_flag = [false; MAX_PLY + 2];
+        self.tt_hit = [false; MAX_PLY + 2];
         self.plies_from_null[0] = u16::MAX;
         self.net = crate::nnue::current();
         self.hm_key = self.net.as_ref().is_some_and(|n| n.x.hm);
@@ -1565,6 +1571,10 @@ impl Searcher {
                     done = k + 1;
                 }
                 self.root_excluded.clone_from(&left_out);
+                // A later line can come out ahead of an earlier one: best first.
+                lines[..done].sort_by_key(|(s, _)| -s);
+                (result.score, result.pv) = lines[0].clone();
+                result.best = result.pv[0];
                 // The lines as they stand: the best line (always from this depth,
                 // so it matches `best` and `pv`), then the others from the depth
                 // they were last searched at, without a move shown twice (when
