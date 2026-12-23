@@ -22,8 +22,8 @@ on:
       b: { description: "Version B, the old one", default: "main" }
       a_options: { description: "UCI options of A: Name=value ...", default: "" }
       b_options: { description: "UCI options of B", default: "" }
-      a_net: { description: "Net of A (a file of the nets release)", default: "TF16-1024.nnue" }
-      b_net: { description: "Net of B", default: "TF16-1024.nnue" }
+      a_net: { description: "Net of A (a file of the nets release)", default: "TR2-1024.nnue" }
+      b_net: { description: "Net of B", default: "TR2-1024.nnue" }
       limit: { description: "tc=10+0.1 or nodes=8000; more match options may follow (lag=100)", default: "tc=10+0.1" }
       bounds: { description: "SPRT bounds in Elo", default: "0,5" }
       machines: { description: "Machines at once (at most 10)", default: "10" }

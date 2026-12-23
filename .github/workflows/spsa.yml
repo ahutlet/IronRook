@@ -20,7 +20,7 @@ on:
       set: { description: "v2 for the SearchV2 values, empty for the default search", default: "" }
       values: { description: "Only these values: Name,Name,... (empty: the whole set)", default: "" }
       fix: { description: "With set v2: held at Name=value,... on both sides", default: "" }
-      net: { description: "Net (a file of the nets release)", default: "TF16-1024.nnue" }
+      net: { description: "Net (a file of the nets release)", default: "TR2-1024.nnue" }
       limit: { description: "tc=5+0.05 or nodes=8000", default: "tc=5+0.05" }
       iterations: { description: "Iterations in all (16 games each)", default: "1200" }
       steps: { description: "Iterations per machine and round", default: "12" }
