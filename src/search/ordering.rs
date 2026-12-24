@@ -146,9 +146,7 @@ impl Searcher {
                 UNDER_PROMO
             } else {
                 let value = self.capt_hist(pos, m) + get(P::CapVictim) * victim_value(pos, m) / 8;
-                let least = -value / get(P::GoodCapDiv);
-                let least = if get(P::WinCap) > 0 { least.min(get(P::WinCap)) } else { least };
-                if see(pos, m, least) { GOOD_NOISY + value } else { BAD_NOISY + value }
+                if see(pos, m, -value / get(P::GoodCapDiv)) { GOOD_NOISY + value } else { BAD_NOISY + value }
             };
         }
     }

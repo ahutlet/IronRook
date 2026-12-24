@@ -479,8 +479,7 @@ impl Searcher {
                     return 0;
                 }
                 if v < s_beta {
-                    let noisy = tt_capture as i32 * get(P::SeNoisy) - self.tt_trust * get(P::TtTrust) / HIST_MAX
-                        + get(P::SeFresh) * (pv_node && tt.is_some_and(|e| !e.pv)) as i32;
+                    let noisy = tt_capture as i32 * get(P::SeNoisy) - self.tt_trust * get(P::TtTrust) / HIST_MAX;
                     let dbl = get(P::SeDouble) + get(P::SeDoublePv) * pv_node as i32 + noisy;
                     let tpl = get(P::SeTriple) + get(P::SeTriplePv) * pv_node as i32 + noisy;
                     ext = 1 + (v < s_beta - dbl) as i32 + (v < s_beta - tpl) as i32;

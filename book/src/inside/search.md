@@ -170,8 +170,8 @@ Ideas that might help are added behind a switch, off by default, and turned on
 only after they win a sequential test in games (see
 [Testing changes](../TESTING.md)). Most don't win, and the ones that clearly
 lose are taken out again. The option list has the few still undecided;
-`WinningCapture` (a capture that wins a pawn or more counts as good whatever its
-history) is one.
+`TtRules` (positions on the principal variation stay longer in the transposition
+table, old mate scores less long) is one.
 
 ## Tuning
 

@@ -30,7 +30,7 @@ comparing evaluations without speed. Options for one side go as
 `a.<UciOption>=v`, so one binary tests a switch on and off:
 
 ```sh
-ironrook-match a=./engine b=./engine a.WinningCapture=90 b.WinningCapture=0 ...
+ironrook-match a=./engine b=./engine a.TtRules=1 b.TtRules=0 ...
 ```
 
 Openings come from our own books (`ironrook genbook` for random plausible
@@ -43,7 +43,7 @@ speed, time management) at 10+0.1 and again at 20+0.2.
 
 ```sh
 gh workflow run sprt.yml -f title="futility margin" -f a=my-branch -f b=main
-gh workflow run sprt.yml -f title="winning captures first" -f a_options="WinningCapture=90"
+gh workflow run sprt.yml -f title="hash replacement rules" -f a_options="TtRules=1"
 gh run list --workflow sprt.yml       # the newest run's page has the result so far
 ```
 

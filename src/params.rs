@@ -255,8 +255,6 @@ params! {
     // this much, or raises them when hash moves have been failing.
     // +12.1 [+5.7, +18.5] at 10+0.1 (2026-12-23).
     TtTrust = "TtTrust", 100, 0, 1000;
-    // Ideas of 2026-12-23 and 24, each off until it wins a match (HistSurprise
-    // and NearNull did).
     // NearNull: a null move that falls short of beta by less than this says a
     // real move will probably hold it: the rest of the node is a ply shallower.
     NearNull = "NearNull", 40, 0, 300;
@@ -264,12 +262,6 @@ params! {
     // the static evaluation did not see the best score coming.
     // +4.1 [+1.3, +6.8] at 10+0.1 (2026-12-24).
     HistSurprise = "HistSurprise", 1, 0, 3;
-    // SeFresh: double and triple extensions need this much more where the
-    // line has only just become the principal variation.
-    SeFresh = "SeFreshPv", 0, 0, 300;
-    // WinCap: a capture that wins at least this much is a good one, however
-    // bad its history (0: the history decides alone).
-    WinCap = "WinningCapture", 0, 0, 500;
 }
 
 #[inline(always)]

@@ -1,6 +1,6 @@
 # All UCI options
 
-IronRook has 176 options. The 16 that players use are explained in [Options](../using/options.md). The rest are the search's own values, kept settable so that changes can be tested and tuned with one binary. The engine doesn't list them in its UCI handshake (a GUI shows only the main options and three time-management ones), but `setoption` sets them; `IRONROOK_ALL_OPTIONS=1` lists them all. Their defaults are the tested ones: change them only to experiment. A "switch" is 0 or 1.
+IronRook has 174 options. The 16 that players use are explained in [Options](../using/options.md). The rest are the search's own values, kept settable so that changes can be tested and tuned with one binary. The engine doesn't list them in its UCI handshake (a GUI shows only the main options and three time-management ones), but `setoption` sets them; `IRONROOK_ALL_OPTIONS=1` lists them all. Their defaults are the tested ones: change them only to experiment. A "switch" is 0 or 1.
 
 This page is generated from the engine (`tools/book_options.py`), so it always matches the build it was made from.
 
@@ -132,7 +132,6 @@ Singular extensions (`Se…`): the margin per depth, the extra needed for a doub
 | `NegExt` | 2 | 0 to 3 |
 | `NoShuffle` | off | switch |
 | `TtTrust` | 100 | 0 to 1000 |
-| `SeFreshPv` | 0 | 0 to 300 |
 
 ## Reductions
 
@@ -172,7 +171,7 @@ Late move reductions, in 1/1024 ply: the base, the multiplier and one weight for
 
 ## Move ordering
 
-What counts as a good capture (`GoodCaptureDiv`, `CaptureVictim`, `WinningCapture`) or a good quiet move (`GoodQuiet`), and the bonuses for checks and near the root.
+What counts as a good capture (`GoodCaptureDiv`, `CaptureVictim`) or a good quiet move (`GoodQuiet`), and the bonuses for checks and near the root.
 
 | Option | Default | Range |
 |---|---|---|
@@ -181,7 +180,6 @@ What counts as a good capture (`GoodCaptureDiv`, `CaptureVictim`, `WinningCaptur
 | `CheckBonus` | 8201 | 0 to 40000 |
 | `GoodQuiet` | -12875 | -60000 to 20000 |
 | `LowPlyWeight` | 4 | 0 to 16 |
-| `WinningCapture` | 0 | 0 to 500 |
 
 ## Histories
 

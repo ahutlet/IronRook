@@ -38,9 +38,9 @@ GROUPS = [
      "that a move deserves more or less (`Lmr…`), the hindsight correction, and searching deeper or shallower "
      "after a reduced search did well (`Deeper`, `Shallower`).",
      r"^(Lmr|AlphaRaise|Hindsight|Deeper|Shallower|PostLmr|StatVictim)"),
-    ("Move ordering", "What counts as a good capture (`GoodCaptureDiv`, `CaptureVictim`, `WinningCapture`) or a good "
+    ("Move ordering", "What counts as a good capture (`GoodCaptureDiv`, `CaptureVictim`) or a good "
      "quiet move (`GoodQuiet`), and the bonuses for checks and near the root.",
-     r"^(CaptureVictim|GoodCapture|WinningCapture|CheckBonus|GoodQuiet|LowPlyWeight)"),
+     r"^(CaptureVictim|GoodCapture|CheckBonus|GoodQuiet|LowPlyWeight)"),
     ("Histories", "The bonuses and penalties that train the move-ordering tables (`Bonus…`, `Malus…`), the "
      "weight of each continuation history (`Cont…`), and what is learned after fail lows (`FailLow…`), hash "
      "cutoffs and surprises.", r"^(Bonus|Malus|ContW|LowPlyUpdate|TtCutBonus|EarlyRefuted|FailLow|HistSurprise|ThreatHist)"),
