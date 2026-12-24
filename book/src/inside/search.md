@@ -95,7 +95,8 @@ Some positions are settled before any move is tried:
   reduced search still shows us winning, a real move would be even better, so
   the position is cut off. Tried only where a cutoff is expected, never in
   check or in endgames with only pawns, where passing can be an advantage
-  (zugzwang), and checked by a second search when deep.
+  (zugzwang), and checked by a second search when deep. If passing falls only
+  just short, the rest of the position is searched one ply shallower.
 - **Internal iterative reductions.** With no move from the transposition
   table, search one ply shallower: without a known best move the search is
   less trustworthy anyway, and the next pass will have one.
@@ -169,7 +170,7 @@ Ideas that might help are added behind a switch, off by default, and turned on
 only after they win a sequential test in games (see
 [Testing changes](../TESTING.md)). Most don't win, and the ones that clearly
 lose are taken out again. The option list has the few still undecided;
-`NearNull` (a null move that only just falls short makes the search shallower)
+`CheckSee` (quiet moves are never dropped for losing material while in check)
 is one.
 
 ## Tuning

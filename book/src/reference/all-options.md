@@ -67,32 +67,32 @@ Razoring (`Razor…`), reverse futility pruning (`Rfp…`), null move (`Nmp…`,
 
 | Option | Default | Range |
 |---|---|---|
-| `RazorBase` | 375 | 0 to 2000 |
+| `RazorBase` | 521 | 0 to 2000 |
 | `RazorMult` | 339 | 0 to 1000 |
 | `RfpDepth` | 18 | 3 to 30 |
 | `RfpBase` | 34 | 10 to 100 |
 | `RfpSlope` | 6 | 0 to 10 |
 | `RfpCap` | 82 | 20 to 150 |
-| `RfpNoTt` | 13 | 0 to 50 |
+| `RfpNoTt` | 16 | 0 to 50 |
 | `RfpImproving` | 2120 | 0 to 5000 |
-| `RfpOppWorse` | 399 | 0 to 2000 |
-| `RfpCorr` | 725 | 0 to 2000 |
-| `RfpBlend` | 626 | 0 to 1024 |
+| `RfpOppWorse` | 620 | 0 to 2000 |
+| `RfpCorr` | 682 | 0 to 2000 |
+| `RfpBlend` | 522 | 0 to 1024 |
 | `NmpBase` | 61 | 0 to 800 |
-| `NmpDepthW` | 9 | 0 to 30 |
-| `NmpImproving` | 37 | 0 to 150 |
+| `NmpDepthW` | 5 | 0 to 30 |
+| `NmpImproving` | 34 | 0 to 150 |
 | `NmpR` | 8 | 3 to 10 |
 | `NmpRDepthDiv` | 4 | 2 to 6 |
-| `NmpEvalDiv` | 186 | 60 to 600 |
+| `NmpEvalDiv` | 208 | 60 to 600 |
 | `NmpVerifyDepth` | 16 | 6 to 40 |
 | `IirDepth` | 5 | 2 to 10 |
 | `ProbCutMargin` | 159 | 50 to 400 |
-| `ProbCutImproving` | 46 | 0 to 150 |
+| `ProbCutImproving` | 55 | 0 to 150 |
 | `ProbCutDepth` | 3 | 2 to 8 |
 | `ProbCutReduction` | 4 | 2 to 6 |
-| `SmallProbCut` | 308 | 100 to 1000 |
+| `SmallProbCut` | 272 | 100 to 1000 |
 | `SmallProbCutDepth` | 4 | 1 to 8 |
-| `NearNull` | 0 | 0 to 300 |
+| `NearNull` | 40 | 0 to 300 |
 
 ## Pruning the moves
 
@@ -101,16 +101,16 @@ Late move pruning (`LmpBase`), futility pruning of quiet moves (`Fut…`) and ca
 | Option | Default | Range |
 |---|---|---|
 | `LmpBase` | 2 | 0 to 10 |
-| `CapFutBase` | 155 | 0 to 500 |
-| `CapFutMult` | 172 | 50 to 400 |
-| `CapFutHist` | 71 | 0 to 512 |
+| `CapFutBase` | 104 | 0 to 500 |
+| `CapFutMult` | 189 | 50 to 400 |
+| `CapFutHist` | 10 | 0 to 512 |
 | `SeeCapture` | 107 | 40 to 300 |
-| `SeeCaptureHist` | 22 | 0 to 128 |
+| `SeeCaptureHist` | 30 | 0 to 128 |
 | `ContPrune` | 3129 | 500 to 8000 |
 | `HistDiv` | 4392 | 1000 to 12000 |
 | `FutBase` | 39 | 0 to 400 |
 | `FutMult` | 86 | 30 to 250 |
-| `FutAlpha` | 56 | 0 to 200 |
+| `FutAlpha` | 57 | 0 to 200 |
 | `FutDepth` | 12 | 4 to 20 |
 | `SeeQuiet` | 16 | 4 to 60 |
 | `CheckSee` | off | switch |
@@ -123,12 +123,12 @@ Singular extensions (`Se…`): the margin per depth, the extra needed for a doub
 |---|---|---|
 | `SeDepth` | 6 | 4 to 10 |
 | `SeMargin` | 122 | 32 to 400 |
-| `SeTtPv` | 67 | 0 to 256 |
+| `SeTtPv` | 51 | 0 to 256 |
 | `SeDouble` | 1 | -50 to 300 |
 | `SeDoublePv` | 195 | 0 to 500 |
 | `SeTriple` | 448 | 0 to 1000 |
-| `SeTriplePv` | 251 | 0 to 600 |
-| `SeNoisy` | 102 | 0 to 300 |
+| `SeTriplePv` | 263 | 0 to 600 |
+| `SeNoisy` | 86 | 0 to 300 |
 | `SeNodeExt` | off | switch |
 | `NegExt` | 2 | 0 to 3 |
 | `NoShuffle` | off | switch |
@@ -166,7 +166,7 @@ Late move reductions, in 1/1024 ply: the base, the multiplier and one weight for
 | `LmrNoTt` | 1097 | 0 to 3000 |
 | `LmrFull1` | 5229 | 2000 to 10000 |
 | `LmrFull2` | 5329 | 2000 to 12000 |
-| `Deeper` | 45 | 10 to 120 |
+| `Deeper` | 55 | 10 to 120 |
 | `Shallower` | 6 | 0 to 30 |
 | `PostLmr` | 813 | 0 to 3000 |
 | `AlphaRaiseRed` | 2 | 0 to 4 |
@@ -177,10 +177,10 @@ What counts as a good capture (`GoodCaptureDiv`, `CaptureVictim`, `WinningCaptur
 
 | Option | Default | Range |
 |---|---|---|
-| `CaptureVictim` | 66 | 0 to 256 |
-| `GoodCaptureDiv` | 17 | 4 to 64 |
-| `CheckBonus` | 11974 | 0 to 40000 |
-| `GoodQuiet` | -11823 | -60000 to 20000 |
+| `CaptureVictim` | 92 | 0 to 256 |
+| `GoodCaptureDiv` | 16 | 4 to 64 |
+| `CheckBonus` | 8201 | 0 to 40000 |
+| `GoodQuiet` | -12875 | -60000 to 20000 |
 | `LowPlyWeight` | 4 | 0 to 16 |
 | `WinningCapture` | 0 | 0 to 500 |
 
@@ -195,12 +195,12 @@ The bonuses and penalties that train the move-ordering tables (`Bonus…`, `Malu
 | `BonusBase` | 147 | 0 to 400 |
 | `BonusMax` | 1823 | 500 to 4000 |
 | `BonusTt` | 219 | 0 to 1000 |
-| `BonusStatDiv` | 34 | 8 to 128 |
+| `BonusStatDiv` | 48 | 8 to 128 |
 | `BonusMoves` | 320 | 64 to 2048 |
 | `MalusMult` | 248 | 50 to 400 |
 | `MalusBase` | 48 | 0 to 400 |
 | `MalusMax` | 1667 | 500 to 4000 |
-| `MalusDecay` | 926 | 700 to 1024 |
+| `MalusDecay` | 951 | 700 to 1024 |
 | `ContW1` | 1114 | 0 to 1536 |
 | `ContW2` | 615 | 0 to 1536 |
 | `ContW3` | 462 | 0 to 1536 |
@@ -209,12 +209,12 @@ The bonuses and penalties that train the move-ordering tables (`Bonus…`, `Malu
 | `LowPlyUpdate` | 872 | 0 to 1024 |
 | `TtCutBonus` | 1124 | 0 to 2048 |
 | `EarlyRefuted` | 817 | 0 to 1500 |
-| `FailLowBase` | 66 | 0 to 512 |
-| `FailLowDepth` | 33 | 0 to 128 |
-| `FailLowCap` | 266 | 0 to 1024 |
-| `FailLowLate` | 106 | 0 to 512 |
-| `FailLowEval` | 94 | 0 to 512 |
-| `FailLowEval2` | 98 | 0 to 512 |
+| `FailLowBase` | 3 | 0 to 512 |
+| `FailLowDepth` | 30 | 0 to 128 |
+| `FailLowCap` | 132 | 0 to 1024 |
+| `FailLowLate` | 130 | 0 to 512 |
+| `FailLowEval` | 112 | 0 to 512 |
+| `FailLowEval2` | 161 | 0 to 512 |
 | `HistSurprise` | 1 | 0 to 3 |
 
 ## Correction history
@@ -238,8 +238,8 @@ Futility margin, move count, SEE limit and how far a fail high is drawn towards 
 |---|---|---|
 | `QsFutility` | 152 | 50 to 500 |
 | `QsMoveCount` | 3 | 0 to 6 |
-| `QsSee` | 51 | 0 to 200 |
-| `QsBlend` | 502 | 0 to 1024 |
+| `QsSee` | 47 | 0 to 200 |
+| `QsBlend` | 519 | 0 to 1024 |
 
 ## Everything else
 

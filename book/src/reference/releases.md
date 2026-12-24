@@ -7,8 +7,9 @@ error margins and the time control used. The downloads are on the
 
 ## 1.3.0, 24 December 2026
 
-Bench: `446313 nodes`. Stronger: +47.8 Elo [+40.2, +55.3] over 1.2.4 at 10+0.1
-(1,596 games). At longer time controls the gain is smaller.
+Bench: `394532 nodes`. Stronger: +47.8 Elo [+40.2, +55.3] over 1.2.4 at 10+0.1
+(1,596 games), measured before the last two search changes, which added about
+4 and 6 more. At longer time controls the gain is smaller.
 
 - **New search.** Rebuilt as one design whose parts were tuned together; it
   replaces the old one. It reaches the same depth with far fewer positions:

@@ -15,7 +15,7 @@ Searches a fixed set of positions to a fixed depth (12 unless given) on one
 thread and prints the total nodes and the speed:
 
 ```text
-446313 nodes 856646 nps
+394532 nodes 856646 nps
 ```
 
 The node count is the engine's fingerprint: it is the same on every machine

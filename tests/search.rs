@@ -23,5 +23,5 @@ search_tests!(finds_the_shortest_mate mate_scores_are_true no_legal_move_scores 
 #[test]
 fn signature() {
     ironrook::attacks::init();
-    assert_eq!(ironrook::bench::run(10).0, 146_182, "the search plays differently (depth 10, no net)");
+    assert_eq!(ironrook::bench::run(10).0, 153_444, "the search plays differently (depth 10, no net)");
 }

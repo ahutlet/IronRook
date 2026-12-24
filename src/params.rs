@@ -124,64 +124,65 @@ params! {
     // The search itself (src/search/node.rs): pruning before the moves, move
     // ordering, per-move pruning, extensions, reductions and history updates,
     // meant to be tuned together. First by 1,800 SPSA iterations (2026-12-10,
-    // TF14), then 60 of the values again on TR2 (2026-12-23: +9.4 [+2.8, +16.0]
-    // and +4.3 [+1.2, +7.3] at 10+0.1). Margins in centipawns, reductions in
-    // 1/1024 ply, history weights in 1/1024 unless noted.
-    RazBase = "RazorBase", 375, 0, 2000;
+    // TF14), then all but a few again on TR2 (2026-12-23, three tunes: +9.4
+    // [+2.8, +16.0], +4.3 [+1.2, +7.3], and with NearNull +6.1 [+2.1, +10.1] at
+    // 10+0.1). Margins in centipawns, reductions in 1/1024 ply, history weights
+    // in 1/1024 unless noted.
+    RazBase = "RazorBase", 521, 0, 2000;
     RazMult = "RazorMult", 339, 0, 1000;
     RfpDepth = "RfpDepth", 18, 3, 30;
     RfpBase = "RfpBase", 34, 10, 100;
     RfpSlope = "RfpSlope", 6, 0, 10;
     RfpCap = "RfpCap", 82, 20, 150;
-    RfpNoTt = "RfpNoTt", 13, 0, 50;
+    RfpNoTt = "RfpNoTt", 16, 0, 50;
     RfpImp = "RfpImproving", 2120, 0, 5000;
-    RfpOw = "RfpOppWorse", 399, 0, 2000;
-    RfpCorr = "RfpCorr", 725, 0, 2000;
-    RfpBlend = "RfpBlend", 626, 0, 1024;
+    RfpOw = "RfpOppWorse", 620, 0, 2000;
+    RfpCorr = "RfpCorr", 682, 0, 2000;
+    RfpBlend = "RfpBlend", 522, 0, 1024;
     NmpBase = "NmpBase", 61, 0, 800;
-    NmpDepthW = "NmpDepthW", 9, 0, 30;
-    NmpImp = "NmpImproving", 37, 0, 150;
+    NmpDepthW = "NmpDepthW", 5, 0, 30;
+    NmpImp = "NmpImproving", 34, 0, 150;
     NmpR = "NmpR", 8, 3, 10;
     NmpRDiv = "NmpRDepthDiv", 4, 2, 6;
-    NmpEvalDiv = "NmpEvalDiv", 186, 60, 600;
+    NmpEvalDiv = "NmpEvalDiv", 208, 60, 600;
     NmpVerify = "NmpVerifyDepth", 16, 6, 40;
     HindRed = "HindsightRedMargin", 24, -200, 600;
     IirDepth = "IirDepth", 5, 2, 10;
     PcMargin = "ProbCutMargin", 159, 50, 400;
-    PcImp = "ProbCutImproving", 46, 0, 150;
+    PcImp = "ProbCutImproving", 55, 0, 150;
     PcDepth = "ProbCutDepth", 3, 2, 8;
     PcRed = "ProbCutReduction", 4, 2, 6;
-    SmallPc = "SmallProbCut", 308, 100, 1000;
+    SmallPc = "SmallProbCut", 272, 100, 1000;
     SmallPcDepth = "SmallProbCutDepth", 4, 1, 8;
     // Move ordering (history units; a single table saturates at 16384).
-    CapVictim = "CaptureVictim", 66, 0, 256;
-    GoodCapDiv = "GoodCaptureDiv", 17, 4, 64;
-    CheckBonus = "CheckBonus", 11974, 0, 40000;
-    GoodQuiet = "GoodQuiet", -11823, -60000, 20000;
+    CapVictim = "CaptureVictim", 92, 0, 256;
+    GoodCapDiv = "GoodCaptureDiv", 16, 4, 64;
+    CheckBonus = "CheckBonus", 8201, 0, 40000;
+    GoodQuiet = "GoodQuiet", -12875, -60000, 20000;
     LowPlyW = "LowPlyWeight", 4, 0, 16;
     // Per-move pruning.
     LmpBase = "LmpBase", 2, 0, 10;
-    CapFutBase = "CapFutBase", 155, 0, 500;
-    CapFutMult = "CapFutMult", 172, 50, 400;
-    CapFutHist = "CapFutHist", 71, 0, 512;
+    CapFutBase = "CapFutBase", 104, 0, 500;
+    CapFutMult = "CapFutMult", 189, 50, 400;
+    CapFutHist = "CapFutHist", 10, 0, 512;
     SeeCap = "SeeCapture", 107, 40, 300;
-    SeeCapHist = "SeeCaptureHist", 22, 0, 128;
+    SeeCapHist = "SeeCaptureHist", 30, 0, 128;
     ContPrune = "ContPrune", 3129, 500, 8000;
     HistDiv = "HistDiv", 4392, 1000, 12000;
     FutBase = "FutBase", 39, 0, 400;
     FutMult = "FutMult", 86, 30, 250;
-    FutAlpha = "FutAlpha", 56, 0, 200;
+    FutAlpha = "FutAlpha", 57, 0, 200;
     FutDepth = "FutDepth", 12, 4, 20;
     SeeQuiet = "SeeQuiet", 16, 4, 60;
     // Extensions (singular margins in centipawns; the base per depth in 1/64 cp).
     SeDepth = "SeDepth", 6, 4, 10;
     SeMargin = "SeMargin", 122, 32, 400;
-    SeTtPv = "SeTtPv", 67, 0, 256;
+    SeTtPv = "SeTtPv", 51, 0, 256;
     SeDouble = "SeDouble", 1, -50, 300;
     SeDoublePv = "SeDoublePv", 195, 0, 500;
     SeTriple = "SeTriple", 448, 0, 1000;
-    SeTriplePv = "SeTriplePv", 251, 0, 600;
-    SeNoisy = "SeNoisy", 102, 0, 300;
+    SeTriplePv = "SeTriplePv", 263, 0, 600;
+    SeNoisy = "SeNoisy", 86, 0, 300;
     SeNodeExt = "SeNodeExt", 0, 0, 1;
     NegExt = "NegExt", 2, 0, 3;
     // Reductions, in 1/1024 ply.
@@ -209,7 +210,7 @@ params! {
     LmrNoTt = "LmrNoTt", 1097, 0, 3000;
     LmrFull1 = "LmrFull1", 5229, 2000, 10000;
     LmrFull2 = "LmrFull2", 5329, 2000, 12000;
-    Deeper = "Deeper", 45, 10, 120;
+    Deeper = "Deeper", 55, 10, 120;
     Shallower = "Shallower", 6, 0, 30;
     PostLmr = "PostLmr", 813, 0, 3000;
     AlphaRed = "AlphaRaiseRed", 2, 0, 4;
@@ -218,12 +219,12 @@ params! {
     BonusBase = "BonusBase", 147, 0, 400;
     BonusMax = "BonusMax", 1823, 500, 4000;
     BonusTt = "BonusTt", 219, 0, 1000;
-    BonusStat = "BonusStatDiv", 34, 8, 128;
+    BonusStat = "BonusStatDiv", 48, 8, 128;
     BonusMoves = "BonusMoves", 320, 64, 2048;
     MalusMult = "MalusMult", 248, 50, 400;
     MalusBase = "MalusBase", 48, 0, 400;
     MalusMax = "MalusMax", 1667, 500, 4000;
-    MalusDecay = "MalusDecay", 926, 700, 1024;
+    MalusDecay = "MalusDecay", 951, 700, 1024;
     ContW1 = "ContW1", 1114, 0, 1536;
     ContW2 = "ContW2", 615, 0, 1536;
     ContW3 = "ContW3", 462, 0, 1536;
@@ -232,17 +233,17 @@ params! {
     LowPlyUpd = "LowPlyUpdate", 872, 0, 1024;
     TtCutBonus = "TtCutBonus", 1124, 0, 2048;
     EarlyRefuted = "EarlyRefuted", 817, 0, 1500;
-    FlBase = "FailLowBase", 66, 0, 512;
-    FlDepth = "FailLowDepth", 33, 0, 128;
-    FlCap = "FailLowCap", 266, 0, 1024;
-    FlLate = "FailLowLate", 106, 0, 512;
-    FlEval = "FailLowEval", 94, 0, 512;
-    FlEval2 = "FailLowEval2", 98, 0, 512;
+    FlBase = "FailLowBase", 3, 0, 512;
+    FlDepth = "FailLowDepth", 30, 0, 128;
+    FlCap = "FailLowCap", 132, 0, 1024;
+    FlLate = "FailLowLate", 130, 0, 512;
+    FlEval = "FailLowEval", 112, 0, 512;
+    FlEval2 = "FailLowEval2", 161, 0, 512;
     // Quiescence.
     QsFut = "QsFutility", 152, 50, 500;
     QsMcp = "QsMoveCount", 3, 0, 6;
-    QsSee = "QsSee", 51, 0, 200;
-    QsBlend = "QsBlend", 502, 0, 1024;
+    QsSee = "QsSee", 47, 0, 200;
+    QsBlend = "QsBlend", 519, 0, 1024;
     // Off, not tested alone: a hash cutoff
     // from this depth up is trusted only if the hash move's child entry agrees
     // (0: never checked); no singular extension for a quiet piece moving
@@ -254,10 +255,11 @@ params! {
     // this much, or raises them when hash moves have been failing.
     // +12.1 [+5.7, +18.5] at 10+0.1 (2026-12-23).
     TtTrust = "TtTrust", 100, 0, 1000;
-    // Ideas of 2026-12-23 and 24, each off until it wins a match (HistSurprise did).
+    // Ideas of 2026-12-23 and 24, each off until it wins a match (HistSurprise
+    // and NearNull did).
     // NearNull: a null move that falls short of beta by less than this says a
     // real move will probably hold it: the rest of the node is a ply shallower.
-    NearNull = "NearNull", 0, 0, 300;
+    NearNull = "NearNull", 40, 0, 300;
     // HistSurprise: histories learn as from a search this much deeper when
     // the static evaluation did not see the best score coming.
     // +4.1 [+1.3, +6.8] at 10+0.1 (2026-12-24).

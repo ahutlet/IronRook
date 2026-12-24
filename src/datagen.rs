@@ -1687,12 +1687,22 @@ mod tests {
         }
         // Damage inside the first game (its fifth move, then its start
         // position) costs that game only.
-        // So does a wrong length, shorter or longer than the file.
-        for (at, x) in [(GAME_HEADER + 4 * 4, 0x5a), (9, 0xff), (0, 0xff), (32, 1), (33, 0xff)] {
+        // So does a length beyond the file.
+        for (at, x) in [(GAME_HEADER + 4 * 4, 0x5a), (9, 0xff), (0, 0xff), (33, 0xff)] {
             let mut bad = compact.clone();
             bad[at] ^= x;
             let (parsed, damaged, read) = GameData::parse_all(&bad);
             assert_eq!((parsed.len(), damaged, read), (games.len() - 1, 1, bad.len()), "byte {at}");
+        }
+        // A length one move too long costs the game too; one too short only its last move.
+        let n = games[0].moves.len();
+        for (wrong, kept) in [(n + 1, games.len() - 1), (n - 1, games.len())] {
+            let mut bad = compact.clone();
+            bad[32..34].copy_from_slice(&(wrong as u16).to_le_bytes());
+            let (parsed, damaged, read) = GameData::parse_all(&bad);
+            assert_eq!((parsed.len(), damaged, read), (kept, 1, bad.len()), "{wrong} moves instead of {n}");
+            assert_eq!(parsed.last().unwrap().records(), games.last().unwrap().records());
+            assert!(kept < games.len() || parsed[0].moves[..] == games[0].moves[..n - 1]);
         }
     }
 
