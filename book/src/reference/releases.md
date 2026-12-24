@@ -5,6 +5,34 @@ IronRook's own test games (one version against the previous), with 95%
 error margins and the time control used. The downloads are on the
 [releases page](https://github.com/ahutlet/IronRook/releases).
 
+## 1.3.0, 24 December 2026
+
+Bench: `446313 nodes`. Stronger: +47.8 Elo [+40.2, +55.3] over 1.2.4 at 10+0.1
+(1,596 games). At longer time controls the gain is smaller.
+
+- **New search.** Rebuilt as one design whose parts were tuned together; it
+  replaces the old one. It reaches the same depth with far fewer positions:
+  +20.6 Elo [+11.8, +29.5] at 1+1 over the old search with the same network.
+- **New network, TR2-1024**, trained from scratch on 20 billion positions of
+  IronRook's own self-play: +54.1 [+48.7, +59.5] at 8,000 positions a move,
+  +3.4 [-4.6, +11.5] at 1+1. The gain shrinks as thinking time grows, partly
+  because more games are drawn.
+- **Scores look 2.5 to 4.5 times smaller.** +1.00 now means about a 50% chance
+  to win, as in Stockfish and other engines. Only the number shown changes;
+  `NormalizeScore` off brings the old scale back. The win/draw/loss model is
+  fitted on games of the new network.
+- **AVX2 builds use AVX-512 where the processor has it** (+9% positions a
+  second on a Zen 4). The accumulator code also skips threats that go and come
+  back within one move.
+- **UCI:** `go movetime` uses all of its time, and with `MultiPV` the lines
+  always come best first.
+- **Self-play tools:** `unpackall` uses every core and reads zstd-compressed
+  games directly; `datagen` can let games go on after they are won
+  (`play_on=`) and start new ones from the middle of them (`branch=`).
+- **Search settings:** the old search's options are gone and some names mean
+  something else now ([all options](./all-options.md)).
+  The options players use are unchanged.
+
 ## 1.2.4, 21 December 2026
 
 Bench: `804645 nodes`. Same network and same play as 1.2.0 to 1.2.3; this

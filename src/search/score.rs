@@ -41,14 +41,15 @@ pub fn format_score(s: i32) -> String {
 
 /// The win/draw/loss model's parameters for `pieces` on the board: `a`, the
 /// score the side to move wins with half the time, and `b`, the slope.
-/// Fitted on our own self-play (2026-12-09: 18.8M gen14 positions, played and
-/// scored by TG13 at 5,000 nodes, search score against the game's result):
-/// the score that wins half the time is ~2.6 pawns of our units with a full
-/// board and ~4.4 with 8 pieces or fewer. (Previous fit, gen3: 1.5 and 5.1.)
+/// Fitted on our own self-play (2026-12-24: 5.4M positions played and scored
+/// by TR2-1024 at 5,000 nodes, half of them from games played on to the end;
+/// search score against the game's result): the score that wins half the time
+/// is ~2.5 pawns of our units with a full board and ~4.6 with 8 pieces or
+/// fewer. (TG13's fit of 2026-12-09 was within 20 centipawns of it.)
 pub fn wdl_params(pieces: u32) -> (f64, f64) {
     const P: [f64; 5] = [5.0, 11.5, 17.5, 23.5, 29.5];
-    const A: [f64; 5] = [436.0, 370.0, 330.0, 304.0, 256.0];
-    const B: [f64; 5] = [106.0, 118.0, 134.0, 162.0, 172.0];
+    const A: [f64; 5] = [456.0, 372.0, 336.0, 288.0, 254.0];
+    const B: [f64; 5] = [90.0, 98.0, 120.0, 140.0, 156.0];
     let p = (pieces as f64).clamp(P[0], P[4]);
     let i = (0..4).find(|&i| p <= P[i + 1]).unwrap_or(3);
     let t = (p - P[i]) / (P[i + 1] - P[i]);

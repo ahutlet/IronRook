@@ -59,7 +59,7 @@ how much material is left (the same score means more in an endgame).
 Default on. Reports scores scaled so that +1.00 means about a 50% chance of
 winning, using the same model, as Stockfish and many other engines do. It
 only changes the number shown, never the move. Turn it off for the engine's
-raw centipawns, which are two to four times larger. Raw centipawns drift with the amount of
+raw centipawns, which are 2.5 to 4.5 times larger. Raw centipawns drift with the amount of
 material on the board; normalised scores read the same throughout a game.
 
 ## Draws and contempt
