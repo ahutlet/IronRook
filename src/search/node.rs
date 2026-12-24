@@ -451,7 +451,7 @@ impl Searcher {
                         continue;
                     }
                     let ld = lmr_depth.max(0);
-                    if !(in_check && get(P::CheckSee) != 0) && !see(pos, m, -get(P::SeeQuiet) * ld * ld) {
+                    if !see(pos, m, -get(P::SeeQuiet) * ld * ld) {
                         continue;
                     }
                 }

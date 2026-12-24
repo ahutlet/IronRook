@@ -29,8 +29,8 @@ GROUPS = [
      "(`Nmp…`, `NearNull`), internal iterative reductions, ProbCut (`ProbCut…`) and the cut by a deep hash "
      "bound (`SmallProbCut…`).", r"^(Rfp|Razor|Nmp|NearNull|ProbCut|SmallProbCut|Iir)"),
     ("Pruning the moves", "Late move pruning (`LmpBase`), futility pruning of quiet moves (`Fut…`) and captures "
-     "(`CapFut…`), history pruning (`ContPrune`, `HistDiv`) and SEE pruning (`See…`, `CheckSee`).",
-     r"^(Lmp|Fut|CapFut|ContPrune|HistDiv|See|CheckSee)"),
+     "(`CapFut…`), history pruning (`ContPrune`, `HistDiv`) and SEE pruning (`See…`).",
+     r"^(Lmp|Fut|CapFut|ContPrune|HistDiv|See)"),
     ("Extensions", "Singular extensions (`Se…`): the margin per depth, the extra needed for a double or triple "
      "extension, how much a reliable hash move lowers that (`TtTrust`), and negative extensions.",
      r"^(Se[A-Z]|NegExt|TtTrust|NoShuffle)"),

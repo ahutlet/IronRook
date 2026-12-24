@@ -1,6 +1,6 @@
 # All UCI options
 
-IronRook has 177 options. The 16 that players use are explained in [Options](../using/options.md). The rest are the search's own values, kept settable so that changes can be tested and tuned with one binary. The engine doesn't list them in its UCI handshake (a GUI shows only the main options and three time-management ones), but `setoption` sets them; `IRONROOK_ALL_OPTIONS=1` lists them all. Their defaults are the tested ones: change them only to experiment. A "switch" is 0 or 1.
+IronRook has 176 options. The 16 that players use are explained in [Options](../using/options.md). The rest are the search's own values, kept settable so that changes can be tested and tuned with one binary. The engine doesn't list them in its UCI handshake (a GUI shows only the main options and three time-management ones), but `setoption` sets them; `IRONROOK_ALL_OPTIONS=1` lists them all. Their defaults are the tested ones: change them only to experiment. A "switch" is 0 or 1.
 
 This page is generated from the engine (`tools/book_options.py`), so it always matches the build it was made from.
 
@@ -96,7 +96,7 @@ Razoring (`Razor…`), reverse futility pruning (`Rfp…`), null move (`Nmp…`,
 
 ## Pruning the moves
 
-Late move pruning (`LmpBase`), futility pruning of quiet moves (`Fut…`) and captures (`CapFut…`), history pruning (`ContPrune`, `HistDiv`) and SEE pruning (`See…`, `CheckSee`).
+Late move pruning (`LmpBase`), futility pruning of quiet moves (`Fut…`) and captures (`CapFut…`), history pruning (`ContPrune`, `HistDiv`) and SEE pruning (`See…`).
 
 | Option | Default | Range |
 |---|---|---|
@@ -113,7 +113,6 @@ Late move pruning (`LmpBase`), futility pruning of quiet moves (`Fut…`) and ca
 | `FutAlpha` | 57 | 0 to 200 |
 | `FutDepth` | 12 | 4 to 20 |
 | `SeeQuiet` | 16 | 4 to 60 |
-| `CheckSee` | off | switch |
 
 ## Extensions
 

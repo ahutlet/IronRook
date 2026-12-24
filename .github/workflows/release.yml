@@ -111,6 +111,10 @@ jobs:
           got=$(./target/${{ matrix.target }}/release/ironrook bench | tail -1 | cut -d' ' -f1)
           echo "bench: $got nodes (expected $BENCH)"
           [ "$got" = "$BENCH" ]
+          # The built-in net must be unpacked by "readyok", not on the first move's clock.
+          first=$( (echo isready; echo "go depth 1"; sleep 5; echo quit) | ./target/${{ matrix.target }}/release/ironrook | grep "^info depth 1 " | head -1 | sed 's/.* time \([0-9]*\).*/\1/')
+          echo "first search: $first ms"
+          [ "$first" -lt 100 ]
       - name: Not checked
         if: steps.profile.outputs.run != 'true'
         run: echo "::warning title=${{ matrix.name }} not checked::This runner cannot run the build (no AVX-512). Run its bench elsewhere before publishing (expected $BENCH)."

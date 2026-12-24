@@ -27,6 +27,8 @@ Bench: `394532 nodes`. Stronger: +47.8 Elo [+40.2, +55.3] over 1.2.4 at 10+0.1
   back within one move.
 - **UCI:** `go movetime` uses all of its time, and with `MultiPV` the lines
   always come best first.
+- **First move:** the built-in network is unpacked before the first search;
+  until now that took about 0.2 seconds of the first move's time.
 - **Self-play tools:** `unpackall` uses every core and reads zstd-compressed
   games directly; `datagen` can let games go on after they are won
   (`play_on=`) and start new ones from the middle of them (`branch=`).

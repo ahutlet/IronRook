@@ -37,6 +37,7 @@ pub fn run(depth: i32) -> (u64, u64) {
     let mut searcher = Searcher::new();
     searcher.print_info = false;
     let limits = Limits { depth: Some(depth), ..Default::default() };
+    crate::nnue::current(); // the built-in net is unpacked on first use: not part of the speed
     let t = Instant::now();
     let mut nodes = 0;
     for fen in POSITIONS {

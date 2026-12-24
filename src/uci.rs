@@ -361,7 +361,11 @@ impl Engine {
                 println!("option name SyzygyPath type string default <empty>");
                 println!("uciok");
             }
-            "isready" => println!("readyok"),
+            "isready" => {
+                // Unpacks the built-in net now (0.2 s), not on the first move's clock.
+                crate::nnue::current();
+                println!("readyok");
+            }
             "ucinewgame" => self.new_game(),
             "position" => {
                 self.finish_search();

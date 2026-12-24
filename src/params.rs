@@ -270,8 +270,6 @@ params! {
     // WinCap: a capture that wins at least this much is a good one, however
     // bad its history (0: the history decides alone).
     WinCap = "WinningCapture", 0, 0, 500;
-    // CheckSee: in check, quiet moves are not pruned for losing material.
-    CheckSee = "CheckSee", 0, 0, 1;
 }
 
 #[inline(always)]
