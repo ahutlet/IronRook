@@ -17,9 +17,8 @@ on:
     inputs:
       title: { description: "What is tuned", required: true }
       ref: { description: "Version to tune (branch, tag or commit)", default: "main" }
-      set: { description: "v2 for the SearchV2 values, empty for the default search", default: "" }
-      values: { description: "Only these values: Name,Name,... (empty: the whole set)", default: "" }
-      fix: { description: "With set v2: held at Name=value,... on both sides", default: "" }
+      values: { description: "Only these values: Name,Name,... (empty: every search value)", default: "" }
+      fix: { description: "Held at Name=value,... on both sides and not tuned", default: "" }
       net: { description: "Net (a file of the nets release)", default: "TR2-1024.nnue" }
       limit: { description: "tc=5+0.05 or nodes=8000", default: "tc=5+0.05" }
       iterations: { description: "Iterations in all (16 games each)", default: "1200" }
@@ -113,7 +112,6 @@ jobs:
           I: ${{ matrix.machine }}
           SPSA_SHARD: ${{ matrix.machine }}/${{ strategy.job-total }}
           SPSA_STEPS: ${{ inputs.steps }}
-          SPSA_SET: ${{ inputs.set }}
           SPSA_ONLY: ${{ inputs.values }}
           SPSA_FIX: ${{ inputs.fix }}
           SPSA_R: ${{ inputs.rate }}

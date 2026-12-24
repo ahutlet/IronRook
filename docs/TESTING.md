@@ -30,7 +30,7 @@ comparing evaluations without speed. Options for one side go as
 `a.<UciOption>=v`, so one binary tests a switch on and off:
 
 ```sh
-ironrook-match a=./engine b=./engine a.StagedQuiets=1 b.StagedQuiets=0 ...
+ironrook-match a=./engine b=./engine a.NearNull=40 b.NearNull=0 ...
 ```
 
 Openings come from our own books (`ironrook genbook` for random plausible
@@ -43,7 +43,7 @@ speed, time management) at 10+0.1 and again at 20+0.2.
 
 ```sh
 gh workflow run sprt.yml -f title="futility margin" -f a=my-branch -f b=main
-gh workflow run sprt.yml -f title="SearchV2" -f a_options="SearchV2=1" -f bounds=-5,5
+gh workflow run sprt.yml -f title="near-miss null moves" -f a_options="NearNull=40"
 gh run list --workflow sprt.yml       # the newest run's page has the result so far
 ```
 

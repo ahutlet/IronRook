@@ -7,8 +7,8 @@ use ironrook::types::*;
 /// Every field two equal positions share, for one readable comparison.
 fn fields(p: &Position) -> String {
     format!(
-        "{:x?} {:x?} {:?} stm {} castling {} ep {} clock {} move {} keys {:x} {:x} {:x?} {:x} checkers {:x} pinned {:x}",
-        p.pieces, p.colors, p.board, p.stm, p.castling, p.ep, p.halfmove, p.fullmove, p.hash, p.pawn_hash, p.np_hash, p.minor_hash, p.checkers, p.pinned
+        "{:x?} {:x?} {:?} stm {} castling {} ep {} clock {} move {} keys {:x} {:x} {:x?} checkers {:x} pinned {:x}",
+        p.pieces, p.colors, p.board, p.stm, p.castling, p.ep, p.halfmove, p.fullmove, p.hash, p.pawn_hash, p.np_hash, p.checkers, p.pinned
     )
 }
 

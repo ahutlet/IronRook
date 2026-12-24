@@ -15,13 +15,13 @@ Searches a fixed set of positions to a fixed depth (12 unless given) on one
 thread and prints the total nodes and the speed:
 
 ```text
-804645 nodes 580971 nps
+446313 nodes 856646 nps
 ```
 
 The node count is the engine's fingerprint: it is the same on every machine
 and changes only when the engine's behaviour or its network changes. The
 speed measures your machine. `EvalFile=` benches another network, and any
-search parameter can be set the same way (`RfpMargin=90`), which is how a
+search parameter can be set the same way (`RfpBase=40`), which is how a
 change in search behaviour shows up before any games are played.
 
 The project's `bench.txt` lists the expected node counts with no network,

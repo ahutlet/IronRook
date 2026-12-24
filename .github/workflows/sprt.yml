@@ -4,7 +4,7 @@ name: SPRT
 # machines at once, in batches until the SPRT decides.
 #
 #   gh workflow run sprt.yml -f title="futility margin" -f a=my-branch -f b=main
-#   gh workflow run sprt.yml -f title="SearchV2" -f a_options="SearchV2=1"
+#   gh workflow run sprt.yml -f title="near-miss null moves" -f a_options="NearNull=40"
 #
 # Every machine plays its own openings of the book, both ways round. After a
 # batch the results are added up; without a decision this workflow starts its

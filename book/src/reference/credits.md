@@ -45,8 +45,6 @@ copied or translated.
   heuristics, singular extensions) are common knowledge in computer chess.
 - Stockfish: the threat and pawn-pair input sets (the numbering and code
   are IronRook's own), the layered network shape and many search ideas.
-  The experimental switches `RfpSf`, `NmpSf` and `CorrSf` (off by default)
-  reproduce its published formulas for comparison.
 - bullet: the trainer, and the 16-bucket king layout from its examples.
 - Every network is trained only on IronRook's own self-play games.
 

@@ -77,16 +77,15 @@ with `ls runs/X | sort -t- -k3 -n | tail -1`.
   chess rules (`rules.rs`) or rules that always hold (board, exchanges, hash
   table, notation, training records, net files).
 - `tests/common/search.rs`: what any search must do; `tests/search.rs` runs it
-  on the default search, `tests/search_v2.rs` on SearchV2. A new search test
-  goes there and covers both. `tests/search_v2.rs` also holds SearchV2's node
-  count (as `bench.txt` for the default search): a change in how it searches
-  updates it in the same commit.
+  and holds the node count at a small depth without a net: a change in how the
+  engine searches updates it (and `bench.txt`) in the same commit. The search's
+  own parts are tested in `src/search/tests.rs`.
 - `tests/options.rs`: every setting in range, used, and right in the book.
 - `tests/uci.rs`, `tests/programs.rs`: the engine, match runner, datagen,
   unpacking and books run as programs. `tests/perft.rs`: move counts.
 - Settings belong to the whole process: a test that changes one needs its own
   test file. Per-ply data another node may have left behind gets a
-  `debug_assert!` where it is read (as SearchV2's threat map has).
+  `debug_assert!` where it is read (as the threat map has).
 - A bug fix comes with the test that would have caught it.
 
 ## CI and releases
@@ -133,16 +132,22 @@ include the files of the same name, so those stay the single copy.
 
 **Board and moves.** `Position` (src/position.rs) is bitboards plus a mailbox
 and is *copied* to make a move (`child = pos.clone(); child.make(m)`); there
-is no unmake. Zobrist keys include separate pawn, minor-piece and non-pawn
-keys used by correction history. Move generation (src/movegen.rs) is fully
+is no unmake. Zobrist keys include separate pawn and non-pawn keys used by
+correction history. Move generation (src/movegen.rs) is fully
 legal, with pin and check masks. Sliders use magic bitboards, or pext tables
 on BMI2 builds (src/attacks.rs).
 
-**Search** (src/search.rs) is one `Searcher` per thread sharing a lock-free
-transposition table (src/tt.rs) and a stop flag (Lazy SMP). `negamax` /
-`qsearch` follow the usual modern scheme (aspiration windows, PVS, RFP, null
-move, ProbCut, IIR, singular extensions, LMR / LMP / futility / SEE pruning,
-butterfly, continuation, pawn and capture histories, correction histories).
+**Search** (src/search.rs, src/search/) is one `Searcher` per thread sharing a
+lock-free transposition table (src/tt.rs) and a stop flag (Lazy SMP).
+src/search.rs has the `Searcher` and the loop over depths; `node.rs` one node
+(`search`, `qsearch`), `ordering.rs` move ordering, `history.rs` the histories
+and corrections, `accumulators.rs` what the net needs per ply, `time.rs` the
+clock, `threads.rs` Lazy SMP, `repetition.rs`, `see.rs` and `score.rs` what they
+say. A node follows the usual modern scheme (aspiration windows, PVS, RFP, null
+move at cut nodes, ProbCut, IIR, singular extensions of up to three plies,
+LMR in 1/1024 ply / LMP / futility / SEE pruning, main, low-ply, continuation,
+pawn and capture histories, correction histories). The search it replaced on
+2026-12-24 is at the tag `last-with-old-search`.
 Each child is made as `clone` + `make`, then `push_move` does its bookkeeping
 (accumulator work, continuation-history keys); the call sites prefetch the
 child's hash and correction-history entries around it (with threat nets, as

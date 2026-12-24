@@ -1,11 +1,16 @@
 # Search
 
-The search (`src/search.rs`) decides which move to play. It is an alpha-beta
-search in the modern style: most of what it does is decide which moves
-*don't* need a full look. This page describes the parts that are switched on
-in the released engine. Every number it uses is a UCI option (listed under
+The search (`src/search.rs` and the files in `src/search/`) decides which move
+to play. It is an alpha-beta search in the modern style: most of what it does
+is decide which moves *don't* need a full look. This page describes what the
+released engine does. Every number it uses is a UCI option (listed under
 [All UCI options](../reference/all-options.md)); most were set by automated
 tuning and then confirmed in games.
+
+This search came with version 1.3.0. The one before it grew an idea at a time,
+each tuned around the others; this one was designed as a whole, so that its
+parts could be tuned together. It needs far fewer positions to reach the same
+depth, and scored 20.6 Elo more at 1+1 [+11.8, +29.5].
 
 ## Iterative deepening
 
@@ -59,59 +64,79 @@ stages:
 
 1. the move from the transposition table, checked for legality and searched
    before any other move is even generated;
-2. captures and promotions that don't lose material, ordered by the captured
-   piece and by a history of how well that capture has worked;
-3. quiet moves, ordered by learned statistics: a main history (indexed by
-   whether the move's start and end squares are attacked), continuation
-   histories (how well this move has worked after the opponent's last move,
-   after our own move before it, and after the move four plies back), and
-   killer moves (quiet moves that recently caused
-   cutoffs at the same depth);
-4. captures that lose material, last.
+2. good captures and promotions to a queen, ordered by the captured piece and
+   by a history of how well that capture has worked. A capture is good when
+   the exchange it starts doesn't lose more than its history allows;
+3. good quiet moves, ordered by learned statistics: a main history (split by
+   whether the move's start and end squares are attacked), a history for the
+   pawn structure, one for the first four plies of the search, and
+   continuation histories (how well this move has worked after the moves
+   played one, two, three, four and six plies earlier). Moving a piece out of
+   a cheaper piece's reach, and a check that doesn't lose material, count
+   extra;
+4. bad captures, then bad quiet moves, then promotions to other pieces.
 
 The histories are updated at every node: the move that caused a cutoff gets a
-bonus, and the quiet moves tried before it a penalty.
+bonus, and the moves tried before it a penalty. When every reply fails, the
+move that led to the position gets the bonus. The histories learn more from a
+position whose static evaluation did not foresee how good its best move was.
 
 ## Before searching the moves
 
-Some positions are pruned before any move is tried:
+Some positions are settled before any move is tried:
 
-- **Reverse futility pruning.** At low depth, if the static evaluation is
-  far enough above what's needed, return without searching.
-- **Razoring.** At low depth, if the evaluation is far below what's needed,
-  only a capture search decides.
+- **Razoring.** If the evaluation is far below what's needed, only a capture
+  search decides.
+- **Reverse futility pruning.** If the static evaluation is far enough above
+  what's needed, return without searching. The margin grows with the depth,
+  so this works up to depth 17; it's left out on and near the principal
+  variation.
 - **Null move pruning.** Let the opponent move twice (pass the turn). If a
   reduced search still shows us winning, a real move would be even better, so
-  the position is cut off. Skipped in check and in endgames with only pawns,
-  where passing can be an advantage (zugzwang).
-- **ProbCut.** If a shallow search of a good capture already beats the window
-  by a margin, a full search very likely would too.
+  the position is cut off. Tried only where a cutoff is expected, never in
+  check or in endgames with only pawns, where passing can be an advantage
+  (zugzwang), and checked by a second search when deep.
 - **Internal iterative reductions.** With no move from the transposition
   table, search one ply shallower: without a known best move the search is
   less trustworthy anyway, and the next pass will have one.
+- **ProbCut.** If a shallow search of a good capture already beats the window
+  by a margin, a full search very likely would too. A score in the
+  transposition table that beats it by a larger margin settles the position
+  without a search.
+- **Hindsight.** The move leading here was often searched with less depth. If
+  the static evaluation now says that was too much or too little, the depth is
+  corrected by a ply.
 
 ## While searching the moves
 
-- **Late move reductions.** Moves late in the order are searched less deeply,
-  more so the later they come, the deeper the search, and the worse their
-  history. A reduced move that turns out to be good is searched again at full
-  depth.
-- **Late move pruning.** At low depth, quiet moves past a count are skipped.
-- **Futility pruning.** A quiet move is skipped if the evaluation plus a
-  margin can't reach the window.
-- **History pruning.** A quiet move with a bad enough history is skipped at
-  low depth.
+- **Late move reductions.** Moves late in the order are searched less deeply.
+  The reduction is a sum in 1/1024 ply: it starts from the depth and the
+  number of moves tried, and about fifteen signs add to it or take from it,
+  such as the move's history, whether a cutoff is expected here, whether the
+  position was once on the principal variation, and how far the static
+  evaluation is from the window. It applies to captures too, and near the root
+  it can turn negative: a promising move is then searched deeper. A reduced
+  move that turns out to be good is searched again.
+- **Late move pruning.** Quiet moves past a count, which grows with the depth,
+  are skipped.
+- **Futility pruning.** A move is skipped if the evaluation plus a margin can't
+  reach the window. The margin follows the depth the move would really be
+  searched to, so a move with a bad history is skipped sooner.
+- **History pruning.** A quiet move with a bad enough history is skipped.
 - **SEE pruning.** Static exchange evaluation works out the material result
   of the exchanges on a square. Moves that lose too much material that way are
-  skipped at low depth.
+  skipped.
 
 ## Extensions
 
 - **Singular extensions.** When one move (the table move) is much better than
   every alternative, which a reduced search with that move excluded shows, it
-  is searched a ply deeper, two plies if the gap is large. If even the
-  alternatives beat the window, the node is cut off at once (multi-cut).
-- **Check extension.** Moves that give check are searched a ply deeper.
+  is searched a ply deeper, and two or three plies if the gap is large. The
+  gap needed follows how often the table's moves have turned out best lately.
+  If even the alternatives beat the window, the node is cut off at once
+  (multi-cut); if they come close, the table move is searched less deeply.
+
+There is no extension for checks.
 
 ## Correcting the evaluation
 
@@ -130,7 +155,7 @@ and promotions until the position is quiet, so a position in the middle of an
 exchange isn't misjudged. The side to move may also "stand pat", keeping the
 static evaluation instead of capturing. Captures that can't raise the score
 enough (futility) or that lose material (SEE) are skipped, and only the first
-few are tried.
+few are tried, apart from recaptures, checks and promotions.
 
 ## Tablebases
 
@@ -138,20 +163,14 @@ With `SyzygyPath` set, positions with few pieces reached right after a
 capture or pawn move are looked up instead of searched; see
 [Opening book and tablebases](../using/book-and-tablebases.md).
 
-## Switches under test
+## Ideas under test
 
 Ideas that might help are added behind a switch, off by default, and turned on
 only after they win a sequential test in games (see
-[Testing changes](../TESTING.md)). The option list has a few dozen of these;
-`Cuckoo` (detecting upcoming repetitions) is one.
-
-There is also a second complete search, `SearchV2`. The default search grew
-one idea at a time, each tuned around the others; SearchV2 redesigns the whole
-node as one piece to be tuned together. It builds a much smaller tree: on the
-project's test positions it reaches depth 16 with about half the nodes of the
-default search, close to Stockfish's count. So far it plays about as well as
-the default search, not better, so it stays off. It's retested whenever the
-network improves, since a better evaluation makes aggressive pruning safer.
+[Testing changes](../TESTING.md)). Most don't win, and the ones that clearly
+lose are taken out again. The option list has the few still undecided;
+`NearNull` (a null move that only just falls short makes the search shallower)
+is one.
 
 ## Tuning
 

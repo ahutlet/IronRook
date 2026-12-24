@@ -26,7 +26,7 @@ Keep the token private: anyone who has it can play as your bot.
 The bot runs a single static binary with the network built in. On Linux:
 
 ```sh
-IRONROOK_NET=nets/TF16-1024.nnue RUSTFLAGS="-C target-cpu=x86-64-v3" \
+IRONROOK_NET=nets/TR2-1024.nnue RUSTFLAGS="-C target-cpu=x86-64-v3" \
   cargo build --release --target x86_64-unknown-linux-musl
 ```
 

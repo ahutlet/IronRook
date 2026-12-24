@@ -91,8 +91,6 @@ pub struct Position {
     pub pawn_hash: u64,
     /// Zobrist keys of each side's pieces other than pawns (for correction history).
     pub np_hash: [u64; 2],
-    /// Zobrist key of the knights and bishops of both sides (for correction history).
-    pub minor_hash: u64,
     /// Enemy pieces giving check to the side to move.
     pub checkers: u64,
     /// The side to move's pieces pinned to its own king.
@@ -129,7 +127,6 @@ impl Position {
             hash: 0,
             pawn_hash: 0,
             np_hash: [0; 2],
-            minor_hash: 0,
             checkers: 0,
             pinned: 0,
         }
@@ -349,9 +346,6 @@ impl Position {
             self.pawn_hash ^= ZOBRIST.piece[p as usize][sq];
         } else {
             self.np_hash[piece_color(p)] ^= ZOBRIST.piece[p as usize][sq];
-            if piece_type(p) == KNIGHT || piece_type(p) == BISHOP {
-                self.minor_hash ^= ZOBRIST.piece[p as usize][sq];
-            }
         }
     }
 
@@ -367,9 +361,6 @@ impl Position {
             self.pawn_hash ^= ZOBRIST.piece[p as usize][sq];
         } else {
             self.np_hash[piece_color(p)] ^= ZOBRIST.piece[p as usize][sq];
-            if piece_type(p) == KNIGHT || piece_type(p) == BISHOP {
-                self.minor_hash ^= ZOBRIST.piece[p as usize][sq];
-            }
         }
         p
     }

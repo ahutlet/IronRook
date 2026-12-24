@@ -1,6 +1,4 @@
-//! What any search must do. `search_tests!(v2)` makes one test of each for a
-//! test file: the default search and SearchV2 each have their own (settings
-//! belong to the whole process).
+//! What any search must do; `tests/search.rs` runs all of it.
 
 use super::{Rng, fens, legal, pos};
 use ironrook::position::Position;
@@ -31,10 +29,6 @@ impl Player {
     pub fn depth(&mut self, fen: &str, depth: i32) -> SearchResult {
         self.go(&pos(fen), &[], Limits { depth: Some(depth), ..Default::default() })
     }
-}
-
-pub fn use_search(v2: bool) {
-    assert!(ironrook::params::set("SearchV2", v2 as i32));
 }
 
 /// Can the side to move force mate in at most `n` of its moves? By trying everything.
@@ -271,21 +265,4 @@ pub fn a_queen_up_is_winning() {
     let down = e.depth("rnb1kbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR b KQkq - 0 1", 8).score;
     assert!((400..MATE_BOUND).contains(&up), "{up}");
     assert!((-MATE_BOUND..-400).contains(&down), "{down}");
-}
-
-#[macro_export]
-macro_rules! search_tests {
-    ($v2:expr; $($name:ident)*) => { $(
-        #[test]
-        fn $name() {
-            common::search::use_search($v2);
-            common::search::$name();
-        }
-    )* };
-    ($v2:expr) => {
-        $crate::search_tests!($v2; finds_the_shortest_mate mate_scores_are_true no_legal_move_scores dead_draws_score_zero
-            a_lost_side_takes_the_repetition same_search_twice_is_the_same a_new_game_forgets_the_last
-            lines_are_legal_and_scores_in_range limits_are_kept several_lines_are_distinct_and_in_order plays_whole_games
-            wins_basic_endings stops_when_told threads_share_the_work a_queen_up_is_winning);
-    };
 }

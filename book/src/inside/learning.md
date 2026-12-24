@@ -35,7 +35,8 @@ there each generation taught the next.
 | 14 | 9–11 | TG13 | TG1 trained further on its own newest games |
 | 15 | 11 | TF14 | a full retrain from scratch on generations 6 to 14 |
 | 16 | 11–13 | TF15b | trained further on generations 14 and 15 |
-| 17 | 13 on | TF16 | trained further on generations 15 and 16; the network it plays with today |
+| 17 | 13–23 | TF16 | trained further on generations 15 and 16 |
+| 18 | 23 on | TR2 | a full retrain from scratch on 20 billion positions of generations 6 to 17; the network it plays with today |
 
 Each step up the ladder was measured in games against the network before it:
 the material buckets were worth about 80 Elo, the layered shape 21, king

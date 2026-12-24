@@ -7,7 +7,7 @@ far largest layer up to date incrementally: a move changes only a few inputs,
 so the search adjusts a running sum instead of recomputing the layer. The
 rest of the network is small enough to compute in full for every position.
 
-This page describes the current network, TF16-1024. The code is in
+This page describes the current network, TR2-1024. The code is in
 `src/nnue.rs` and `src/threats.rs`.
 
 ## Inputs
@@ -118,5 +118,6 @@ against.
 The code and the trainer also support 32 king buckets, 32 neurons in the
 first small layer, a "dual head" variant and an all-integer version of the
 small layers. A network of that shape has been trained; it was a little
-faster to a given depth but weaker than TF16, so it isn't used. Larger shapes
+faster to a given depth but weaker than the network of the time (TF16), so it
+isn't used. Larger shapes
 need more data, and the project's data keeps growing.

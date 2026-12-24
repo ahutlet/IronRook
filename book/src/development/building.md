@@ -25,7 +25,7 @@ evaluation, much weaker, until it gets one with
 releases do, name it at build time:
 
 ```sh
-IRONROOK_NET=nets/TF16-1024.nnue RUSTFLAGS="-C target-cpu=native" cargo build --release
+IRONROOK_NET=nets/TR2-1024.nnue RUSTFLAGS="-C target-cpu=native" cargo build --release
 ```
 
 The networks are on the
@@ -48,7 +48,7 @@ These are the settings the official releases use:
 
 ```sh
 rustup target add x86_64-unknown-linux-musl
-IRONROOK_NET=nets/TF16-1024.nnue RUSTFLAGS="-C target-cpu=x86-64-v3" \
+IRONROOK_NET=nets/TR2-1024.nnue RUSTFLAGS="-C target-cpu=x86-64-v3" \
   cargo build --release --target x86_64-unknown-linux-musl --bin ironrook
 ```
 

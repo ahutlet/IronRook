@@ -70,11 +70,11 @@ too (`src/params.rs`), so one binary serves for tests and tuning.
 
 ## Engine
 
-- **Search** (`src/search.rs`): iterative deepening with aspiration windows,
+- **Search** (`src/search.rs`, `src/search/`): iterative deepening with aspiration windows,
   PVS, a lock-free shared hash table, Lazy SMP; reverse futility, null move,
-  ProbCut, razoring, IIR, singular extensions with multi-cut, late-move
-  reductions and pruning, futility and SEE pruning; quiet (threat-indexed),
-  capture and continuation histories; pawn, non-pawn and continuation
+  ProbCut, razoring, IIR, singular extensions of up to three plies with
+  multi-cut, late-move reductions and pruning, futility and SEE pruning; quiet
+  (threat-indexed), low-ply, pawn, capture and continuation histories; pawn, non-pawn and continuation
   correction histories; quiescence with its own futility and move-count
   pruning; time management by best-move stability and node effort.
 - **Evaluation** (`src/nnue.rs`, `src/threats.rs`): 16 mirrored king buckets x
@@ -82,7 +82,7 @@ too (`src/params.rs`), so one binary serves for tests and tuning.
   inputs, into a 1024-wide feature layer per side; clipped pairwise products
   -> 16 -> 32 -> 1, eight material output buckets. Accumulators are updated
   incrementally (with a refresh cache for king moves); for nets with threat
-  inputs, lazily, one combined accumulator per ply. The current net, TF16-1024,
+  inputs, lazily, one combined accumulator per ply. The current net, TR2-1024,
   uses threat inputs.
 - **Move generation** (`src/movegen.rs`): fully legal, with pin and check
   masks; copy-make positions.
@@ -140,10 +140,7 @@ Because of that, everything else is kept strict:
 - Every network is trained only on IronRook's own self-play games. No
   other engine's games, evaluations or nets.
 - Ideas come from many engines and their authors' write-ups; the code is
-  this project's own. A few experimental switches (`RfpSf`, `NmpSf`,
-  `CorrSf`, off by default) reproduce Stockfish's published pruning and
-  correction-history formulas, with its constants, so the two can be compared
-  inside one search.
+  this project's own.
 
 ## Credits
 

@@ -3,7 +3,7 @@
 Given a clock, the engine has to decide how long to think about each move.
 Think too long early and it ends the game in time trouble; too little and it
 wastes the clock it has. IronRook's time manager (`set_time` in
-`src/search.rs`) works in two steps: a plan before the search, and decisions
+`src/search/time.rs`) works in two steps: a plan before the search, and decisions
 during it.
 
 ## The plan

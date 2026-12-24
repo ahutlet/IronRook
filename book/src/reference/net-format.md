@@ -39,7 +39,7 @@ Versions 1 and 2 end the header at offset 16, version 3 at 88, version 4 at
 | 256 | DIRECT | a direct output: each L1 output, unclipped, also goes straight to the score (not with DUAL) |
 | 512 | BANDS | the king buckets come four times over, one set for each band of the opponent's non-pawn material (minor 3, rook 5, queen 9: below 6, below 14, below 25, and more); K counts all of them (needs extra inputs, not with MAT) |
 
-TF16-1024 has THREATS, PAIRS, HM and L1S (flags = 30), with H = 1024, K = 16,
+TR2-1024 has THREATS, PAIRS, HM and L1S (flags = 30), with H = 1024, K = 16,
 mirroring, L1 = 16, L2 = 32 and 8 output buckets.
 
 ## Versions 1 to 3: one output layer

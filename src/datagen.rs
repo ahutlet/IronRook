@@ -164,7 +164,7 @@ impl Config {
                         _ => return Err(format!("format must be games or records, got {v}")),
                     }
                 }
-                // Any search parameter by its UCI name, e.g. SearchV2=1, so
+                // Any search parameter by its UCI name, e.g. RfpBase=40, so
                 // datagen can try search settings without a new build.
                 _ => {
                     let value = v.parse::<i32>().map_err(|e| format!("{k}: {e}"))?;

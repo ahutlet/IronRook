@@ -18,7 +18,7 @@ these files, with the version number in each name:
 | `ironrook-…-linux-arm64` | Linux on 64-bit ARM processors with the dot-product instructions: Raspberry Pi 5, AWS Graviton 2 and newer, Ampere |
 | `ironrook-…-macos-arm64` | Macs with Apple silicon (M1 and later) |
 | `ironrook-…-macos-x86-64-avx2` | Intel Macs with AVX2 (2013 and later) |
-| `TF16-1024.nnue` | The network on its own, for the `EvalFile` option. You don't need it: every build has it inside |
+| `TR2-1024.nnue` | The network on its own, for the `EvalFile` option. You don't need it: every build has it inside |
 
 On Linux, if you are not sure about AVX-512, take the AVX2 build: it runs
 everywhere the AVX-512 build does, only a little slower. Intel's 12th to 14th
