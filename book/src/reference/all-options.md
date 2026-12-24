@@ -1,6 +1,6 @@
 # All UCI options
 
-IronRook has 318 options. The 16 that players use are explained in [Options](../using/options.md). The rest are the search's own values, kept settable so that changes can be tested and tuned with one binary. The engine doesn't list them in its UCI handshake (a GUI shows only the main options and three time-management ones), but `setoption` sets them; `IRONROOK_ALL_OPTIONS=1` lists them all. Their defaults are the tested ones: change them only to experiment. A "switch" is 0 or 1.
+IronRook has 332 options. The 16 that players use are explained in [Options](../using/options.md). The rest are the search's own values, kept settable so that changes can be tested and tuned with one binary. The engine doesn't list them in its UCI handshake (a GUI shows only the main options and three time-management ones), but `setoption` sets them; `IRONROOK_ALL_OPTIONS=1` lists them all. Their defaults are the tested ones: change them only to experiment. A "switch" is 0 or 1.
 
 This page is generated from the engine (`tools/book_options.py`), so it always matches the build it was made from.
 
@@ -152,6 +152,20 @@ The values of the second search, `SearchV2` (off by default). They mirror the gr
 | `V2IirPrior` | 0 | 0 to 8 |
 | `V2IirTt` | off | switch |
 | `V2LmrCheck` | 0 | 0 to 3000 |
+| `V2NearNull` | 0 | 0 to 300 |
+| `V2NmpPrior` | 0 | 0 to 300 |
+| `V2NmpTtBound` | off | switch |
+| `V2RazorAllNodes` | off | switch |
+| `V2HistSurprise` | 0 | 0 to 3 |
+| `V2CorrQueens` | off | switch |
+| `V2MultiCutCorr` | off | switch |
+| `V2EvalRecord` | off | switch |
+| `V2LmrLateral` | 0 | 0 to 256 |
+| `V2AspStable` | 0 | 0 to 12 |
+| `V2ProbCutImpDepth` | 0 | 0 to 2 |
+| `V2ProbCutSeeZero` | off | switch |
+| `V2ProbCutBad` | off | switch |
+| `V2QsHistory` | 0 | 0 to 512 |
 
 ## Stockfish comparison switches
 

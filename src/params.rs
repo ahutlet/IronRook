@@ -519,6 +519,45 @@ params! {
     // V2LmrCheck: quiet moves that give check are reduced by this much less
     // (1/1024 ply).
     V2LmrCheck = "V2LmrCheck", 0, 0, 3000;
+    // Ideas of 2026-12-23, each off until it wins a match.
+    // V2NearNull: a null move that falls short of beta by less than this says a
+    // real move will probably hold it: the rest of the node is a ply shallower.
+    V2NearNull = "V2NearNull", 0, 0, 300;
+    // V2NmpPrior: each null-move cutoff among the parent's earlier moves makes
+    // the next one easier to try, by this much of the static evaluation.
+    V2NmpPrior = "V2NmpPrior", 0, 0, 300;
+    // V2NmpTt: the null move only has to reach a hash lower bound just below
+    // beta (from an entry at most two plies shallower).
+    V2NmpTt = "V2NmpTtBound", 0, 0, 1;
+    // V2RazAll: razoring only where every move is expected to fail low.
+    V2RazAll = "V2RazorAllNodes", 0, 0, 1;
+    // V2HistSurprise: histories learn as from a search this much deeper when
+    // the static evaluation did not see the best score coming.
+    V2HistSurprise = "V2HistSurprise", 0, 0, 3;
+    // V2CorrQueens: the pawn correction history tells positions with queens
+    // from those without.
+    V2CorrQueens = "V2CorrQueens", 0, 0, 1;
+    // V2MultiCorr: a multi-cut teaches the correction histories too.
+    V2MultiCorr = "V2MultiCutCorr", 0, 0, 1;
+    // V2EvalRecord: a reduced move whose gain in static evaluation beats that
+    // of every reduced move before it gets a ply back.
+    V2EvalRecord = "V2EvalRecord", 0, 0, 1;
+    // V2Lateral: off the principal variation, reductions grow by this much
+    // (1/1024 ply) with every doubling of the move numbers on the path here
+    // (three doublings are neutral, at most twelve count).
+    V2Lateral = "V2LmrLateral", 0, 0, 256;
+    // V2AspStable: the first window at the root is up to this much narrower
+    // while best move and score stay the same from depth to depth.
+    V2AspStable = "V2AspStable", 0, 0, 12;
+    // V2PcImpDepth: ProbCut searches this many plies less when improving.
+    V2PcImpDepth = "V2ProbCutImpDepth", 0, 0, 2;
+    // V2PcSeeZero: ProbCut never tries a capture that loses material.
+    V2PcSeeZero = "V2ProbCutSeeZero", 0, 0, 1;
+    // V2PcBad: captures that ProbCut saw fall short of beta are tried late.
+    V2PcBad = "V2ProbCutBad", 0, 0, 1;
+    // V2QsHist: a move's history shifts the exchange it may lose in quiescence
+    // by up to this much.
+    V2QsHist = "V2QsHistory", 0, 0, 512;
     // Off until tested (2026-12-21). UseUnfinished: when the time runs out
     // in the middle of a depth, play the best move that depth has proven so
     // far instead of the last finished depth's. SmpVote: with several threads,

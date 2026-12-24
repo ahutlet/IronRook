@@ -236,6 +236,8 @@ impl Searcher {
         self.threat_ok[ply] = false;
         self.cutoff_cnt[ply + 2] = 0;
         self.stat_score[ply + 1] = 0;
+        self.null_cuts[ply + 1] = 0;
+        self.eval_record[ply] = -INF;
 
         if !root {
             if pos.halfmove >= 100 {
@@ -381,11 +383,23 @@ impl Searcher {
             if prior_r >= 2 && depth >= 2 && static_eval + self.evals[ply - 1] > get(P::V2HindRed) {
                 depth -= 1;
             }
+            if get(P::V2EvalRecord) != 0 && prior_r >= 1 && self.excluded[ply - 1].is_null() {
+                let gain = -(static_eval + self.evals[ply - 1]);
+                let record = self.eval_record[ply - 1];
+                if gain > record {
+                    self.eval_record[ply - 1] = gain;
+                    depth += (record != -INF) as i32;
+                }
+            }
         }
+
+        // Captures ProbCut saw fall short of beta (V2PcBad).
+        let mut refuted = [Move::NULL; 8];
+        let mut n_refuted = 0;
 
         if !in_check && excluded.is_null() {
             // Razoring: hopelessly below alpha: let quiescence decide.
-            if !pv_node && eval + get(P::V2RazBase) + get(P::V2RazMult) * depth * depth <= alpha {
+            if !pv_node && (all_node || get(P::V2RazAll) == 0) && eval + get(P::V2RazBase) + get(P::V2RazMult) * depth * depth <= alpha {
                 let v = self.qsearch2(pos, ply, alpha, alpha + 1, shared);
                 if v <= alpha {
                     return v;
@@ -412,33 +426,41 @@ impl Searcher {
                 && ply >= self.nmp_min_ply
                 && beta > -MATE_BOUND
                 && beta >= -1500
-                && static_eval >= beta - get(P::V2NmpDepthW) * depth - get(P::V2NmpImp) * improving as i32 + get(P::V2NmpBase)
+                && static_eval + get(P::V2NmpPrior) * self.null_cuts[ply]
+                    >= beta - get(P::V2NmpDepthW) * depth - get(P::V2NmpImp) * improving as i32 + get(P::V2NmpBase)
                 && pos.has_non_pawn_material(pos.stm)
             {
+                let near_hash = get(P::V2NmpTt) != 0 && tt_valid && tt_bound == BOUND_LOWER && tt_score < beta && tt_score.abs() < MATE_BOUND && tt_depth >= depth - 2;
+                let goal = if near_hash { tt_score } else { beta };
                 let r = get(P::V2NmpR) + depth / get(P::V2NmpRDiv) + ((static_eval - beta) / get(P::V2NmpEvalDiv)).max(0);
                 let mut child = pos.clone();
                 child.make_null();
                 shared.tt.prefetch(tt_key(&child, self.hm_key));
                 self.push_move(pos, &child, Move::NULL, ply + 1);
                 self.hashes.push(pos.hash);
-                let score = -self.search2(&child, depth - r, ply + 1, -beta, -beta + 1, false, shared);
+                self.lateral[ply + 1] = 0;
+                let score = -self.search2(&child, depth - r, ply + 1, -goal, -goal + 1, false, shared);
                 self.hashes.pop();
                 if self.stopped {
                     return 0;
                 }
-                if score >= beta && score < MATE_BOUND {
+                if score >= goal && score < MATE_BOUND {
                     if self.nmp_min_ply != 0 || depth < get(P::V2NmpVerify) {
+                        self.null_cuts[ply] += 1;
                         return score;
                     }
                     self.nmp_min_ply = ply + (3 * (depth - r).max(0) / 4) as usize;
-                    let v = self.search2(pos, depth - r, ply, beta - 1, beta, false, shared);
+                    let v = self.search2(pos, depth - r, ply, goal - 1, goal, false, shared);
                     self.nmp_min_ply = 0;
                     if self.stopped {
                         return 0;
                     }
-                    if v >= beta {
+                    if v >= goal {
+                        self.null_cuts[ply] += 1;
                         return score;
                     }
+                } else if score < goal && score >= beta - get(P::V2NearNull) && depth > 1 && get(P::V2NearNull) != 0 {
+                    depth -= 1;
                 }
             }
             improving |= static_eval >= beta;
@@ -460,10 +482,11 @@ impl Searcher {
                 }
                 let pc_div = get(P::V2PcEvalDiv);
                 let ahead = if pc_div > 0 { ((static_eval - beta) / pc_div).clamp(0, 3) } else { 0 };
-                let pc_depth = depth - get(P::V2PcRed) - ahead;
+                let pc_depth = depth - get(P::V2PcRed) - ahead - get(P::V2PcImpDepth) * improving as i32;
+                let least = if get(P::V2PcSeeZero) != 0 { (pc_beta - static_eval).max(0) } else { pc_beta - static_eval };
                 for j in 0..caps.len() {
                     let m = pick(&mut caps, &mut sc, j);
-                    if (m.is_promo() && m.promo_piece() != QUEEN) || !see(pos, m, pc_beta - static_eval) {
+                    if (m.is_promo() && m.promo_piece() != QUEEN) || !see(pos, m, least) {
                         continue;
                     }
                     let mut child = pos.clone();
@@ -473,6 +496,7 @@ impl Searcher {
                     self.prefetch_corr(&child, ply + 1);
                     self.nodes += 1;
                     self.hashes.push(pos.hash);
+                    self.lateral[ply + 1] = self.lateral[ply];
                     let mut v = -self.qsearch2(&child, ply + 1, -pc_beta, -pc_beta + 1, shared);
                     if v >= pc_beta && pc_depth > 0 {
                         v = -self.search2(&child, pc_depth, ply + 1, -pc_beta, -pc_beta + 1, !cut_node, shared);
@@ -486,6 +510,10 @@ impl Searcher {
                         if v.abs() < MATE_BOUND {
                             return v - (pc_beta - beta);
                         }
+                    }
+                    if v < beta && n_refuted < refuted.len() {
+                        refuted[n_refuted] = m;
+                        n_refuted += 1;
                     }
                 }
             }
@@ -556,6 +584,13 @@ impl Searcher {
             } else {
                 if !noisy_scored {
                     self.score_noisy2(pos, &list, &mut scores, i);
+                    if n_refuted > 0 && get(P::V2PcBad) != 0 {
+                        for (j, m) in list.iter().enumerate().skip(i) {
+                            if scores[j] > PENDING && refuted[..n_refuted].contains(&m) {
+                                scores[j] += BAD_NOISY - GOOD_NOISY;
+                            }
+                        }
+                    }
                     noisy_scored = true;
                 }
                 let mut m = pick(&mut list, &mut scores, i);
@@ -660,6 +695,9 @@ impl Searcher {
                         depth += 1;
                     }
                 } else if v >= beta && v.abs() < MATE_BOUND {
+                    if get(P::V2MultiCorr) != 0 && !in_check && v > static_eval {
+                        self.update_corr(pos, v - static_eval, (depth - 1) / 2, ply);
+                    }
                     return v; // multi-cut: another move beats beta too
                 } else if tt_score >= beta || cut_node {
                     ext = -get(P::V2NegExt);
@@ -673,6 +711,7 @@ impl Searcher {
             self.prefetch_corr(&child, ply + 1);
             self.nodes += 1;
             self.move_count[ply] = searched;
+            self.lateral[ply + 1] = (self.lateral[ply] + (searched + 1).ilog2() as i32).min(12);
             let mut new_depth = depth - 1 + ext;
             self.hashes.push(pos.hash);
             let nodes_before = self.nodes;
@@ -702,6 +741,9 @@ impl Searcher {
             r -= stat * get(P::V2LmrStat) / 4096;
             if is_quiet && gives_check {
                 r -= get(P::V2LmrCheck);
+            }
+            if !pv_node {
+                r += get(P::V2Lateral) * (self.lateral[ply + 1] - 3);
             }
             if is_quiet && !in_check && alpha.abs() < MATE_BOUND {
                 r += get(P::V2LmrAlphaEval) * (alpha - eval).clamp(-48, 72);
@@ -793,11 +835,12 @@ impl Searcher {
             if !self.threat_ok[ply] {
                 self.set_threats(pos, ply);
             }
-            let mut bonus = bonus2(depth) + get(P::V2BonusTt) * (best_move == tt_move) as i32;
+            let surprise = if !in_check && static_eval <= best_score { get(P::V2HistSurprise) } else { 0 };
+            let mut bonus = bonus2(depth + surprise) + get(P::V2BonusTt) * (best_move == tt_move) as i32;
             if ply >= 1 {
                 bonus += self.stat_score[ply] / get(P::V2BonusStat);
             }
-            let malus = malus2(depth);
+            let malus = malus2(depth + surprise);
             if !pv_node {
                 bonus += bonus * (n_quiets + n_captures) as i32 / get(P::V2BonusMoves);
             }
@@ -989,7 +1032,8 @@ impl Searcher {
                 if !m.is_noisy() {
                     continue; // a quiet evasion, once one move has saved the king
                 }
-                if !see(pos, m, -get(P::V2QsSee)) {
+                let lean = if get(P::V2QsHist) != 0 { self.capt_hist(pos, m) * get(P::V2QsHist) / HIST_MAX } else { 0 };
+                if !see(pos, m, -get(P::V2QsSee) - lean) {
                     continue;
                 }
             }

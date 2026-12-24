@@ -754,6 +754,14 @@ pub struct Searcher {
     low_ply: Box<[[i16; 4096]; LOW_PLY]>,
     /// SearchV2: the history score of the move that led to each ply.
     stat_score: [i32; MAX_PLY + 2],
+    /// SearchV2 (V2NmpPrior): null-move cutoffs so far among the moves of the node before `ply`.
+    null_cuts: [i32; MAX_PLY + 2],
+    /// SearchV2 (V2EvalRecord): the best gain in static evaluation of this node's reduced moves (-INF: none yet).
+    eval_record: [i32; MAX_PLY + 2],
+    /// SearchV2 (V2Lateral): doublings of the move numbers on the path to `ply`.
+    lateral: [i32; MAX_PLY + 2],
+    /// Depths in a row with the same best move and about the same score (V2AspStable).
+    root_steady: i32,
     /// SearchV2: each ply's node found a hash entry.
     tt_hit: [bool; MAX_PLY + 2],
     /// SearchV2: the root window's width in this aspiration step.
@@ -1239,6 +1247,10 @@ impl Searcher {
             pv_flag: [false; MAX_PLY + 2],
             low_ply: Box::new([[0; 4096]; LOW_PLY]),
             stat_score: [0; MAX_PLY + 2],
+            null_cuts: [0; MAX_PLY + 2],
+            eval_record: [-INF; MAX_PLY + 2],
+            lateral: [0; MAX_PLY + 2],
+            root_steady: 0,
             tt_hit: [false; MAX_PLY + 2],
             root_delta: 1,
             last_scale: 1.0,
@@ -1501,6 +1513,10 @@ impl Searcher {
         // Per-ply notes a node leaves for its neighbours: none from the last search.
         self.cutoff_cnt = [0; MAX_PLY + 3];
         self.stat_score = [0; MAX_PLY + 2];
+        self.null_cuts = [0; MAX_PLY + 2];
+        self.eval_record = [-INF; MAX_PLY + 2];
+        self.lateral = [0; MAX_PLY + 2];
+        self.root_steady = 0;
         self.move_count = [0; MAX_PLY + 2];
         self.reductions = [0; MAX_PLY + 2];
         self.pv_flag = [false; MAX_PLY + 2];
@@ -1569,6 +1585,7 @@ impl Searcher {
                 result.pv = self.pv[0][..self.pv_len[0]].to_vec();
                 result.best = result.pv[0];
             }
+            self.root_steady = if result.best == prev_best && (score - result.score).abs() <= 10 { self.root_steady + 1 } else { 0 };
             result.score = score;
             result.depth = depth;
             if !self.is_main {
@@ -1699,7 +1716,7 @@ impl Searcher {
     }
 
     fn aspiration(&mut self, pos: &Position, depth: i32, prev: i32, shared: &Shared) -> i32 {
-        let mut delta = get(P::AspDelta);
+        let mut delta = (get(P::AspDelta) - self.root_steady.min(get(P::V2AspStable))).max(4);
         let (mut alpha, mut beta) =
             if depth >= 5 { ((prev - delta).max(-INF), (prev + delta).min(INF)) } else { (-INF, INF) };
         let mut d = depth;
@@ -1772,7 +1789,8 @@ impl Searcher {
 
     #[inline]
     fn corr_index(pos: &Position) -> usize {
-        pos.stm * CORR_SIZE + (pos.pawn_hash as usize & (CORR_SIZE - 1))
+        let queens = if get(P::V2CorrQueens) != 0 && pos.pieces[QUEEN] != 0 { 0x5A5 } else { 0 };
+        pos.stm * CORR_SIZE + ((pos.pawn_hash as usize ^ queens) & (CORR_SIZE - 1))
     }
 
     #[inline]
