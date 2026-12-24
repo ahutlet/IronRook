@@ -72,6 +72,15 @@ pub struct Config {
     pub draw_ply: usize,
     pub draw_score: i32,
     pub draw_plies: i32,
+    /// Share (0-100) of games that play on after they are won: a win ends
+    /// them only at `PLAY_ON`, whatever `win_score` says. Since gen12's early
+    /// stop, positions a queen ahead went from 1.8% of the data to 0.04%, and
+    /// most of those are in the middle of a trade. 0: no random draw is made.
+    pub play_on_pct: u64,
+    /// Share (0-100) of games followed by one that starts from a random point
+    /// of them, 1 or 2 random legal moves later: middlegames and endings that
+    /// best play from the openings does not lead to. 0: no draw is made.
+    pub branch_pct: u64,
     /// Network to search with (None: the hand-written evaluation).
     pub net: Option<String>,
     /// Write whole games compactly (`format=games`, ~5x smaller; expand with
@@ -107,6 +116,8 @@ impl Config {
             draw_ply: 80,
             draw_score: 10,
             draw_plies: 10,
+            play_on_pct: 0,
+            branch_pct: 0,
             net: None,
             games_format: false,
             tree: 0,
@@ -142,6 +153,8 @@ impl Config {
                 "draw_ply" => c.draw_ply = num()? as usize,
                 "draw_score" => c.draw_score = num()? as i32,
                 "draw_plies" => c.draw_plies = num()?.max(1) as i32,
+                "play_on" => c.play_on_pct = num()?.min(100),
+                "branch" => c.branch_pct = num()?.min(100),
                 "net" => c.net = Some(v.to_string()),
                 "tree" => c.tree = num()?,
                 "format" => {
@@ -464,8 +477,17 @@ fn plausible_move(pos: &Position, list: &MoveList, margin: i32, rng: &mut Rng) -
     good[rng.below(good.len())]
 }
 
-/// Plays one game, or None if the random opening was unusable.
-fn play_game(cfg: &Config, rng: &mut Rng, searcher: &mut Searcher, shared: &Shared, starts: Option<&Mutex<std::collections::HashSet<u64>>>) -> Option<GameData> {
+/// Win adjudication of the games that play on: |score|, and plies in a row.
+const PLAY_ON: (i32, i32) = (2000, 4);
+
+/// The start positions played so far (`unique_starts`).
+type Starts<'a> = Option<&'a Mutex<std::collections::HashSet<u64>>>;
+
+/// Where a game starts: the position, the hashes before it, and the ply.
+type Opening = (Position, Vec<u64>, usize);
+
+/// A random opening, or None if it ends the game.
+fn opening(cfg: &Config, rng: &mut Rng, starts: Starts) -> Option<Opening> {
     let mut pos;
     let mut game: Vec<u64> = Vec::with_capacity(512);
     let mut list;
@@ -515,12 +537,52 @@ fn play_game(cfg: &Config, rng: &mut Rng, searcher: &mut Searcher, shared: &Shar
             _ => break,
         }
     }
+    Some((pos, game, plies))
+}
 
+/// A start for the next game from the middle of `g`, whose own start was at
+/// ply `first`: the position at a random point, 1 or 2 random legal moves on.
+/// None if that ends the game or was played already.
+fn branch(g: &GameData, first: usize, rng: &mut Rng, starts: Starts) -> Option<Opening> {
+    if g.moves.is_empty() {
+        return None;
+    }
+    let (mut pos, mut game) = (g.start.clone(), Vec::with_capacity(512));
+    let at = rng.below(g.moves.len());
+    for &(m, _) in &g.moves[..at] {
+        game.push(pos.hash);
+        pos.make(m);
+    }
+    let extra = 1 + rng.below(2);
+    for _ in 0..extra {
+        let mut list = MoveList::new();
+        generate_all(&pos, &mut list);
+        if list.is_empty() {
+            return None;
+        }
+        game.push(pos.hash);
+        pos.make(list.get(rng.below(list.len())));
+    }
+    if starts.is_some_and(|s| !s.lock().unwrap().insert(start_key_of(&pos))) {
+        return None;
+    }
+    Some((pos, game, first + at + extra))
+}
+
+/// Plays one game from an opening, or None if that is already decided.
+fn play_game(cfg: &Config, rng: &mut Rng, searcher: &mut Searcher, shared: &Shared, opening: Opening) -> Option<GameData> {
+    let (mut pos, mut game, mut ply) = opening;
+    let mut list;
     shared.tt.clear();
     searcher.clear();
     let j = cfg.soft_nodes * cfg.node_jitter_pct / 100;
     let soft = cfg.soft_nodes - j + rng.below(2 * j as usize + 1) as u64;
     let limits = Limits { soft_nodes: Some(soft), nodes: Some(cfg.hard_nodes), ..Default::default() };
+    let (win_score, win_plies) = if cfg.play_on_pct > 0 && rng.next() % 100 < cfg.play_on_pct {
+        PLAY_ON
+    } else {
+        (cfg.win_score, cfg.win_plies)
+    };
 
     // Reject openings that are already decided.
     list = MoveList::new();
@@ -538,7 +600,6 @@ fn play_game(cfg: &Config, rng: &mut Rng, searcher: &mut Searcher, shared: &Shar
     let mut tree: Vec<u8> = Vec::new();
     let mut win_run = 0i32; // + white winning streak, - black
     let mut draw_run = 0;
-    let mut ply = plies;
     let result: u8 = loop {
         list = MoveList::new();
         generate_all(&pos, &mut list);
@@ -551,17 +612,17 @@ fn play_game(cfg: &Config, rng: &mut Rng, searcher: &mut Searcher, shared: &Shar
         let r = searcher.go(&pos, &game, &limits, shared);
         let white_score = if pos.stm == WHITE { r.score } else { -r.score };
 
-        if white_score >= cfg.win_score {
+        if white_score >= win_score {
             win_run = win_run.max(0) + 1;
-        } else if white_score <= -cfg.win_score {
+        } else if white_score <= -win_score {
             win_run = win_run.min(0) - 1;
         } else {
             win_run = 0;
         }
-        if win_run >= cfg.win_plies {
+        if win_run >= win_plies {
             break 2;
         }
-        if win_run <= -cfg.win_plies {
+        if win_run <= -win_plies {
             break 0;
         }
         if ply >= cfg.draw_ply && white_score.abs() <= cfg.draw_score {
@@ -669,6 +730,12 @@ pub fn run(cfg: Config) {
         "adjudication: win at |score| >= {} for {} plies; draw from ply {} at |score| <= {} for {} plies",
         cfg.win_score, cfg.win_plies, cfg.draw_ply, cfg.draw_score, cfg.draw_plies
     );
+    if cfg.play_on_pct > 0 {
+        println!("{}% of the games play on: won only at |score| >= {} for {} plies", cfg.play_on_pct, PLAY_ON.0, PLAY_ON.1);
+    }
+    if cfg.branch_pct > 0 {
+        println!("{}% of the games are followed by one from a random point of them", cfg.branch_pct);
+    }
 
     std::thread::scope(|s| {
         for t in 0..cfg.threads {
@@ -680,10 +747,19 @@ pub fn run(cfg: Config) {
                     let shared = Shared::new(cfg.hash_mb);
                     let mut searcher = Box::new(Searcher::new());
                     searcher.print_info = false;
+                    let mut next: Option<Opening> = None;
                     while !done.load(Relaxed) {
-                        let Some(g) = play_game(cfg, &mut rng, &mut searcher, &shared, starts) else {
+                        let branched = next.is_some();
+                        let Some(from) = next.take().or_else(|| opening(cfg, &mut rng, starts)) else {
                             continue;
                         };
+                        let first = from.2;
+                        let Some(g) = play_game(cfg, &mut rng, &mut searcher, &shared, from) else {
+                            continue;
+                        };
+                        if cfg.branch_pct > 0 && !branched && rng.next() % 100 < cfg.branch_pct {
+                            next = branch(&g, first, &mut rng, starts);
+                        }
                         let bytes = if cfg.games_format { g.compact() } else { g.records() };
                         out.lock().unwrap().write_all(&bytes).expect("write data");
                         if let Some(t) = tree_out.as_ref().filter(|_| !g.tree.is_empty()) {
@@ -1527,7 +1603,7 @@ mod tests {
         let mut rng = Rng(42);
         let mut games = Vec::new();
         while games.len() < 4 {
-            if let Some(g) = play_game(&cfg, &mut rng, &mut searcher, &shared, None) {
+            if let Some(g) = opening(&cfg, &mut rng, None).and_then(|o| play_game(&cfg, &mut rng, &mut searcher, &shared, o)) {
                 games.push(g);
             }
         }

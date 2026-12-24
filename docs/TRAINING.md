@@ -21,6 +21,14 @@ training records directly), appended to; `touch data/gen1.games.stop` ends it
 cleanly. The net comes from `net=` or is built into the binary
 (`IRONROOK_NET` at build time).
 
+Two options add positions that best play from an opening rarely gives, both off
+by default. `play_on=10` lets 10% of the games play on after they are won (until
+|score| >= 2000 for 4 plies, whatever `win_score` says): with an early
+`win_score`, a side that is a queen ahead is almost only seen in the middle of a
+trade. `branch=25` follows 25% of the games with one that starts from a random
+point of them, 1 or 2 random moves later, so middlegames and endings are starts
+too.
+
 Openings repeat: `unique_starts=1` makes a run never play the same start
 position twice (the starts already in its output file count too), and
 `shard=i/n` gives machines disjoint sets of openings. The first two moves are

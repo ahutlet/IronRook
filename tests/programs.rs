@@ -78,6 +78,73 @@ fn self_play_games_are_legal_and_labelled() {
     assert_eq!(starts.len(), games.len(), "unique_starts gave one start twice");
 }
 
+/// The most scores in a row that call the same side won (1000 or more).
+fn longest_win(g: &GameData) -> usize {
+    let (mut run, mut most) = (0i32, 0);
+    for &(_, s) in g.moves.iter().filter(|(_, s)| *s != i16::MIN) {
+        run = if s >= 1000 { run.max(0) + 1 } else if s <= -1000 { run.min(0) - 1 } else { 0 };
+        most = most.max(run.unsigned_abs());
+    }
+    most as usize
+}
+
+#[test]
+fn some_games_play_on_after_they_are_won() {
+    let d = Dir::new("playon");
+    let stop = ["win_score=1000", "win_plies=6"];
+    let share = |name: &str, pct: &str| {
+        let games = play_games(&d.file(name), 9, &[stop[0], stop[1], pct]);
+        let won = games.iter().filter(|g| g.result != 1).count();
+        (games.iter().filter(|g| longest_win(g) >= 6).count(), won)
+    };
+    assert_eq!(share("none.games", "play_on=0").0, 0);
+    let (long, won) = share("all.games", "play_on=100");
+    assert!(long * 2 > won, "{long} of {won} won games went on");
+    let (long, won) = share("half.games", "play_on=50");
+    assert!(long > 0 && long < won, "{long} of {won} won games went on");
+}
+
+#[test]
+fn a_game_can_start_from_the_middle_of_another() {
+    let d = Dir::new("branch");
+    let games = play_games(&d.file("a.games"), 11, &["branch=100", "unique_starts=1"]);
+    let board = |p: &Position| p.to_fen().split(' ').take(4).collect::<Vec<_>>().join(" ");
+    // One or two legal moves off the line of `g`.
+    let branches = |g: &GameData, start: &str| {
+        let mut p = g.start.clone();
+        g.moves.iter().any(|(m, _)| {
+            let found = legal(&p).iter().any(|a| {
+                let mut one = p.clone();
+                one.make(*a);
+                board(&one) == start || legal(&one).iter().any(|b| {
+                    let mut two = one.clone();
+                    two.make(*b);
+                    board(&two) == start
+                })
+            });
+            p.make(*m);
+            found
+        })
+    };
+    let mut from_middle = 0;
+    let mut i = 1;
+    while i < games.len() {
+        if branches(&games[i - 1], &board(&games[i].start)) {
+            from_middle += 1;
+            i += 1; // the next one is a new opening again
+        }
+        i += 1;
+    }
+    // (Branches into decided positions are not played.)
+    assert!(from_middle * 4 >= games.len(), "{from_middle} of {} games", games.len());
+    let fewer = games.iter().filter(|g| g.start.occ().count_ones() < 20).count();
+    assert!(fewer > 0, "no start with fewer than 20 pieces");
+    let mut starts: Vec<String> = games.iter().map(|g| g.start.to_fen()).collect();
+    starts.sort_unstable();
+    starts.dedup();
+    assert_eq!(starts.len(), games.len());
+}
+
 #[test]
 fn a_seed_gives_the_same_games_again() {
     let d = Dir::new("seed");
