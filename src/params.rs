@@ -519,7 +519,7 @@ params! {
     // V2LmrCheck: quiet moves that give check are reduced by this much less
     // (1/1024 ply).
     V2LmrCheck = "V2LmrCheck", 0, 0, 3000;
-    // Ideas of 2026-12-23, each off until it wins a match.
+    // Ideas of 2026-12-23, each off until it wins a match (V2HistSurprise did).
     // V2NearNull: a null move that falls short of beta by less than this says a
     // real move will probably hold it: the rest of the node is a ply shallower.
     V2NearNull = "V2NearNull", 0, 0, 300;
@@ -533,7 +533,8 @@ params! {
     V2RazAll = "V2RazorAllNodes", 0, 0, 1;
     // V2HistSurprise: histories learn as from a search this much deeper when
     // the static evaluation did not see the best score coming.
-    V2HistSurprise = "V2HistSurprise", 0, 0, 3;
+    // +4.1 [+1.3, +6.8] at 10+0.1 (2026-12-24).
+    V2HistSurprise = "V2HistSurprise", 1, 0, 3;
     // V2CorrQueens: the pawn correction history tells positions with queens
     // from those without.
     V2CorrQueens = "V2CorrQueens", 0, 0, 1;

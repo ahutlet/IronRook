@@ -156,7 +156,7 @@ The values of the second search, `SearchV2` (off by default). They mirror the gr
 | `V2NmpPrior` | 0 | 0 to 300 |
 | `V2NmpTtBound` | off | switch |
 | `V2RazorAllNodes` | off | switch |
-| `V2HistSurprise` | 0 | 0 to 3 |
+| `V2HistSurprise` | 1 | 0 to 3 |
 | `V2CorrQueens` | off | switch |
 | `V2MultiCutCorr` | off | switch |
 | `V2EvalRecord` | off | switch |
