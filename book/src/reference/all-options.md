@@ -31,7 +31,7 @@ The values of the second search, `SearchV2` (off by default). They mirror the gr
 
 | Option | Default | Range |
 |---|---|---|
-| `SearchV2` | off | switch |
+| `SearchV2` | on | switch |
 | `V2RazorBase` | 375 | 0 to 2000 |
 | `V2RazorMult` | 339 | 0 to 1000 |
 | `V2RfpDepth` | 18 | 3 to 30 |

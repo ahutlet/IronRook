@@ -78,11 +78,13 @@ fn self_play_games_are_legal_and_labelled() {
     assert_eq!(starts.len(), games.len(), "unique_starts gave one start twice");
 }
 
-/// The most scores in a row that call the same side won (1000 or more).
+/// The most moves in a row whose scores call the same side won (1000 or more).
+/// A move without a stored score (in check, a capture) ends the row: the game
+/// saw its score, which may have been lower.
 fn longest_win(g: &GameData) -> usize {
     let (mut run, mut most) = (0i32, 0);
-    for &(_, s) in g.moves.iter().filter(|(_, s)| *s != i16::MIN) {
-        run = if s >= 1000 { run.max(0) + 1 } else if s <= -1000 { run.min(0) - 1 } else { 0 };
+    for &(_, s) in &g.moves {
+        run = if s == i16::MIN { 0 } else if s >= 1000 { run.max(0) + 1 } else if s <= -1000 { run.min(0) - 1 } else { 0 };
         most = most.max(run.unsigned_abs());
     }
     most as usize
@@ -92,16 +94,17 @@ fn longest_win(g: &GameData) -> usize {
 fn some_games_play_on_after_they_are_won() {
     let d = Dir::new("playon");
     let stop = ["win_score=1000", "win_plies=6"];
-    let share = |name: &str, pct: &str| {
+    // Games that surely went on, and the scores of 1000 or more in each won game on average.
+    let play = |name: &str, pct: &str| {
         let games = play_games(&d.file(name), 9, &[stop[0], stop[1], pct]);
         let won = games.iter().filter(|g| g.result != 1).count();
-        (games.iter().filter(|g| longest_win(g) >= 6).count(), won)
+        let decided = games.iter().flat_map(|g| &g.moves).filter(|(_, s)| *s != i16::MIN && s.abs() >= 1000).count();
+        (games.iter().filter(|g| longest_win(g) >= 6).count(), decided as f64 / won as f64)
     };
-    assert_eq!(share("none.games", "play_on=0").0, 0);
-    let (long, won) = share("all.games", "play_on=100");
-    assert!(long * 2 > won, "{long} of {won} won games went on");
-    let (long, won) = share("half.games", "play_on=50");
-    assert!(long > 0 && long < won, "{long} of {won} won games went on");
+    let (none, half, all) = (play("none.games", "play_on=0"), play("half.games", "play_on=50"), play("all.games", "play_on=100"));
+    assert_eq!(none.0, 0);
+    assert!(0 < half.0 && 0 < all.0, "games that went on: {half:?} of half, {all:?} of all");
+    assert!(none.1 * 1.2 < half.1 && half.1 * 1.2 < all.1, "scores of 1000 or more in a won game: {none:?} {half:?} {all:?}");
 }
 
 #[test]

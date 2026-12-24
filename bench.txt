@@ -4,10 +4,10 @@
 # same commit (and says so in its message). Nets come from the "nets" release.
 #
 # net             nodes
-none              1009927
-BG1-1024s.nnue    683616
-TG1-1024.nnue     787997
-TF14-1024.nnue    881040
-TF15b-1024.nnue   861038
-TF16-1024.nnue    804645
-TR2-1024.nnue     728446
+none              330628
+BG1-1024s.nnue    411381
+TG1-1024.nnue     422268
+TF14-1024.nnue    456131
+TF15b-1024.nnue   403678
+TF16-1024.nnue    398734
+TR2-1024.nnue     446313

@@ -373,7 +373,7 @@ params! {
     TmShareSlope = "TmShareSlope", 25, 0, 100;
     TmShareMax = "TmShareMax", 60, 10, 200;
 
-    SearchV2 = "SearchV2", 0, 0, 1;
+    SearchV2 = "SearchV2", 1, 0, 1;
     V2RazBase = "V2RazorBase", 375, 0, 2000;
     V2RazMult = "V2RazorMult", 339, 0, 1000;
     V2RfpDepth = "V2RfpDepth", 18, 3, 30;
