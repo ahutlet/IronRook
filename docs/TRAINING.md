@@ -76,6 +76,11 @@ processor's threads are used; `threads=<n>` uses fewer, for the same files.
 `ironrook-shuffle` does the same for record files that already exist, but
 needs room for a second copy.
 
+Nets of different generations give the same winning chances different scores.
+`scale=gen6:1.09,gen7:1.14` multiplies the scores of the files named `gen6-...`
+and `gen7-...` while unpacking, so that a mix of generations is on one scale (off by
+default, not yet tested in games).
+
 ## 3. Training with bullet
 
 ```sh

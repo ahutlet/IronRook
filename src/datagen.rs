@@ -279,6 +279,14 @@ impl GameData {
         self.moves.iter().filter(|&&(_, s)| s != SKIP).count()
     }
 
+    /// Every score times `factor`, still short of a mate score.
+    fn scale_scores(&mut self, factor: f64) {
+        let most = (MATE_BOUND - 1) as f64;
+        for (_, s) in self.moves.iter_mut().filter(|(_, s)| *s != SKIP) {
+            *s = (*s as f64 * factor).round().clamp(-most, most) as i16;
+        }
+    }
+
     /// How many training records this game yields.
     fn record_count(&self) -> usize {
         self.moves.iter().skip(skip_plies()).filter(|&&(_, s)| s != SKIP).count()
@@ -1252,10 +1260,21 @@ struct Unpacked {
 /// together, which the trainer's reader only partly undoes. Disk use stays
 /// about one copy of the records. `val.bin` is the same either way.
 ///
+/// `scale` multiplies the scores of whole generations: `("gen6", 1.09)` those
+/// of the files named `gen6-...` or `gen6.games`. Nets of different strength
+/// give the same winning chances different scores.
+///
 /// The files written do not depend on `threads`, nor on whether the inputs
 /// are zstd-compressed (`.zst`, read through the `zstd` command).
-pub fn unpack_all(out_dir: &str, val_ppm: u64, tb: Option<&str>, shuffle: Option<(f64, u64)>, threads: usize, inputs: &[String]) {
+pub fn unpack_all(out_dir: &str, val_ppm: u64, tb: Option<&str>, shuffle: Option<(f64, u64)>, scale: &[(String, f64)], threads: usize, inputs: &[String]) {
     let threads = threads.max(1);
+    let stem_of = |input: &str| std::path::Path::new(input.trim_end_matches(".zst")).file_stem().and_then(|s| s.to_str()).expect("input name").to_string();
+    let factor_of = |stem: &str| scale.iter().find(|(name, _)| stem.split('-').next() == Some(name)).map(|&(_, f)| f);
+    for (name, f) in scale {
+        let files = inputs.iter().filter(|i| stem_of(i).split('-').next() == Some(name)).count();
+        assert!(files > 0, "scale: no input file is of {name}");
+        println!("scores of {name} ({files} files) x {f}");
+    }
     crate::attacks::init();
     if let Some(dirs) = tb {
         let (n, maxp) = crate::tb::init(dirs);
@@ -1289,7 +1308,8 @@ pub fn unpack_all(out_dir: &str, val_ppm: u64, tb: Option<&str>, shuffle: Option
         (names, files, Rng(seed ^ 0x5348_5546_464C_4521))
     });
     for input in inputs {
-        let stem = std::path::Path::new(input.trim_end_matches(".zst")).file_stem().and_then(|s| s.to_str()).expect("input name").to_string();
+        let stem = stem_of(input);
+        let factor = factor_of(&stem);
         let tmp = format!("{out_dir}/{stem}.bin.part");
         let mut out = match buckets {
             None => Some(std::io::BufWriter::new(std::fs::File::create(&tmp).expect("create output"))),
@@ -1311,6 +1331,9 @@ pub fn unpack_all(out_dir: &str, val_ppm: u64, tb: Option<&str>, shuffle: Option
             n_games += games.len();
             games.retain(|(_, id)| seen.insert(*id));
             dups += n_games - before - games.len();
+            if let Some(f) = factor {
+                games.iter_mut().for_each(|(g, _)| g.scale_scores(f));
+            }
             // Which games are for validation, and how many training records
             // come before each thread's share: its bucket choices start there.
             let is_val = |id: u128| (id as u64) % 1_000_000 < val_ppm;
@@ -1561,7 +1584,7 @@ mod tests {
             .collect();
         let unpack_from = |inputs: &[String], shuffle, threads: usize| {
             let out = dir.join(format!("out{threads}"));
-            unpack_all(out.to_str().unwrap(), 50_000, None, shuffle, threads, inputs);
+            unpack_all(out.to_str().unwrap(), 50_000, None, shuffle, &[], threads, inputs);
             let files: Vec<Vec<u8>> = ["val.bin", "train.bin", "0.bin", "1.bin"].iter().filter_map(|f| std::fs::read(out.join(f)).ok()).collect();
             std::fs::remove_dir_all(&out).unwrap();
             files
@@ -1589,6 +1612,48 @@ mod tests {
         assert!(!plain[0].is_empty() && plain[0] == shuffled[0], "the same validation games");
         let all = [&plain[1][..], &plain[2][..]].concat();
         assert!(shuffled[1] != all && sorted(&shuffled[1]) == sorted(&all), "the same records in another order");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `scale` changes the scores of the generations it names and nothing else.
+    #[test]
+    fn one_generations_scores_are_scaled() {
+        let mut rng = Rng(12);
+        crate::attacks::init();
+        let dir = std::env::temp_dir().join(format!("ironrook-scale-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // gen1 is not gen16.
+        let inputs: Vec<String> = ["gen1-r01-p001", "gen16-r01-p001", "gen16-f02-p003"]
+            .iter()
+            .map(|n| {
+                let name = dir.join(format!("{n}.games")).to_str().unwrap().to_string();
+                std::fs::write(&name, random_games(300, &mut rng).iter().flat_map(|g| g.compact()).collect::<Vec<u8>>()).unwrap();
+                name
+            })
+            .collect();
+        let unpack = |scale: &[(String, f64)]| {
+            let out = dir.join("out");
+            unpack_all(out.to_str().unwrap(), 50_000, None, None, scale, 3, &inputs);
+            let read = |n: &str| std::fs::read(out.join(format!("{n}.bin"))).unwrap().as_chunks::<RECORD_SIZE>().0.to_vec();
+            ["val", "gen1-r01-p001", "gen16-r01-p001", "gen16-f02-p003"].map(read)
+        };
+        let (plain, scaled) = (unpack(&[]), unpack(&[("gen16".into(), 1.12)]));
+        assert!(plain[1] == scaled[1] && !plain[1].is_empty(), "gen1 is left alone");
+        for (a, b) in [(&plain[2], &scaled[2]), (&plain[3], &scaled[3])] {
+            assert!(!a.is_empty() && a.len() == b.len());
+            for (a, b) in a.iter().zip(b) {
+                let (x, y) = (crate::data::unpack(a), crate::data::unpack(b));
+                assert_eq!(y.score as i32, (x.score as f64 * 1.12).round() as i32);
+                let mut same = *b;
+                same[26..28].copy_from_slice(&a[26..28]);
+                assert_eq!(same, *a, "only the score differs");
+            }
+        }
+        assert_eq!(plain[0].len(), scaled[0].len(), "the same validation games");
+        let mut g = random_games(1, &mut rng).remove(0);
+        g.moves = vec![(Move::NULL, 30_000), (Move::NULL, -30_000), (Move::NULL, SKIP)];
+        g.scale_scores(1.5);
+        assert_eq!(g.moves.iter().map(|m| m.1 as i32).collect::<Vec<_>>(), [MATE_BOUND - 1, 1 - MATE_BOUND, SKIP as i32]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

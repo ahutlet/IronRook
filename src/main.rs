@@ -48,15 +48,20 @@ fn main() {
             args.get(3).expect("unpack <games file> <records file>"),
         ),
         Some("unpackall") => {
-            let usage = "unpackall <out dir> <validation games per million> [tb=<syzygy dirs>] [shuffle=<memory GB>] [seed=<n>] [threads=<n>] <games files...>";
+            let usage = "unpackall <out dir> <validation games per million> [tb=<syzygy dirs>] [shuffle=<memory GB>] [seed=<n>] [threads=<n>] [scale=<gen>:<factor>,...] <games files...>";
             let (mut tb, mut shuffle, mut seed, mut i) = (None, None, 1u64, 4);
             let mut threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+            let mut scale = Vec::new();
             while let Some((k, v)) = args.get(i).and_then(|a| a.split_once('=')) {
                 match k {
                     "tb" => tb = Some(v),
                     "shuffle" => shuffle = Some(v.parse::<f64>().expect(usage)),
                     "seed" => seed = v.parse().expect(usage),
                     "threads" => threads = v.parse().expect(usage),
+                    "scale" => {
+                        let one = |s: &str| s.split_once(':').and_then(|(g, f)| Some((g.to_string(), f.parse::<f64>().ok().filter(|f| *f > 0.0)?)));
+                        scale = v.split(',').map(one).collect::<Option<Vec<_>>>().expect(usage);
+                    }
                     _ => break,
                 }
                 i += 1;
@@ -66,6 +71,7 @@ fn main() {
                 args.get(3).and_then(|v| v.parse().ok()).expect(usage),
                 tb,
                 shuffle.map(|m| (m, seed)),
+                &scale,
                 threads,
                 &args[i..],
             )
