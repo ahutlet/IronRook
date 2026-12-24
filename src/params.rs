@@ -559,6 +559,19 @@ params! {
     // V2QsHist: a move's history shifts the exchange it may lose in quiescence
     // by up to this much.
     V2QsHist = "V2QsHistory", 0, 0, 512;
+    // Ideas of 2026-12-24, off as well.
+    // V2SeFresh: double and triple extensions need this much more where the
+    // line has only just become the principal variation.
+    V2SeFresh = "V2SeFreshPv", 0, 0, 300;
+    // V2WinCap: a capture that wins at least this much is a good one, however
+    // bad its history (0: the history decides alone).
+    V2WinCap = "V2WinningCapture", 0, 0, 500;
+    // V2CheckSee: in check, quiet moves are not pruned for losing material.
+    V2CheckSee = "V2CheckSee", 0, 0, 1;
+    // V2RfpImpSize: reverse futility's bonus for improving grows with the
+    // improvement: as now at this many centipawns, twice that at most
+    // (0: the same however small the improvement).
+    V2RfpImpSize = "V2RfpImpSize", 0, 0, 200;
     // Off until tested (2026-12-21). UseUnfinished: when the time runs out
     // in the middle of a depth, play the best move that depth has proven so
     // far instead of the last finished depth's. SmpVote: with several threads,

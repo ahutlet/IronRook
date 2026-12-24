@@ -154,7 +154,9 @@ impl Searcher {
                 UNDER_PROMO
             } else {
                 let value = self.capt_hist(pos, m) + get(P::V2CapVictim) * victim_value(pos, m) / 8;
-                if see(pos, m, -value / get(P::V2GoodCapDiv)) { GOOD_NOISY + value } else { BAD_NOISY + value }
+                let least = -value / get(P::V2GoodCapDiv);
+                let least = if get(P::V2WinCap) > 0 { least.min(get(P::V2WinCap)) } else { least };
+                if see(pos, m, least) { GOOD_NOISY + value } else { BAD_NOISY + value }
             };
         }
     }
@@ -367,6 +369,15 @@ impl Searcher {
         } else {
             static_eval > self.evals[ply - 2]
         };
+        // How much improving counts in reverse futility, in 1/1024 (V2RfpImpSize).
+        let improvement = match get(P::V2RfpImpSize) {
+            0 => 1024 * improving as i32,
+            _ if !improving => 0,
+            size => {
+                let before = if self.evals[ply - 2] != -INF { self.evals[ply - 2] } else if ply >= 4 { self.evals[ply - 4] } else { -INF };
+                if before == -INF { 1024 } else { ((static_eval - before) * 1024 / size).min(2048) }
+            }
+        };
         let opp_worsening = !in_check && ply >= 1 && self.evals[ply - 1] != -INF && static_eval > -self.evals[ply - 1];
 
         if get(P::V2EvalHist) != 0 && !in_check && excluded.is_null() && ply >= 1 && self.evals[ply - 1] != -INF {
@@ -414,7 +425,7 @@ impl Searcher {
                 && eval < MATE_BOUND
             {
                 let mult = (get(P::V2RfpBase) + get(P::V2RfpSlope) * depth).min(get(P::V2RfpCap)) - get(P::V2RfpNoTt) * tt.is_none() as i32;
-                let margin = mult * depth - (get(P::V2RfpImp) * improving as i32 + get(P::V2RfpOw) * opp_worsening as i32) * mult / 1024
+                let margin = mult * depth - (get(P::V2RfpImp) * improvement / 1024 + get(P::V2RfpOw) * opp_worsening as i32) * mult / 1024
                     + get(P::V2RfpCorr) * corr_abs / 1024;
                 if eval - margin >= beta {
                     let b = get(P::V2RfpBlend);
@@ -654,7 +665,7 @@ impl Searcher {
                         continue;
                     }
                     let ld = lmr_depth.max(0);
-                    if !see(pos, m, -get(P::V2SeeQuiet) * ld * ld) {
+                    if !(in_check && get(P::V2CheckSee) != 0) && !see(pos, m, -get(P::V2SeeQuiet) * ld * ld) {
                         continue;
                     }
                 }
@@ -682,7 +693,8 @@ impl Searcher {
                     return 0;
                 }
                 if v < s_beta {
-                    let noisy = tt_capture as i32 * get(P::V2SeNoisy) - self.tt_trust * get(P::V2TtTrust) / HIST_MAX;
+                    let noisy = tt_capture as i32 * get(P::V2SeNoisy) - self.tt_trust * get(P::V2TtTrust) / HIST_MAX
+                        + get(P::V2SeFresh) * (pv_node && tt.is_some_and(|e| !e.pv)) as i32;
                     let dbl = get(P::V2SeDouble) + get(P::V2SeDoublePv) * pv_node as i32 + noisy;
                     let tpl = get(P::V2SeTriple) + get(P::V2SeTriplePv) * pv_node as i32 + noisy;
                     ext = 1 + (v < s_beta - dbl) as i32 + (v < s_beta - tpl) as i32;
