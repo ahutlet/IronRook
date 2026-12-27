@@ -468,7 +468,7 @@ impl Searcher {
                     self.nn.ensure(net, ply);
                     net.evaluate(&self.nn.acc[ply], pos)
                 };
-                v.clamp(-MATE_BOUND + 1, MATE_BOUND - 1)
+                count_when_won(v, get(P::WonMaterial), pos).clamp(-MATE_BOUND + 1, MATE_BOUND - 1)
             }
             None => evaluate(pos),
         }

@@ -262,6 +262,10 @@ params! {
     // the static evaluation did not see the best score coming.
     // +4.1 [+1.3, +6.8] at 10+0.1 (2026-12-24).
     HistSurprise = "HistSurprise", 1, 0, 3;
+    // WonMaterial: added to the net's score for every pawn's worth of material
+    // beyond a minor piece, once the score is near the most the net can say
+    // (`count_when_won`). Off, being tested.
+    WonMaterial = "WonMaterial", 0, 0, 400;
 }
 
 #[inline(always)]
