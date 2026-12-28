@@ -262,6 +262,10 @@ pub struct Searcher {
     nmp_min_ply: usize,
     stopped: bool,
     pondering: bool,
+    /// The largest clock seen this game (its start), and whether this game is
+    /// played with pondering: for `TmPonderPct`.
+    clock_start: u64,
+    ponder_game: bool,
     contempt: i32,
     root_stm: usize,
     /// Index of the root position in `hashes` (positions before it are game history).
@@ -329,6 +333,8 @@ impl Searcher {
             nmp_min_ply: 0,
             stopped: false,
             pondering: false,
+            clock_start: 0,
+            ponder_game: false,
             contempt: 0,
             root_stm: 0,
             root_index: 0,
@@ -350,6 +356,8 @@ impl Searcher {
         *self.low_ply = [[0; 4096]; LOW_PLY];
         self.last_scale = 1.0;
         self.last_score = i32::MIN;
+        self.clock_start = 0;
+        self.ponder_game = false;
     }
 
     /// Searches `pos`; `game` holds the hashes of the positions played before it.

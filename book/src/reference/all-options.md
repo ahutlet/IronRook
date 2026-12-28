@@ -1,6 +1,6 @@
 # All UCI options
 
-IronRook has 175 options. The 16 that players use are explained in [Options](../using/options.md). The rest are the search's own values, kept settable so that changes can be tested and tuned with one binary. The engine doesn't list them in its UCI handshake (a GUI shows only the main options and three time-management ones), but `setoption` sets them; `IRONROOK_ALL_OPTIONS=1` lists them all. Their defaults are the tested ones: change them only to experiment. A "switch" is 0 or 1.
+IronRook has 176 options. The 16 that players use are explained in [Options](../using/options.md). The rest are the search's own values, kept settable so that changes can be tested and tuned with one binary. The engine doesn't list them in its UCI handshake (a GUI shows only the main options and three time-management ones), but `setoption` sets them; `IRONROOK_ALL_OPTIONS=1` lists them all. Their defaults are the tested ones: change them only to experiment. A "switch" is 0 or 1.
 
 This page is generated from the engine (`tools/book_options.py`), so it always matches the build it was made from.
 
@@ -34,6 +34,7 @@ How the clock is spent: see [Time management](../inside/time.md). `TmShare…` s
 | `NodeTimeManagement` | on | switch |
 | `TimeLagPerMove` | off | switch |
 | `PonderKeepTime` | on | switch |
+| `TmPonderPct` | 100 | 100 to 400 |
 | `TmHardClock` | on | switch |
 | `TmScoreStability` | on | switch |
 | `TmScaleMax` | 10000 | 1000 to 30000 |

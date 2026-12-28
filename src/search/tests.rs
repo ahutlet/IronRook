@@ -212,3 +212,20 @@ fn see_values() {
     assert!(see(&pos, m, 0), "Rc8: the pinned bishop cannot take off its pin line");
 }
 
+#[test]
+fn time_saved_by_pondering_is_spent_only_with_a_full_clock() {
+    let extra = |pct, ponder, inc, left| super::time::ponder_extra(pct, ponder, &Limits { inc, ..Default::default() }, left, 180_000);
+    // Half of the clock or more: all of it. Below, it falls with the clock.
+    for left in [90_000, 180_000] {
+        assert_eq!(extra(200, true, 2_000, left), 100, "{left} ms");
+    }
+    assert_eq!(extra(200, true, 2_000, 67_500), 50);
+    // Nothing with a quarter or less, switched off, without pondering, without
+    // an increment, or with a fixed number of moves to go.
+    for left in [0, 2_000, 30_000, 45_000] {
+        assert_eq!(extra(400, true, 2_000, left), 0, "{left} ms");
+    }
+    assert_eq!((extra(100, true, 2_000, 180_000), extra(200, false, 2_000, 180_000), extra(200, true, 0, 180_000)), (0, 0, 0));
+    let to_go = Limits { inc: 2_000, movestogo: Some(20), ..Default::default() };
+    assert_eq!(super::time::ponder_extra(200, true, &to_go, 180_000, 180_000), 0);
+}

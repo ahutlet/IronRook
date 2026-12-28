@@ -140,10 +140,13 @@ jobs:
           set -f # options are words, never file names
           chmod +x a b ironrook-match
           args=(a=./a b=./b a.EvalFile=a.nnue b.EvalFile=b.nnue)
-          for o in $A_OPTIONS; do args+=("a.$o"); done
-          for o in $B_OPTIONS; do args+=("b.$o"); done
+          # Options are split at spaces, so "Move Overhead" is written Move_Overhead.
+          for o in $A_OPTIONS; do args+=("a.${o/#Move_Overhead=/Move Overhead=}"); done
+          for o in $B_OPTIONS; do args+=("b.${o/#Move_Overhead=/Move Overhead=}"); done
           lscpu | grep "Model name"
-          ./ironrook-match "${args[@]}" book=natural8.epd $LIMIT concurrency="$(nproc)" seed=1 \
+          games=$(nproc)
+          case " $LIMIT " in *" ponder=1 "*) games=$((games / 2)) ;; esac # both engines think all the time
+          ./ironrook-match "${args[@]}" book=natural8.epd $LIMIT concurrency="$games" seed=1 \
             first=$((((BATCH - 1) * N + I) * PAIRS)) games=$((2 * PAIRS)) minutes="$MINUTES" pgn="games-$I.pgn" | tee "$I.log"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:

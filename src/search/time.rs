@@ -2,6 +2,17 @@
 
 use super::*;
 
+/// Percent to add to the planned time in a game with pondering and an
+/// increment: all of `TmPonderPct` above 100 with half of the starting clock
+/// left or more, nothing from a quarter down.
+pub(super) fn ponder_extra(pct: u64, ponder_game: bool, limits: &Limits, time: u64, start: u64) -> u64 {
+    if !ponder_game || limits.inc == 0 || limits.movestogo.is_some() {
+        return 0;
+    }
+    let left = (1000 * time / start.max(1)).clamp(250, 500);
+    pct.saturating_sub(100) * (left - 250) / 250
+}
+
 impl Searcher {
     pub(super) fn set_time(&mut self, limits: &Limits, fullmove: u32, stm: usize) {
         self.soft_ms = u64::MAX;
@@ -56,7 +67,10 @@ impl Searcher {
             if sudden && get(P::TmSdHardPct) != 0 {
                 self.hard_ms = self.hard_ms.min(base * get(P::TmSdHardPct) as u64 / 100).max(1);
             }
-            self.soft_ms = (base * get(P::TmSoftPct) as u64 / 100).min(self.hard_ms);
+            self.clock_start = self.clock_start.max(time);
+            self.ponder_game |= limits.ponder;
+            let extra = ponder_extra(get(P::TmPonderPct) as u64, self.ponder_game, limits, time, self.clock_start);
+            self.soft_ms = (base * get(P::TmSoftPct) as u64 / 100 * (100 + extra) / 100).min(self.hard_ms);
         }
     }
 

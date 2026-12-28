@@ -167,6 +167,27 @@ static PONDER: AtomicBool = AtomicBool::new(false);
 /// Ponder searches started, and how many the opponent's actual reply matched.
 static PONDERS: AtomicUsize = AtomicUsize::new(0);
 static PONDER_HITS: AtomicUsize = AtomicUsize::new(0);
+/// How each engine used its clock, one entry a game (`clock_line`).
+static CLOCKS: Mutex<[Vec<ClockUse>; 2]> = Mutex::new([Vec::new(), Vec::new()]);
+
+/// One engine's clock in one game, in % of the time it started with.
+#[derive(Clone, Copy, Default)]
+struct ClockUse {
+    /// After its 40th move, if the game got there.
+    at_40: Option<i64>,
+    lowest: i64,
+    lost: bool,
+}
+
+/// "new 52% of its clock left after 40 moves, lowest 6%, 0 losses on time".
+fn clock_line(name: &str, games: &[ClockUse]) -> String {
+    let mut at: Vec<i64> = games.iter().filter_map(|g| g.at_40).collect();
+    at.sort_unstable();
+    let left = at.get(at.len() / 2).map_or("-".to_string(), |v| format!("{v}%"));
+    let lowest = games.iter().map(|g| g.lowest).min().unwrap_or(100);
+    let low = games.iter().filter(|g| g.lowest < 10).count();
+    format!("{name} {left} of its clock left after 40 moves, under 10% in {low} of {} games, lowest {lowest}%, {} losses on time", games.len(), games.iter().filter(|g| g.lost).count())
+}
 
 fn play(engines: &mut [Engine; 2], a_is_white: bool, opening: &str, limit: Limit) -> Result<GameResult, (usize, String)> {
     let adjudicate = ADJUDICATE.load(std::sync::atomic::Ordering::Relaxed);
@@ -184,6 +205,8 @@ fn play(engines: &mut [Engine; 2], a_is_white: bool, opening: &str, limit: Limit
         clock = [base_ms, base_ms];
     }
     let engine_for = |stm: usize| if (stm == WHITE) == a_is_white { 0 } else { 1 };
+    let mut used = [ClockUse { lowest: 100, ..Default::default() }; 2];
+    let mut own_moves = [0; 2];
     let (mut win_run, mut draw_run) = (0i32, 0);
     // The reply each engine is pondering on, while it thinks on the opponent's time.
     let mut pondering: [Option<String>; 2] = [None, None];
@@ -255,9 +278,16 @@ fn play(engines: &mut [Engine; 2], a_is_white: bool, opening: &str, limit: Limit
             }
         };
         let elapsed = t0.elapsed().as_millis() as i64;
-        if let Limit::Clock { inc_ms, lag_ms, .. } = limit {
+        if let Limit::Clock { base_ms, inc_ms, lag_ms } = limit {
             clock[e] -= elapsed + lag_ms;
+            let left = 100 * clock[e].max(0) / base_ms.max(1);
+            own_moves[e] += 1;
+            used[e].lowest = used[e].lowest.min(left);
+            if own_moves[e] == 40 {
+                used[e].at_40 = Some(left);
+            }
             if clock[e] < -50 {
+                used[e].lost = true;
                 break (if pos.stm == WHITE { 0.0 } else { 1.0 }, "time forfeit");
             }
             clock[e] = clock[e].max(0) + inc_ms;
@@ -311,6 +341,11 @@ fn play(engines: &mut [Engine; 2], a_is_white: bool, opening: &str, limit: Limit
             engines[i].send("stop").map_err(|m| (i, m))?;
             engines[i].wait_for("bestmove", Duration::from_secs(10)).map_err(|m| (i, m))?;
         }
+    }
+    if matches!(limit, Limit::Clock { .. }) {
+        let mut all = CLOCKS.lock().unwrap();
+        all[0].push(used[0]);
+        all[1].push(used[1]);
     }
     let a_points = if a_is_white { white_points } else { 1.0 - white_points };
     let (wn, bn) = if a_is_white {
@@ -552,6 +587,7 @@ fn main() {
         }
     );
 
+    let names = [a.name.clone(), b.name.clone()];
     let tally = Arc::new(Mutex::new(Tally::default()));
     let next = Arc::new(AtomicUsize::new(0));
     let stop = Arc::new(AtomicBool::new(false));
@@ -640,6 +676,11 @@ fn main() {
     if PONDER.load(Relaxed) {
         let (n, h) = (PONDERS.load(Relaxed), PONDER_HITS.load(Relaxed));
         println!("pondering: {n} ponder searches, {h} hits ({:.0}%)", 100.0 * h as f64 / n.max(1) as f64);
+    }
+    let clocks = CLOCKS.lock().unwrap();
+    if !clocks[0].is_empty() {
+        println!("clock: {}", clock_line(&names[0], &clocks[0]));
+        println!("clock: {}", clock_line(&names[1], &clocks[1]));
     }
     if let Some(bounds) = sprt {
         println!("{}", t.verdict(bounds));

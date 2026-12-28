@@ -39,6 +39,13 @@ params! {
     // 100, bot TM options; 0 time losses against 41 without), and -1.1
     // [-7.4, +5.3] after 984 games at 1+1: on.
     PonderKeep = "PonderKeepTime", 1, 0, 1;
+    // With PonderKeep most moves after a ponder hit come almost at once, and
+    // the clock they save was never planned for: on Lichess (533 games, 2026-12)
+    // 84% of it was left after 40 moves at 3+2, against the opponents' 33%.
+    // In a game with pondering and an increment, plan this % of the usual time
+    // (100 = off) while at least half of the starting clock is left, less and
+    // less below that, and nothing extra from a quarter down.
+    TmPonderPct = "TmPonderPct", 100, 100, 400;
     // Tcheran 11.0: the hard limit is a share of the whole clock
     // (TmHardClockPct, 50%) instead of a multiple of the planned time
     // (+22 STC / +12 LTC there). Ours: +10.8 [+3.6, +18.1] after 2054 games

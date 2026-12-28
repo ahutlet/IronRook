@@ -22,7 +22,9 @@ ironrook-match a=./new b=./old a.EvalFile=new.nnue b.EvalFile=old.nnue \
 
 `ironrook-match` (`src/bin/ironrook-match.rs`) plays every opening twice with colours
 swapped, checks every move with IronRook's own move generator, enforces
-clocks (`lag=ms` adds a simulated network delay per move), adjudicates clear
+clocks (`lag=ms` adds a simulated network delay per move, `ponder=1` lets both
+engines think on the opponent's time as on Lichess; the last lines say how much of
+its clock each side used and whether it lost on time), adjudicates clear
 results (`adjudicate=0` turns that off), and stops an SPRT as soon as the
 log-likelihood ratio over game pairs crosses ±2.94 (alpha = beta = 0.05).
 `nodes=N` plays at a fixed number of nodes a move instead of a clock: for
@@ -44,6 +46,8 @@ speed, time management) at 10+0.1 and again at 20+0.2.
 ```sh
 gh workflow run sprt.yml -f title="futility margin" -f a=my-branch -f b=main
 gh workflow run sprt.yml -f title="hash replacement rules" -f a_options="TtRules=1"
+gh workflow run sprt.yml -f title="time with pondering" -f a_options="TmPonderPct=200" \
+  -f limit="tc=15+0.25 lag=25 ponder=1 adjudicate=0"   # "Move Overhead" is written Move_Overhead
 gh run list --workflow sprt.yml       # the newest run's page has the result so far
 ```
 

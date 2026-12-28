@@ -199,6 +199,18 @@ fn opening_lists_are_playable() {
 }
 
 #[test]
+fn a_match_on_the_clock_reports_how_it_was_used() {
+    let engine = env!("CARGO_BIN_EXE_ironrook");
+    let args = [&format!("a={engine}"), &format!("b={engine}"), "name_b=old", "tc=0.5+0.02", "ponder=1", "games=2", "concurrency=1"];
+    let out = Command::new(env!("CARGO_BIN_EXE_ironrook-match")).args(args).output().unwrap();
+    let text = String::from_utf8(out.stdout).unwrap();
+    let clock: Vec<&str> = text.lines().filter(|l| l.starts_with("clock: ")).collect();
+    assert_eq!(clock.len(), 2, "{text}");
+    assert!(clock[1].starts_with("clock: old ") && clock.iter().all(|l| l.contains(" of 2 games, lowest ") && l.ends_with("losses on time")), "{text}");
+    assert!(text.contains("pondering: "), "{text}");
+}
+
+#[test]
 fn a_match_split_in_parts_adds_up_to_the_whole() {
     let d = Dir::new("match");
     let (book, engine) = (d.file("book.epd"), env!("CARGO_BIN_EXE_ironrook"));
