@@ -7,6 +7,11 @@
 //! played to reach the next ply's positions, so that opponents' reasonable
 //! replies are covered too.
 //!
+//! `mine=<nodes>` makes a book for the player instead: from White's and from
+//! Black's side, one move for each of our positions, searched with that many
+//! nodes (more than the engine gets in a game, or the book only makes it
+//! weaker), and `nodes` with MultiPV `width` only to find the replies to expect.
+//!
 //! Format: one line per position, `<hash hex> <uci>:<weight> ...  # <fen>`,
 //! keyed by IronRook's own position hash. The engine loads it with the UCI
 //! option `BookFile` and plays a book move at once, weighted at random.
@@ -84,6 +89,7 @@ pub fn make_book(args: &[String]) {
     crate::attacks::init();
     let mut out = "book.txt".to_string();
     let (mut plies, mut width, mut nodes, mut margin, mut expand, mut threads) = (8usize, 3usize, 2_000_000u64, 30i32, 100i32, 1usize);
+    let (mut mine, mut hash) = (0u64, 64usize);
     for a in args {
         let Some((k, v)) = a.split_once('=') else { continue };
         match k {
@@ -94,17 +100,21 @@ pub fn make_book(args: &[String]) {
             "margin" => margin = v.parse().expect("margin"),
             "expand" => expand = v.parse().expect("expand"),
             "threads" => threads = v.parse().expect("threads"),
+            "mine" => mine = v.parse().expect("mine"),
+            "hash" => hash = v.parse().expect("hash"),
             "net" => crate::nnue::load_current(v).expect("net"),
             _ => panic!("unknown makebook option {k}"),
         }
     }
     let start = Position::from_fen(START_FEN).expect("start position");
-    let mut frontier: Vec<(Position, Vec<u64>)> = vec![(start, Vec::new())];
-    let mut seen: HashSet<u64> = HashSet::new();
+    // With `mine`, each position belongs to the book of one side.
+    let sides: &[Option<usize>] = if mine > 0 { &[Some(WHITE), Some(BLACK)] } else { &[None] };
+    let mut frontier: Vec<(Position, Vec<u64>, Option<usize>)> = sides.iter().map(|&us| (start.clone(), Vec::new(), us)).collect();
+    let mut seen: HashSet<(u64, Option<usize>)> = HashSet::new();
     let file = Mutex::new(std::io::BufWriter::new(std::fs::File::create(&out).expect("create book")));
     let mut total = 0;
     for ply in 0..plies {
-        frontier.retain(|(p, _)| seen.insert(p.hash));
+        frontier.retain(|(p, _, us)| seen.insert((p.hash, *us)));
         let work = Mutex::new(std::mem::take(&mut frontier));
         let next = Mutex::new(Vec::new());
         let n = work.lock().unwrap().len();
@@ -112,12 +122,13 @@ pub fn make_book(args: &[String]) {
         std::thread::scope(|s| {
             for _ in 0..threads {
                 s.spawn(|| {
-                    let shared = Shared::new(64);
+                    let shared = Shared::new(hash);
                     let mut searcher = Box::new(Searcher::new());
                     searcher.print_info = false;
-                    let limits = Limits { nodes: Some(nodes), multipv: width, ..Default::default() };
+                    let wide = Limits { nodes: Some(nodes), multipv: width, ..Default::default() };
+                    let deep = Limits { nodes: Some(mine), ..Default::default() };
                     loop {
-                        let Some((pos, game)) = work.lock().unwrap().pop() else { break };
+                        let Some((pos, game, us)) = work.lock().unwrap().pop() else { break };
                         let mut list = MoveList::new();
                         generate_all(&pos, &mut list);
                         if list.is_empty() {
@@ -125,22 +136,25 @@ pub fn make_book(args: &[String]) {
                         }
                         shared.tt.clear();
                         searcher.clear();
-                        let r = searcher.go(&pos, &game, &limits, &shared);
-                        let lines = if r.lines.is_empty() { vec![(r.score, r.best)] } else { r.lines.clone() };
+                        let ours = us == Some(pos.stm);
+                        let r = searcher.go(&pos, &game, if ours { &deep } else { &wide }, &shared);
+                        let lines = if ours || r.lines.is_empty() { vec![(r.score, r.best)] } else { r.lines.clone() };
                         let best = lines.iter().map(|l| l.0).max().unwrap();
-                        let book: Vec<String> = lines
-                            .iter()
-                            .filter(|l| l.0 >= best - margin)
-                            .map(|&(sc, m)| format!("{}:{}", m.to_uci(), weight(best - sc)))
-                            .collect();
-                        writeln!(file.lock().unwrap(), "{:016x} {}  # {}", pos.hash, book.join(" "), pos.to_fen()).unwrap();
+                        if us.is_none() || ours {
+                            let book: Vec<String> = lines
+                                .iter()
+                                .filter(|l| l.0 >= best - margin)
+                                .map(|&(sc, m)| format!("{}:{}", m.to_uci(), weight(best - sc)))
+                                .collect();
+                            writeln!(file.lock().unwrap(), "{:016x} {}  # {}", pos.hash, book.join(" "), pos.to_fen()).unwrap();
+                        }
                         if ply + 1 < plies {
                             for &(sc, m) in lines.iter().filter(|l| l.0 >= best - expand) {
                                 let mut child = pos.clone();
                                 child.make(m);
                                 let mut g = game.clone();
                                 g.push(pos.hash);
-                                next.lock().unwrap().push((child, g));
+                                next.lock().unwrap().push((child, g, us));
                                 let _ = sc;
                             }
                         }
@@ -148,6 +162,7 @@ pub fn make_book(args: &[String]) {
                 });
             }
         });
+        file.lock().unwrap().flush().unwrap();
         total += n;
         frontier = next.into_inner().unwrap();
         println!("ply {ply}: {n} positions searched in {:.0} s ({total} in all), {} next", t0.elapsed().as_secs_f64(), frontier.len());

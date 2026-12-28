@@ -65,7 +65,18 @@ ironrook makebook out=book.txt plies=8 width=3 nodes=2000000 margin=30 expand=10
 | `nodes` | Search effort per position |
 | `margin` | Moves within this many centipawns of the best become book moves, weighted by score |
 | `expand` | Moves within this many centipawns of the best are followed to build the next ply, so the opponent's reasonable replies are covered too |
-| `threads` | Search threads |
+| `threads` | Positions searched at the same time |
+| `hash` | Hash memory per thread in MB (default 64) |
+| `mine` | Nodes for each of our own positions: makes a book for playing (below) |
+
+With `mine=<nodes>` the book is made for the player: for each side it holds one
+move per position, searched with that many nodes, and `nodes` and `width` only
+find the replies to expect. Give it more nodes than the engine gets for a move in
+the games it is for; a book that thought less than that makes the engine weaker:
+
+```sh
+ironrook makebook out=book.txt plies=10 width=5 nodes=2000000 mine=40000000 hash=256 threads=8
+```
 
 Each line of the file is one position:
 `<position hash> <move>:<weight> … # <FEN>`. Load it with `BookFile`. While

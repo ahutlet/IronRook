@@ -251,6 +251,27 @@ fn a_move_book_gives_legal_moves_by_weight() {
 }
 
 #[test]
+fn a_players_book_has_one_move_for_each_of_our_positions() {
+    let d = Dir::new("minebook");
+    let file = d.file("book.txt");
+    run(&["makebook", &format!("out={file}"), "plies=4", "nodes=2000", "mine=4000", "width=3", "threads=2", "hash=1"]);
+    let text = std::fs::read_to_string(&file).unwrap();
+    let mut count = [0, 0];
+    for l in text.lines() {
+        let (moves, fen) = l.split_once("  # ").unwrap();
+        assert_eq!(moves.split(' ').count(), 2, "one move: {l}");
+        count[pos(fen).stm] += 1;
+    }
+    // White: the start and up to 3 replies to its move; Black: up to 3 first
+    // moves, and up to 3 replies to each answer.
+    assert!((2..=4).contains(&count[0]) && (2..=12).contains(&count[1]), "{count:?}");
+    let book = Book::load(&file).unwrap();
+    let start = Position::default();
+    let first = book.probe(&start, 0).expect("the start position is in the book");
+    assert!((1..50).all(|r| book.probe(&start, r) == Some(first)));
+}
+
+#[test]
 fn bench_counts_the_same_nodes_every_time() {
     let count = || run(&["bench", "7"]).lines().last().unwrap().split(' ').next().unwrap().parse::<u64>().unwrap();
     let n = count();
