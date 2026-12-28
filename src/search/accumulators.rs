@@ -468,7 +468,8 @@ impl Searcher {
                     self.nn.ensure(net, ply);
                     net.evaluate(&self.nn.acc[ply], pos)
                 };
-                count_when_won(v * get(P::EvalScale) / 100, get(P::WonMaterial), pos).clamp(-MATE_BOUND + 1, MATE_BOUND - 1)
+                let v = by_material(v * get(P::EvalScale) / 100, get(P::MatScale), pos);
+                count_when_won(v, get(P::WonMaterial), pos).clamp(-MATE_BOUND + 1, MATE_BOUND - 1)
             }
             None => evaluate(pos),
         }

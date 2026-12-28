@@ -206,6 +206,16 @@ fn see_values() {
 }
 
 #[test]
+fn a_lead_counts_for_more_with_much_on_the_board() {
+    let (full, bare) = (Position::default(), Position::from_fen("4k3/4p3/8/8/8/8/4P3/4K3 w - - 0 1").unwrap());
+    for v in [-700, -90, 0, 90, 700] {
+        assert_eq!((by_material(v, 0, &full), by_material(v, 0, &bare)), (v, v));
+        // 78 and 2 pawns' worth: 25 x 31 / 78 = 9.9% more, 25 x 45 / 78 = 14.4% less.
+        assert_eq!((by_material(v, 25, &full), by_material(v, 25, &bare)), (v + v * 25 * 31 / 7800, v - v * 25 * 45 / 7800));
+    }
+}
+
+#[test]
 fn material_counts_only_once_the_net_says_won() {
     let board = |b: &str| Position::from_fen(&format!("{b} w - - 0 1")).unwrap();
     let knight = board("r1bqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR");
