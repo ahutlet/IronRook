@@ -68,6 +68,13 @@ fn wdl_is_sane() {
         let (w, d, l) = wdl(s, 14);
         assert_eq!(w + d + l, 1000);
     }
+    // Few pieces: in games played on to the end, the side 4.3 to 4.7 pawns up
+    // (net score) with 6, 7 and 8 pieces on the board scored 89, 87 and 86%.
+    // The fit before this one said 76 to 79%.
+    for pieces in 6..=8 {
+        let (w, d, _) = wdl(450, pieces);
+        assert!((840..=900).contains(&(w + d / 2)), "{pieces} pieces: {w} {d}");
+    }
 }
 
 #[test]

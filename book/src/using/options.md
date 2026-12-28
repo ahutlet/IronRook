@@ -52,14 +52,14 @@ so on, so each extra line costs time: keep it at 1 for playing.
 Default off. Adds `wdl W D L` to each score: the engine's estimate, per
 thousand, of winning, drawing and losing from this position. The estimate
 comes from a model fitted on IronRook's own games, which takes into account
-how much material is left (the same score means more in an endgame).
+how much material is left (the same raw score wins less often in an endgame).
 
 ### NormalizeScore
 
 Default on. Reports scores scaled so that +1.00 means about a 50% chance of
 winning, using the same model, as Stockfish and many other engines do. It
 only changes the number shown, never the move. Turn it off for the engine's
-raw centipawns, which are 2.5 to 4.5 times larger. Raw centipawns drift with the amount of
+raw centipawns, which are 2.5 to 3.7 times larger. Raw centipawns drift with the amount of
 material on the board; normalised scores read the same throughout a game.
 
 ## Draws and contempt
