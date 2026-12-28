@@ -720,7 +720,7 @@ const V5_INT: u32 = 64;
 /// off when one side is far ahead. The values end the file:
 /// [INPUTS][buckets] i32, in 1/32 centipawns.
 const V5_MAT: u32 = 128;
-/// Version 5 flag (plain heads): a direct output. Every L1 output, before its
+/// Version 5 flag (float heads, plain or dual): a direct output. Every L1 output, before its
 /// activation clips it, also goes straight to the score with a weight per
 /// output bucket: [buckets][L1] f32 after the output bias. A skip connection:
 /// what the net sees in the whole position keeps counting past the activations'
@@ -803,8 +803,8 @@ impl Network {
                 return Err("integer heads need dual heads and L1 scales".into());
             }
             let direct = flags & V5_DIRECT != 0;
-            if direct && dual {
-                return Err("the direct output needs plain heads (dual heads have their own)".into());
+            if direct && int {
+                return Err("the direct output needs float heads".into());
             }
             let mat_bytes = if flags & V5_MAT != 0 { 4 * INPUTS * buckets } else { 0 };
             let want = mat_bytes + header + ft + buckets * l1 * hidden + if int {
@@ -1831,12 +1831,9 @@ unsafe fn eval_layered<const V: u8, const H: usize, const X: bool, const N: usiz
     };
     if let Some(ints) = &l.int {
         unsafe { layered_tail_int::<V, N>(ints, &z, b) }
-    } else if l.dual {
-        layered_tail_dual::<N>(l, &z, b)
-    } else if l.direct.is_empty() {
-        unsafe { layered_tail::<V, N>(l, &z, b) }
     } else {
-        (unsafe { layered_tail::<V, N>(l, &z, b) }) + direct_output::<N>(l, &z, b)
+        let v = if l.dual { layered_tail_dual::<N>(l, &z, b) } else { unsafe { layered_tail::<V, N>(l, &z, b) } };
+        if l.direct.is_empty() { v } else { v + direct_output::<N>(l, &z, b) }
     }
 }
 
@@ -2826,15 +2823,21 @@ mod tests {
     #[test]
     fn direct_output_is_unclipped() {
         crate::attacks::init();
+        direct_output_adds_up(false);
+        direct_output_adds_up(true);
+    }
+
+    fn direct_output_adds_up(dual: bool) {
         const H: usize = 256;
         const B: usize = 8;
         const L1: usize = 16;
+        let (l2_in, l3_in) = if dual { (2 * L1, 2 * L1 + 2 * L2) } else { (L1, L2) };
         let mut f = b"HDXN".to_vec();
         for w in [5, H as u32, B as u32, 0, 1] {
             f.extend(w.to_le_bytes());
         }
         f.extend([0u8; 64]);
-        for w in [L1 as u32, L2 as u32, V5_L1S | V5_MAT | V5_DIRECT, 0] {
+        for w in [L1 as u32, L2 as u32, V5_L1S | V5_MAT | V5_DIRECT | if dual { V5_DUAL } else { 0 }, 0] {
             f.extend(w.to_le_bytes());
         }
         f.extend(vec![0u8; 2 * (INPUTS * H + H) + B * L1 * H]);
@@ -2843,7 +2846,7 @@ mod tests {
         let direct: Vec<f32> = (0..B * L1).map(|i| if i % 2 == 0 { 0.5 } else { -0.125 } * (1 + i / L1) as f32).collect();
         floats(bias.clone());
         floats(vec![1.0; B * L1]);
-        floats(vec![0.0; B * L2 * L1 + B * L2 + B * L2 + B]);
+        floats(vec![0.0; B * L2 * l2_in + B * L2 + B * l3_in + B]);
         floats(direct.clone());
         // Own queens are worth 10 pawns, theirs minus 10, in 1/32 centipawns.
         for i in 0..INPUTS * B {
@@ -2858,10 +2861,12 @@ mod tests {
         for fen in ["rnb1kbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1", "rnb1kbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR b KQkq - 0 1"] {
             let pos = Position::from_fen(fen).unwrap();
             let b = bucket(pos.occ().count_ones(), B);
-            let want: f32 = (0..L1).map(|j| bias[b * L1 + j] * direct[b * L1 + j]).sum::<f32>() * 400.0;
+            // Dual heads also add the last output itself.
+            let own = if dual { bias[b * L1 + L1 - 1] * 400.0 } else { 0.0 };
+            let want: f32 = (0..L1).map(|j| bias[b * L1 + j] * direct[b * L1 + j]).sum::<f32>() * 400.0 + own;
             let mut acc = Accumulator::default();
             net.refresh(&pos, &mut acc);
-            assert_eq!(net.evaluate(&acc, &pos), want as i32 + if pos.stm == WHITE { 1000 } else { -1000 }, "{fen}");
+            assert_eq!(net.evaluate(&acc, &pos), want as i32 + if pos.stm == WHITE { 1000 } else { -1000 }, "{fen}, dual {dual}");
         }
     }
 

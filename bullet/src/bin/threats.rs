@@ -22,7 +22,7 @@
 //! output beside the layers, engine flag V5_MAT: every piece-square input has a
 //! value per output bucket, without king buckets, that goes straight to the
 //! score; it starts from plain piece values), direct (1: a direct output, plain
-//! heads, engine flag V5_DIRECT: every L1 output, unclipped, also goes straight
+//! or dual heads, engine flag V5_DIRECT: every L1 output, unclipped, also goes straight
 //! to the score with a weight per output bucket), bands (1: the king buckets
 //! once per band of the opponent's non-pawn material, engine flag V5_BANDS),
 //! map_threads (8),
@@ -468,7 +468,6 @@ fn main() {
     let int_heads = get("int_heads", "0") == "1";
     let mat = get("mat", "0") == "1";
     let direct = get("direct", "0") == "1";
-    assert!(!(direct && dual), "direct=1 needs heads=plain (dual heads have their own)");
     assert!(!int_heads || dual, "int_heads=1 needs heads=dual");
     assert!(kb == 16 || kb == 32, "kb must be 16 or 32");
     assert!(l1_size == 16 || l1_size == 32, "l1 must be 16 or 32");

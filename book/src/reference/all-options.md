@@ -1,6 +1,6 @@
 # All UCI options
 
-IronRook has 175 options. The 16 that players use are explained in [Options](../using/options.md). The rest are the search's own values, kept settable so that changes can be tested and tuned with one binary. The engine doesn't list them in its UCI handshake (a GUI shows only the main options and three time-management ones), but `setoption` sets them; `IRONROOK_ALL_OPTIONS=1` lists them all. Their defaults are the tested ones: change them only to experiment. A "switch" is 0 or 1.
+IronRook has 176 options. The 16 that players use are explained in [Options](../using/options.md). The rest are the search's own values, kept settable so that changes can be tested and tuned with one binary. The engine doesn't list them in its UCI handshake (a GUI shows only the main options and three time-management ones), but `setoption` sets them; `IRONROOK_ALL_OPTIONS=1` lists them all. Their defaults are the tested ones: change them only to experiment. A "switch" is 0 or 1.
 
 This page is generated from the engine (`tools/book_options.py`), so it always matches the build it was made from.
 
@@ -240,7 +240,7 @@ Futility margin, move count, SEE limit and how far a fail high is drawn towards 
 
 ## Everything else
 
-Aspiration windows (`Asp…`), hash-table rules (`Tt…`, `EvalOnlyTT`), repetitions (`RepThreefold`), the fifty-move fade, and counting pieces once the net's score is near its limit (`WonMaterial`).
+Aspiration windows (`Asp…`), hash-table rules (`Tt…`, `EvalOnlyTT`), repetitions (`RepThreefold`), the fifty-move fade, the size of the net's scores (`EvalScale`), and counting pieces once the net's score is near its limit (`WonMaterial`).
 
 | Option | Default | Range |
 |---|---|---|
@@ -252,4 +252,5 @@ Aspiration windows (`Asp…`), hash-table rules (`Tt…`, `EvalOnlyTT`), repetit
 | `AspGrowthPct` | 58 | 20 to 150 |
 | `TtRules` | off | switch |
 | `TtVerifyDepth` | 0 | 0 to 20 |
+| `EvalScale` | 100 | 25 to 400 |
 | `WonMaterial` | 0 | 0 to 400 |

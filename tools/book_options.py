@@ -50,7 +50,7 @@ GROUPS = [
     ("Quiescence search", "Futility margin, move count, SEE limit and how far a fail high is drawn towards beta.",
      r"^Qs"),
     ("Everything else", "Aspiration windows (`Asp…`), hash-table rules (`Tt…`, `EvalOnlyTT`), repetitions "
-     "(`RepThreefold`), the fifty-move fade, and counting pieces once the net's score is near its limit "
+     "(`RepThreefold`), the fifty-move fade, the size of the net's scores (`EvalScale`), and counting pieces once the net's score is near its limit "
      "(`WonMaterial`).",
      r"."),
 ]

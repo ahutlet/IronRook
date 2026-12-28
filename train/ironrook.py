@@ -303,7 +303,7 @@ def export_layered(path, ft_w, ft_b, l1_w, l1_b, l2_w, l2_b, l3_w, l3_b, inputs=
                 if i == 3 and l1s:
                     fh.write(np.ascontiguousarray(mult).tobytes())
         if direct_w is not None:
-            assert not dual and np.shape(direct_w) == (buckets, l1), np.shape(direct_w)
+            assert np.shape(direct_w) == (buckets, l1), np.shape(direct_w)
             fh.write(f(direct_w).tobytes())
         if mat_w is not None:
             assert np.shape(mat_w) == (768, buckets), np.shape(mat_w)
