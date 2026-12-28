@@ -266,14 +266,6 @@ params! {
     // The margins belong to the size of the scores they were tuned on; a net
     // whose scores are larger or smaller is brought to it here.
     EvalScale = "EvalScale", 100, 25, 400;
-    // MatScale: a lead counts for more with much on the board: by how many
-    // percent more on a full board than on a bare one (`by_material`). Off,
-    // being tested.
-    MatScale = "MatScale", 0, 0, 100;
-    // WonMaterial: added to the net's score for every pawn's worth of material
-    // beyond a minor piece, once the score is near the most the net can say
-    // (`count_when_won`). Off, being tested.
-    WonMaterial = "WonMaterial", 0, 0, 400;
 }
 
 #[inline(always)]

@@ -83,36 +83,6 @@ pub(super) fn info_score(s: i32, pos: &Position, normalize: bool) -> String {
     format!("cp {}", normalized(s, pos))
 }
 
-/// All pieces on the board in pawns, both sides: 78 at the start.
-fn material(pos: &Position) -> i32 {
-    [(PAWN, 1), (KNIGHT, 3), (BISHOP, 3), (ROOK, 5), (QUEEN, 9)].iter().map(|&(pt, worth)| worth * (pos.pieces_of(WHITE, pt) | pos.pieces_of(BLACK, pt)).count_ones() as i32).sum()
-}
-
-/// The net's score, `percent` more on a full board than on a bare one
-/// (`MatScale`), and unchanged at 47 pawns' worth of pieces.
-pub(super) fn by_material(v: i32, percent: i32, pos: &Position) -> i32 {
-    if percent == 0 { v } else { v + v * percent * (material(pos) - 47) / 7800 }
-}
-
-/// The net's score `v` with the pieces counted on top once it is near its
-/// limit: the last layer is clipped, so a knight, a rook and a queen up all
-/// come out at about 1000. From 800 on (in full from 1000) every pawn's worth
-/// of material beyond a minor piece adds `per_pawn`; 0 changes nothing. Only
-/// for the side the net sees winning: a queen given up for an attack counts
-/// for nobody.
-pub(super) fn count_when_won(v: i32, per_pawn: i32, pos: &Position) -> i32 {
-    const FROM: i32 = 800;
-    const FULL: i32 = 200;
-    if per_pawn == 0 || v.abs() <= FROM {
-        return v;
-    }
-    let count = |c: usize| {
-        [(PAWN, 1), (KNIGHT, 3), (BISHOP, 3), (ROOK, 5), (QUEEN, 9)].iter().map(|&(pt, worth)| worth * pos.pieces_of(c, pt).count_ones() as i32).sum::<i32>()
-    };
-    let ahead = (count(pos.stm) - count(pos.stm ^ 1)) * v.signum();
-    v + v.signum() * (ahead - 3).max(0) * per_pawn * (v.abs() - FROM).min(FULL) / FULL
-}
-
 /// `s` in centipawns scaled as Stockfish's are (`info_score`); mate and
 /// tablebase scores as they are.
 pub fn normalized(s: i32, pos: &Position) -> i32 {

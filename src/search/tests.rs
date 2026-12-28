@@ -205,37 +205,3 @@ fn see_values() {
     assert!(see(&pos, m, 0), "Rc8: the pinned bishop cannot take off its pin line");
 }
 
-#[test]
-fn a_lead_counts_for_more_with_much_on_the_board() {
-    let (full, bare) = (Position::default(), Position::from_fen("4k3/4p3/8/8/8/8/4P3/4K3 w - - 0 1").unwrap());
-    for v in [-700, -90, 0, 90, 700] {
-        assert_eq!((by_material(v, 0, &full), by_material(v, 0, &bare)), (v, v));
-        // 78 and 2 pawns' worth: 25 x 31 / 78 = 9.9% more, 25 x 45 / 78 = 14.4% less.
-        assert_eq!((by_material(v, 25, &full), by_material(v, 25, &bare)), (v + v * 25 * 31 / 7800, v - v * 25 * 45 / 7800));
-    }
-}
-
-#[test]
-fn material_counts_only_once_the_net_says_won() {
-    let board = |b: &str| Position::from_fen(&format!("{b} w - - 0 1")).unwrap();
-    let knight = board("r1bqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR");
-    let rook = board("1nbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR");
-    let queen = board("rnb1kbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR");
-    // Off, or not near the limit: the net's word stands.
-    assert_eq!(count_when_won(1022, 0, &queen), 1022);
-    for v in [-800, -300, 0, 300, 800] {
-        assert_eq!(count_when_won(v, 160, &queen), v);
-    }
-    // At the limit a bigger loss is a bigger score, and a knight stays as it is.
-    assert_eq!(count_when_won(1022, 160, &knight), 1022);
-    assert_eq!(count_when_won(1022, 160, &rook), 1022 + 2 * 160);
-    assert_eq!(count_when_won(1022, 160, &queen), 1022 + 6 * 160);
-    // It comes in step by step between the two bounds.
-    assert_eq!(count_when_won(900, 160, &queen), 900 + 3 * 160);
-    // The same for the side that is losing, and nothing for the side that is
-    // material up but lost.
-    let mut black = queen.clone();
-    black.stm = BLACK;
-    assert_eq!(count_when_won(-1022, 160, &black), -1022 - 6 * 160);
-    assert_eq!(count_when_won(-1022, 160, &queen), -1022);
-}
