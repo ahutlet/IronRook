@@ -40,10 +40,11 @@ c["engine"].update({
     "uci_options": {"Threads": args.threads, "Hash": args.hash, "Move Overhead": 250, "TimeLagPerMove": 1,
                     **{k: int(v) if v.lstrip("-").isdigit() else v for k, v in (o.split("=", 1) for o in args.option)}},
 })
-# Our own book (built by `ironrook makebook` from IronRook's searches),
-# best move only, built with net G0-512: +10.7 [+3.4, +18.1] in self-play from
-# book positions (the net-F book: +9.0); the weighted choice among moves
-# within 30 cp (lichess/book-weighted.txt) lost 7 with the net-F book.
+# Our own book (`ironrook makebook` with mine=, from IronRook's searches): one
+# move for each position, +0.9 +- 1.2 points per 100 games against the book
+# before it. That one gained 10.7 Elo [+3.4, +18.1] in self-play from book
+# positions; a weighted choice among moves within 30 cp
+# (lichess/book-weighted.txt) lost 7.
 if not args.no_book:
     c["engine"]["uci_options"]["BookFile"] = args.book_file
 # Endgames with up to 7 pieces are solved; Lichess serves the tables. This is

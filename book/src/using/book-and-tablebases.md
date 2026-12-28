@@ -86,10 +86,13 @@ the position is in the book, IronRook plays a book move at once, chosen at
 random by weight. With pondering, it plays it as soon as the opponent's move
 arrives.
 
-The repository's `lichess/book.txt` is the book IronRook_Bot uses. It keeps
-only the best move in each position: in self-play tests that gained about 11
-Elo over playing without a book, while choosing at random among the moves
-within 30 centipawns (`lichess/book-weighted.txt`) lost about 7.
+The repository's `lichess/book.txt` is the book IronRook_Bot uses: a player's
+book made this way with 40 million nodes a move, five to six moves deep. As White
+it opens 1.e4 (`first=e2e4`): the search's own choice was 1.d4, which scored
+about four points in a hundred games less in test games against varied replies.
+An earlier book, made with 2 million nodes a move, gained about 11 Elo over
+playing without one in self-play; choosing at random among the moves within 30
+centipawns (`lichess/book-weighted.txt`) lost about 7.
 
 ## Test openings
 
