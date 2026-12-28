@@ -214,18 +214,23 @@ fn see_values() {
 
 #[test]
 fn time_saved_by_pondering_is_spent_only_with_a_full_clock() {
-    let extra = |pct, ponder, inc, left| super::time::ponder_extra(pct, ponder, &Limits { inc, ..Default::default() }, left, 180_000);
-    // Half of the clock or more: all of it. Below, it falls with the clock.
-    for left in [90_000, 180_000] {
-        assert_eq!(extra(200, true, 2_000, left), 100, "{left} ms");
+    use super::time::ponder_extra;
+    let extra = |plan, ponder, inc, left| ponder_extra(plan, ponder, &Limits { inc, ..Default::default() }, left, 180_000);
+    // 60% of the clock or more: all of it. Below, it falls with the clock.
+    let plan = (100, 60, 40);
+    for left in [108_000, 180_000] {
+        assert_eq!(extra(plan, true, 2_000, left), 100, "{left} ms");
     }
-    assert_eq!(extra(200, true, 2_000, 67_500), 50);
-    // Nothing with a quarter or less, switched off, without pondering, without
-    // an increment, or with a fixed number of moves to go.
-    for left in [0, 2_000, 30_000, 45_000] {
-        assert_eq!(extra(400, true, 2_000, left), 0, "{left} ms");
+    assert_eq!(extra(plan, true, 2_000, 90_000), 50);
+    // The last 40% is never touched.
+    for left in [0, 2_000, 45_000, 72_000] {
+        assert_eq!(extra(plan, true, 2_000, left), 0, "{left} ms");
     }
-    assert_eq!((extra(100, true, 2_000, 180_000), extra(200, false, 2_000, 180_000), extra(200, true, 0, 180_000)), (0, 0, 0));
+    // Nothing when switched off, without pondering, without an increment, or
+    // with a fixed number of moves to go.
+    assert_eq!((extra((0, 60, 40), true, 2_000, 180_000), extra(plan, false, 2_000, 180_000), extra(plan, true, 0, 180_000)), (0, 0, 0));
     let to_go = Limits { inc: 2_000, movestogo: Some(20), ..Default::default() };
-    assert_eq!(super::time::ponder_extra(200, true, &to_go, 180_000, 180_000), 0);
+    assert_eq!(ponder_extra(plan, true, &to_go, 180_000, 180_000), 0);
+    // Limits set the wrong way round do no harm.
+    assert_eq!((extra((100, 30, 50), true, 2_000, 180_000), extra((100, 30, 50), true, 2_000, 80_000)), (100, 0));
 }

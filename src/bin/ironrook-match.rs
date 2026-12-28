@@ -173,20 +173,24 @@ static CLOCKS: Mutex<[Vec<ClockUse>; 2]> = Mutex::new([Vec::new(), Vec::new()]);
 /// One engine's clock in one game, in % of the time it started with.
 #[derive(Clone, Copy, Default)]
 struct ClockUse {
-    /// After its 40th move, if the game got there.
-    at_40: Option<i64>,
+    /// After its 40th, 60th and 80th move, if the game got there.
+    left: [Option<i64>; 3],
     lowest: i64,
     lost: bool,
 }
 
-/// "new 52% of its clock left after 40 moves, lowest 6%, 0 losses on time".
+/// "new 52 / 40 / 31% of its clock left after 40 / 60 / 80 moves, under 10% in
+/// 3 of 50 games, lowest 6%, 0 losses on time".
 fn clock_line(name: &str, games: &[ClockUse]) -> String {
-    let mut at: Vec<i64> = games.iter().filter_map(|g| g.at_40).collect();
-    at.sort_unstable();
-    let left = at.get(at.len() / 2).map_or("-".to_string(), |v| format!("{v}%"));
+    let median = |i: usize| {
+        let mut at: Vec<i64> = games.iter().filter_map(|g| g.left[i]).collect();
+        at.sort_unstable();
+        at.get(at.len() / 2).map_or("-".to_string(), |v| v.to_string())
+    };
+    let left = [0, 1, 2].map(median).join(" / ");
     let lowest = games.iter().map(|g| g.lowest).min().unwrap_or(100);
     let low = games.iter().filter(|g| g.lowest < 10).count();
-    format!("{name} {left} of its clock left after 40 moves, under 10% in {low} of {} games, lowest {lowest}%, {} losses on time", games.len(), games.iter().filter(|g| g.lost).count())
+    format!("{name} {left}% of its clock left after 40 / 60 / 80 moves, under 10% in {low} of {} games, lowest {lowest}%, {} losses on time", games.len(), games.iter().filter(|g| g.lost).count())
 }
 
 fn play(engines: &mut [Engine; 2], a_is_white: bool, opening: &str, limit: Limit) -> Result<GameResult, (usize, String)> {
@@ -283,8 +287,8 @@ fn play(engines: &mut [Engine; 2], a_is_white: bool, opening: &str, limit: Limit
             let left = 100 * clock[e].max(0) / base_ms.max(1);
             own_moves[e] += 1;
             used[e].lowest = used[e].lowest.min(left);
-            if own_moves[e] == 40 {
-                used[e].at_40 = Some(left);
+            if let Some(i) = [40, 60, 80].iter().position(|&n| n == own_moves[e]) {
+                used[e].left[i] = Some(left);
             }
             if clock[e] < -50 {
                 used[e].lost = true;

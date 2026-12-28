@@ -3,14 +3,15 @@
 use super::*;
 
 /// Percent to add to the planned time in a game with pondering and an
-/// increment: all of `TmPonderPct` above 100 with half of the starting clock
-/// left or more, nothing from a quarter down.
-pub(super) fn ponder_extra(pct: u64, ponder_game: bool, limits: &Limits, time: u64, start: u64) -> u64 {
+/// increment: `pct` with `full` % of the starting clock left or more, nothing
+/// from `keep` % down.
+pub(super) fn ponder_extra((pct, full, keep): (u64, u64, u64), ponder_game: bool, limits: &Limits, time: u64, start: u64) -> u64 {
     if !ponder_game || limits.inc == 0 || limits.movestogo.is_some() {
         return 0;
     }
-    let left = (1000 * time / start.max(1)).clamp(250, 500);
-    pct.saturating_sub(100) * (left - 250) / 250
+    let (full, keep) = (10 * full.max(keep + 1), 10 * keep);
+    let left = (1000 * time / start.max(1)).clamp(keep, full);
+    pct * (left - keep) / (full - keep)
 }
 
 impl Searcher {
@@ -69,7 +70,8 @@ impl Searcher {
             }
             self.clock_start = self.clock_start.max(time);
             self.ponder_game |= limits.ponder;
-            let extra = ponder_extra(get(P::TmPonderPct) as u64, self.ponder_game, limits, time, self.clock_start);
+            let plan = (get(P::TmPonderPct) as u64 - 100, get(P::TmPonderFull) as u64, get(P::TmPonderKeep) as u64);
+            let extra = ponder_extra(plan, self.ponder_game, limits, time, self.clock_start);
             self.soft_ms = (base * get(P::TmSoftPct) as u64 / 100 * (100 + extra) / 100).min(self.hard_ms);
         }
     }
