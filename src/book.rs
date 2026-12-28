@@ -11,6 +11,8 @@
 //! Black's side, one move for each of our positions, searched with that many
 //! nodes (more than the engine gets in a game, or the book only makes it
 //! weaker), and `nodes` with MultiPV `width` only to find the replies to expect.
+//! `side=white` or `side=black` makes one half of it, and `first=<move>` sets
+//! White's first move instead of searching it.
 //!
 //! Format: one line per position, `<hash hex> <uci>:<weight> ...  # <fen>`,
 //! keyed by IronRook's own position hash. The engine loads it with the UCI
@@ -90,6 +92,7 @@ pub fn make_book(args: &[String]) {
     let mut out = "book.txt".to_string();
     let (mut plies, mut width, mut nodes, mut margin, mut expand, mut threads) = (8usize, 3usize, 2_000_000u64, 30i32, 100i32, 1usize);
     let (mut mine, mut hash) = (0u64, 64usize);
+    let (mut first, mut sides): (Option<String>, &[Option<usize>]) = (None, &[Some(WHITE), Some(BLACK)]);
     for a in args {
         let Some((k, v)) = a.split_once('=') else { continue };
         match k {
@@ -102,13 +105,29 @@ pub fn make_book(args: &[String]) {
             "threads" => threads = v.parse().expect("threads"),
             "mine" => mine = v.parse().expect("mine"),
             "hash" => hash = v.parse().expect("hash"),
+            "first" => first = Some(v.to_string()),
+            "side" => {
+                sides = match v {
+                    "white" => &[Some(WHITE)],
+                    "black" => &[Some(BLACK)],
+                    _ => panic!("side is white or black"),
+                }
+            }
             "net" => crate::nnue::load_current(v).expect("net"),
             _ => panic!("unknown makebook option {k}"),
         }
     }
     let start = Position::from_fen(START_FEN).expect("start position");
     // With `mine`, each position belongs to the book of one side.
-    let sides: &[Option<usize>] = if mine > 0 { &[Some(WHITE), Some(BLACK)] } else { &[None] };
+    if mine == 0 {
+        sides = &[None];
+    }
+    let first = first.map(|m| {
+        assert!(mine > 0, "first= is for a player's book (mine=)");
+        let mut list = MoveList::new();
+        generate_all(&start, &mut list);
+        list.iter().find(|x| x.to_uci() == m).expect("first: no such move")
+    });
     let mut frontier: Vec<(Position, Vec<u64>, Option<usize>)> = sides.iter().map(|&us| (start.clone(), Vec::new(), us)).collect();
     let mut seen: HashSet<(u64, Option<usize>)> = HashSet::new();
     let file = Mutex::new(std::io::BufWriter::new(std::fs::File::create(&out).expect("create book")));
@@ -137,8 +156,12 @@ pub fn make_book(args: &[String]) {
                         shared.tt.clear();
                         searcher.clear();
                         let ours = us == Some(pos.stm);
-                        let r = searcher.go(&pos, &game, if ours { &deep } else { &wide }, &shared);
-                        let lines = if ours || r.lines.is_empty() { vec![(r.score, r.best)] } else { r.lines.clone() };
+                        let lines = if let (true, 0, Some(m)) = (ours, ply, first) {
+                            vec![(0, m)]
+                        } else {
+                            let r = searcher.go(&pos, &game, if ours { &deep } else { &wide }, &shared);
+                            if ours || r.lines.is_empty() { vec![(r.score, r.best)] } else { r.lines.clone() }
+                        };
                         let best = lines.iter().map(|l| l.0).max().unwrap();
                         if us.is_none() || ours {
                             let book: Vec<String> = lines

@@ -68,6 +68,8 @@ ironrook makebook out=book.txt plies=8 width=3 nodes=2000000 margin=30 expand=10
 | `threads` | Positions searched at the same time |
 | `hash` | Hash memory per thread in MB (default 64) |
 | `mine` | Nodes for each of our own positions: makes a book for playing (below) |
+| `side` | With `mine`: `white` or `black` makes one half of the book only |
+| `first` | With `mine`: White's first move, e.g. `e2e4`, instead of the one the search likes best |
 
 With `mine=<nodes>` the book is made for the player: for each side it holds one
 move per position, searched with that many nodes, and `nodes` and `width` only

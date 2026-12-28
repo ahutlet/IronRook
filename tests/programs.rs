@@ -269,6 +269,11 @@ fn a_players_book_has_one_move_for_each_of_our_positions() {
     let start = Position::default();
     let first = book.probe(&start, 0).expect("the start position is in the book");
     assert!((1..50).all(|r| book.probe(&start, r) == Some(first)));
+    // One half, with White's first move given.
+    run(&["makebook", &format!("out={file}"), "plies=3", "nodes=2000", "mine=4000", "width=3", "hash=1", "side=white", "first=a2a3"]);
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(text.lines().count() > 1 && text.lines().all(|l| pos(l.split_once("  # ").unwrap().1).stm == 0), "{text}");
+    assert_eq!(Book::load(&file).unwrap().probe(&start, 0).unwrap().to_uci(), "a2a3");
 }
 
 #[test]
