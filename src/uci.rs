@@ -350,8 +350,10 @@ impl Engine {
                 println!("option name UCI_Opponent type string default <empty>");
                 println!("option name UCI_RatingAdv type spin default 0 min -10000 max 10000");
                 println!("option name OwnRating type spin default 0 min 0 max 4000");
-                println!("option name ContemptScale type spin default 10 min 0 max 100");
-                println!("option name ContemptMax type spin default 30 min 0 max 100");
+                if crate::params::list_all() {
+                    println!("option name ContemptScale type spin default 10 min 0 max 100");
+                    println!("option name ContemptMax type spin default 30 min 0 max 100");
+                }
                 for line in crate::params::uci_options() {
                     println!("{line}");
                 }

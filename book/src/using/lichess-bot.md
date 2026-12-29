@@ -63,7 +63,7 @@ environment variable.
 
 The settings it writes, and why:
 
-- **Move Overhead 250 ms and TimeLagPerMove on.** Each move on Lichess costs
+- **Move Overhead 250 ms.** Each move on Lichess costs
   time beyond the engine's own thinking: the network, the server and
   lichess-bot itself. The time manager reserves that for every move it still
   expects to play.

@@ -74,8 +74,7 @@ On a server such as Lichess each move costs time beyond the engine's own
 thinking: the network both ways, the server, and the program connecting the
 engine. `Move Overhead` should be set to that cost in milliseconds
 (IronRook_Bot uses 250); the plan above then reserves it for the moves still
-to come. (`TimeLagPerMove` does the same for the older plan that is used when
-the GUI sends moves-to-go.)
+to come.
 
 The project tests time management at the time controls the bot plays,
 1+0 to 3+2, with a simulated network lag of 100 ms per move and with

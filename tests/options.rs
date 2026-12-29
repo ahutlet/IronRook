@@ -2,7 +2,11 @@
 //! all of them documented.
 
 use ironrook::params::{ALL, P, get, set, uci_options};
-use std::collections::HashSet;
+use std::{
+    collections::HashSet,
+    io::Write,
+    process::{Command, Stdio},
+};
 
 #[test]
 fn defaults_lie_in_their_ranges_and_names_are_unique() {
@@ -28,11 +32,21 @@ fn values_are_kept_inside_their_range() {
 }
 
 #[test]
-fn the_handshake_lists_a_few_of_them() {
-    let shown = uci_options();
-    assert!((1..20).contains(&shown.len()), "{} options shown", shown.len());
-    for line in shown {
-        assert!(line.starts_with("option name ") && line.contains(" type spin default "), "{line}");
+fn the_handshake_lists_only_what_a_user_may_want() {
+    assert!(uci_options().is_empty());
+    let options = |all: &str| {
+        let mut p = Command::new(env!("CARGO_BIN_EXE_ironrook")).env("IRONROOK_ALL_OPTIONS", all).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        p.stdin.take().unwrap().write_all(b"uci\nquit\n").unwrap();
+        let out = String::from_utf8(p.wait_with_output().unwrap().stdout).unwrap();
+        out.lines().filter_map(|l| l.strip_prefix("option name ")).map(|l| l.split(" type ").next().unwrap().to_string()).collect::<Vec<_>>()
+    };
+    let shown = options("0");
+    assert_eq!(shown.len(), 14, "{shown:?}");
+    // The internal ones are there when asked for.
+    let all = options("1");
+    assert_eq!(all.len(), 14 + 2 + ALL.len());
+    for name in ["ContemptScale", "TimeLagPerMove", "TmPonderPct"] {
+        assert!(!shown.contains(&name.to_string()) && all.contains(&name.to_string()), "{name}");
     }
 }
 

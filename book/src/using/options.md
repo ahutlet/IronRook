@@ -84,13 +84,9 @@ stronger one a small gain.
   both, the gap is OwnRating minus the opponent's rating.
 - **UCI_RatingAdv** gives the gap directly, if your program sends it.
 
-### ContemptScale and ContemptMax
-
-Default 10 and 30. The contempt is ContemptScale centipawns per 100 rating
-points of advantage, at most ContemptMax and never below −20. So with the
-defaults, a 200-point advantage gives 20 centipawns of contempt, and 300 or
-more gives 30. At the start of a game the engine prints the contempt it uses
-(`info string contempt …`).
+The contempt is 10 centipawns per 100 rating points of advantage, at most 30
+and never below −20: a 200-point advantage gives 20 centipawns. At the start of
+a game the engine prints the contempt it uses (`info string contempt …`).
 
 ## Files
 

@@ -34,10 +34,10 @@ c["engine"].update({
     # engine layer) with no flags or illegal moves before it was switched on
     "ponder": not args.no_ponder,
     # Lichess costs ~250 ms a move beyond thinking (book moves took 180-260 ms
-    # on 2026-12-07), paid on every move: budget it per move to go. At 1+0
-    # with 250 ms lag, 60 ms charged once flagged 6 of 23 games; this setting
-    # +153 [+110, +200] after 97 games, 0 flags (RESULTS.md, tmlag).
-    "uci_options": {"Threads": args.threads, "Hash": args.hash, "Move Overhead": 250, "TimeLagPerMove": 1,
+    # on 2026-12-07), and the engine keeps this much back for every move to
+    # go. At 1+0 with 250 ms lag, 60 ms charged once flagged 6 of 23 games;
+    # budgeted for each move +153 [+110, +200] after 97 games, 0 flags.
+    "uci_options": {"Threads": args.threads, "Hash": args.hash, "Move Overhead": 250,
                     **{k: int(v) if v.lstrip("-").isdigit() else v for k, v in (o.split("=", 1) for o in args.option)}},
 })
 # Our own book (`ironrook makebook` with mine=, from IronRook's searches): one
