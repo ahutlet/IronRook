@@ -128,12 +128,14 @@ fn go_limits() {
     assert_eq!(e.best(), "d1d8");
 }
 
+/// An executable script. A shell writes it, not this process: a program that
+/// another test starts in the meantime would inherit the open file, and running
+/// the script then fails with "Text file busy".
 #[cfg(unix)]
 fn script(name: &str, text: &str) -> String {
-    use std::os::unix::fs::PermissionsExt;
     let p = std::env::temp_dir().join(format!("ironrook-test-{}-{name}", std::process::id()));
-    std::fs::write(&p, text).unwrap();
-    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let made = Command::new("sh").args(["-c", "printf %s \"$1\" > \"$0\" && chmod 755 \"$0\""]).arg(&p).arg(text).status().unwrap();
+    assert!(made.success());
     p.to_str().unwrap().into()
 }
 
