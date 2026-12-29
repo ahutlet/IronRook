@@ -43,14 +43,12 @@ params! {
     // the clock they save was never planned for: on Lichess (533 games, 2026-12)
     // 84% of it was left after 40 moves at 3+2, against the opponents' 33%.
     // In a game with pondering and an increment, plan this % of the usual time
-    // (100 = off) while at least TmPonderFull % of the starting clock is left,
-    // less and less below that, and nothing extra from TmPonderKeep % down:
-    // that much is kept for the endgame. 200 with 50 / 25: +10.9 [+4.4, +17.3]
-    // after 864 games at 15+0.25 and no loss on time, but the clock fell under
-    // 10% in 9% of the games at 1+1 (5% without it).
+    // (100 = off) while at least half of the starting clock is left, less and
+    // less below that, and nothing extra from a quarter down. 200: +10.9
+    // [+4.4, +17.3] after 864 games at 15+0.25 and +6.7 [+2.4, +11.0] after
+    // 1652 at 1+1, no loss on time. Keeping 40 or 50% of the clock instead of
+    // a quarter: +0.5 and +2.6, and the clock ran low as often.
     TmPonderPct = "TmPonderPct", 100, 100, 400;
-    TmPonderFull = "TmPonderFull", 50, 10, 100;
-    TmPonderKeep = "TmPonderKeep", 25, 0, 90;
     // Tcheran 11.0: the hard limit is a share of the whole clock
     // (TmHardClockPct, 50%) instead of a multiple of the planned time
     // (+22 STC / +12 LTC there). Ours: +10.8 [+3.6, +18.1] after 2054 games
