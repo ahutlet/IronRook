@@ -34,7 +34,7 @@ How the clock is spent: see [Time management](../inside/time.md). `TmShare…` s
 | `NodeTimeManagement` | on | switch |
 | `TimeLagPerMove` | off | switch |
 | `PonderKeepTime` | on | switch |
-| `TmPonderPct` | 100 | 100 to 400 |
+| `TmPonderPct` | 200 | 100 to 400 |
 | `TmHardClock` | on | switch |
 | `TmScoreStability` | on | switch |
 | `TmScaleMax` | 10000 | 1000 to 30000 |

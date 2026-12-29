@@ -68,6 +68,13 @@ begun while pondering could run on for a few hundred milliseconds. In
 1-minute test games that cost 41 games on time out of 2,406, against none
 with the change, which was worth 7.5 Elo [+1.8, +13.2] at 1+0.
 
+Moves after a ponder hit come quickly this way, and the clock fills up: on
+Lichess, IronRook_Bot had 84% of it left after 40 moves at 3+2, its opponents
+33%. So in games with pondering and an increment the planned time is doubled
+while at least half of the starting clock is left. The extra shrinks below
+that and is gone when a quarter is left. It was worth 6.7 Elo [+2.4, +11.0] at
+1+1 and 7.4 [+0.1, +14.6] at 3+2, with no game lost on time.
+
 ## Options for playing online
 
 On a server such as Lichess each move costs time beyond the engine's own
