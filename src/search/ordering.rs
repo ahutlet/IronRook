@@ -155,8 +155,6 @@ impl Searcher {
     pub(super) fn score_quiets(&self, pos: &Position, list: &MoveList, scores: &mut [i32; MAX_MOVES], ply: usize, start: usize) {
         let threats = Threats::of(pos);
         let ci = pos.check_info();
-        let pawn_hit = get(P::PawnHit);
-        let targets = [KNIGHT, BISHOP, ROOK, QUEEN].iter().fold(0, |t, &pt| t | pos.pieces_of(pos.stm ^ 1, pt));
         for (i, m) in list.iter().enumerate().skip(start) {
             if scores[i] != PENDING {
                 continue;
@@ -170,9 +168,6 @@ impl Searcher {
             s += threats.quiet_bonus(pos, m);
             if pos.gives_check_fast(m, &ci) && see(pos, m, -SEE_VALUE[PAWN]) {
                 s += get(P::CheckBonus);
-            }
-            if pawn_hit != 0 && piece_type(pos.board[m.from()]) == PAWN && PAWN_ATTACKS[pos.stm][m.to()] & targets != 0 && see(pos, m, 0) {
-                s += pawn_hit;
             }
             scores[i] = if s > get(P::GoodQuiet) { s } else { BAD_QUIET + s };
         }

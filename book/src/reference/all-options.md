@@ -1,6 +1,6 @@
 # All UCI options
 
-IronRook has 177 options. The 16 that players use are explained in [Options](../using/options.md). The rest are the search's own values, kept settable so that changes can be tested and tuned with one binary. The engine doesn't list them in its UCI handshake (a GUI shows only the main options and three time-management ones), but `setoption` sets them; `IRONROOK_ALL_OPTIONS=1` lists them all. Their defaults are the tested ones: change them only to experiment. A "switch" is 0 or 1.
+IronRook has 176 options. The 16 that players use are explained in [Options](../using/options.md). The rest are the search's own values, kept settable so that changes can be tested and tuned with one binary. The engine doesn't list them in its UCI handshake (a GUI shows only the main options and three time-management ones), but `setoption` sets them; `IRONROOK_ALL_OPTIONS=1` lists them all. Their defaults are the tested ones: change them only to experiment. A "switch" is 0 or 1.
 
 This page is generated from the engine (`tools/book_options.py`), so it always matches the build it was made from.
 
@@ -252,6 +252,5 @@ Aspiration windows (`Asp…`), hash-table rules (`Tt…`, `EvalOnlyTT`), repetit
 | `AspDelta` | 16 | 5 to 80 |
 | `AspGrowthPct` | 58 | 20 to 150 |
 | `TtRules` | off | switch |
-| `PawnAttackBonus` | 0 | 0 to 40000 |
 | `TtVerifyDepth` | 0 | 0 to 20 |
 | `EvalScale` | 100 | 25 to 400 |
