@@ -169,6 +169,9 @@ params! {
     CapVictim = "CaptureVictim", 92, 0, 256;
     GoodCapDiv = "GoodCaptureDiv", 16, 4, 64;
     CheckBonus = "CheckBonus", 8201, 0, 40000;
+    // A pawn move that attacks a piece and loses nothing is tried earlier by
+    // this much (0 = off).
+    PawnHit = "PawnAttackBonus", 0, 0, 40000;
     GoodQuiet = "GoodQuiet", -12875, -60000, 20000;
     LowPlyW = "LowPlyWeight", 4, 0, 16;
     // Per-move pruning.
